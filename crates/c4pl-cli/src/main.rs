@@ -40,6 +40,9 @@ fn main() {
         "solve-draw" => cmd_solve_draw(&args[2..]),
         "band-discover" => cmd_band_discover(&args[2..]),
         "band-opt-probe" => band_opt::run_band_opt_probe(),
+        "band-export-opt" => band_opt::run_band_export_opt(
+            args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
+        ),
         "dfpn-probe" => dfpn::run_probe_big(),
         "window-probe" => dfpn::run_window_probe(),
         "bench-tt" => dfpn::run_bench_tt(),

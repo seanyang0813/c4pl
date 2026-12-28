@@ -1,4 +1,5 @@
 import LeanC4PL.Bits
+import LeanC4PL.SoundnessSym
 
 /-!
 # LeanC4PL.Band — Formally Verified Two-Ended Symbolic Infinite-Height Calculus
@@ -317,8 +318,8 @@ theorem quiet_band_sound {w K T m : Nat} {p : Player} {b : Board} {mineLo oppLo 
     (hb : Fits w (K + 2 * m + T) b)
     (hmineLo : ∀ c r, r ≤ K + 3 → (mineLo.testBit (bit (K + 3) c r) = true ↔ r < K ∧ b.Has p c r))
     (hoppLo : ∀ c r, r ≤ K + 3 → (oppLo.testBit (bit (K + 3) c r) = true ↔ r < K ∧ b.Has p.other c r))
-    (hoppTop : ∀ c r, r ≤ T + 3 →
-      (oppTop.testBit (bit (T + 3) c r) = true ↔ 3 ≤ r ∧ r < 3 + T ∧ b.Has p.other c (K + 2 * m + (r - 3))))
+    (hoppTop : ∀ c r, 3 ≤ r → r < 3 + T →
+      b.Has p.other c (K + 2 * m + (r - 3)) → oppTop.testBit (bit (T + 3) c r) = true)
     (hmid_above : ∀ c r, K ≤ r → r < K + 2 * m → b.Has p.other c r → ∃ s, r = s + 1 ∧ b.Has p c s)
     (hmid_even : ∀ c r, K ≤ r → r < K + 2 * m → b.Has p c (K - 1) → (r - K) % 2 = 1 → ¬b.Has p.other c r)
     (hmid_odd : ∀ c, b.Has p.other c (K - 1) → ¬b.Has p.other c K)
@@ -382,7 +383,7 @@ theorem quiet_band_sound {w K T m : Nat} {p : Player} {b : Board} {mineLo oppLo 
               rw [Nat.testBit_or, Bool.or_eq_true]
               by_cases htop : K + 2 * m ≤ r + j
               · left
-                refine (hoppTop x (r + j - (K + 2 * m - 3)) (by omega)).2 ⟨by omega, by omega, ?_⟩
+                refine hoppTop x (r + j - (K + 2 * m - 3)) (by omega) (by omega) ?_
                 rwa [show K + 2 * m + (r + j - (K + 2 * m - 3) - 3) = r + j by omega]
               · right
                 have hrj : r + j = K + 2 * m - 1 := by omega
@@ -459,7 +460,7 @@ theorem quiet_band_sound {w K T m : Nat} {p : Player} {b : Board} {mineLo oppLo 
             rw [hrow_shift j hj, Nat.testBit_or, Bool.or_eq_true]
             by_cases htop_j : K + 2 * m ≤ s.row r j
             · left
-              refine (hoppTop (x + j) (s.row r j - (K + 2 * m - 3)) (by omega)).2 ⟨by omega, by omega, ?_⟩
+              refine hoppTop (x + j) (s.row r j - (K + 2 * m - 3)) (by omega) (by omega) ?_
               rwa [show K + 2 * m + (s.row r j - (K + 2 * m - 3) - 3) = s.row r j by omega]
             · right
               simp only [lowsTop, Nat.testBit_or, Bool.or_eq_true]
@@ -500,8 +501,8 @@ theorem quiet_band_sound {w K T m : Nat} {p : Player} {b : Board} {mineLo oppLo 
             have hhas := h4 i hi
             have hfx := hb.has hhas
             simp only [unsupTop, Nat.testBit_and, Nat.testBit_or, Bool.and_eq_true, Bool.or_eq_true]
-            refine ⟨(hoppTop _ _ (by omega)).2 ⟨by omega, by omega, by
-              rwa [show K + 2 * m + (s.row r i - (K + 2 * m - 3) - 3) = s.row r i by omega]⟩, ?_⟩
+            refine ⟨hoppTop _ _ (by omega) (by omega) (by
+              rwa [show K + 2 * m + (s.row r i - (K + 2 * m - 3) - 3) = s.row r i by omega]), ?_⟩
             -- Cell directly below `(x + i, s.row r i)` is occupied and not by `p`, so by `p.other`
             have hlen := has_lt hhas
             obtain ⟨q, hq⟩ : ∃ q, b.Has q (x + i) (s.row r i - 1) :=
@@ -516,7 +517,7 @@ theorem quiet_band_sound {w K T m : Nat} {p : Player} {b : Board} {mineLo oppLo 
               refine ⟨by simp [bit]; omega, ?_⟩
               rw [show bit (T + 3) (x + i) (s.row r i - (K + 2 * m - 3)) - 1 =
                     bit (T + 3) (x + i) (s.row r i - (K + 2 * m - 3) - 1) by simp [bit]; omega]
-              refine (hoppTop _ _ (by omega)).2 ⟨by omega, by omega, ?_⟩
+              refine hoppTop _ _ (by omega) (by omega) ?_
               rwa [show K + 2 * m + (s.row r i - (K + 2 * m - 3) - 1 - 3) = s.row r i - 1 by omega]
             · right
               have heq : s.row r i = K + 2 * m := by omega
@@ -601,7 +602,69 @@ noncomputable def checkStateMatch (tbl : BandTable) (j : Nat)
     both (Nat.beq st.mineTop mineTop) <|
     both (Nat.beq st.oppTop oppTop) (st.cols == cols)
 
-noncomputable def checkReplyAfter (_w K T : Nat) (win : Bool) (tbl : BandTable)
+noncomputable def eqColsRevAux (a b : Array ColBand) (w : Nat) : Nat → Bool
+  | 0 => true
+  | c + 1 =>
+    if h1 : c < a.size then
+      if h2 : w - 1 - c < b.size then
+        both (a[c] == b[w - 1 - c]) (eqColsRevAux a b w c)
+      else false
+    else false
+
+noncomputable def eqColsRev (w : Nat) (a b : Array ColBand) : Bool :=
+  both (Nat.beq a.size w) <|
+  both (Nat.beq b.size w)
+    (eqColsRevAux a b w w)
+
+noncomputable def checkStateMatchOrMirror (w K T : Nat) (tbl : BandTable) (j : Nat)
+    (mineLo oppLo mineTop oppTop : Nat) (cols : Array ColBand) : Bool :=
+  match tbl.get? j with
+  | none => false
+  | some st =>
+    Bool.or
+      (both (Nat.beq st.mineLo mineLo) <|
+       both (Nat.beq st.oppLo oppLo) <|
+       both (Nat.beq st.mineTop mineTop) <|
+       both (Nat.beq st.oppTop oppTop) (st.cols == cols))
+      (both (Nat.beq st.mineLo (mirrorMask (K + 3) w mineLo)) <|
+       both (Nat.beq st.oppLo (mirrorMask (K + 3) w oppLo)) <|
+       both (Nat.beq st.mineTop (mirrorMask (T + 3) w mineTop)) <|
+       both (Nat.beq st.oppTop (mirrorMask (T + 3) w oppTop)) (eqColsRev w st.cols cols))
+
+def colEvenBits (T c : Nat) : Nat → Nat → Nat
+  | 0, _ => 0
+  | fuel + 1, r =>
+    if r < T then (2 ^ bit (T + 3) c (3 + r)) |. colEvenBits T c fuel (r + 2)
+    else 0
+
+def topEvenFill (T : Nat) (cols : Array ColBand) : Nat → Nat
+  | 0 => 0
+  | c + 1 =>
+    let acc := topEvenFill T cols c
+    if hc : c < cols.size then
+      match cols[c] with
+      | .midEven | .midUsed => acc |. colEvenBits T c T 0
+      | .top t => acc |. colEvenBits T c T t
+      | _ => acc
+    else acc
+
+noncomputable def colsAllEvenTop (T : Nat) (cols : Array ColBand) : Nat → Bool
+  | 0 => true
+  | c + 1 =>
+    if hc : c < cols.size then
+      let ok := match cols[c] with
+        | .midEven | .midUsed => true
+        | .top t => both (Nat.ble t T) (Nat.beq (Nat.mod (Nat.sub T t) 2) 0)
+        | _ => false
+      both (colsAllEvenTop T cols c) ok
+    else false
+
+noncomputable def checkTopClaimEven (w K T : Nat) (st : BandState) : Bool :=
+  both (Nat.beq (Nat.mod T 2) 0) <|
+  both (colsAllEvenTop T st.cols w)
+    (quietTop w K T st.mineLo st.oppLo (st.oppTop |. topEvenFill T st.cols w))
+
+noncomputable def checkReplyAfter (w K T : Nat) (win : Bool) (tbl : BandTable)
     (mineLo oppLo mineTop oppTop : Nat) (cols : Array ColBand) (rep : BandReply) : Bool :=
   match rep with
   | .winLow d =>
@@ -629,7 +692,7 @@ noncomputable def checkReplyAfter (_w K T : Nat) (win : Bool) (tbl : BandTable)
         if r < K then
           let mineLo' := mineLo |. 2 ^ bit (K + 3) d r
           let cb' := if r + 1 < K then ColBand.low (r + 1) else ColBand.midEven
-          checkStateMatch tbl j mineLo' oppLo mineTop oppTop (cols.set d cb')
+          checkStateMatchOrMirror w K T tbl j mineLo' oppLo mineTop oppTop (cols.set d cb')
         else false
       | _ => false
     else false
@@ -639,7 +702,7 @@ noncomputable def checkReplyAfter (_w K T : Nat) (win : Bool) (tbl : BandTable)
       | .top t =>
         if t < T then
           let mineTop' := mineTop |. 2 ^ bit (T + 3) d (3 + t)
-          checkStateMatch tbl j mineLo oppLo mineTop' oppTop (cols.set d (.top (t + 1)))
+          checkStateMatchOrMirror w K T tbl j mineLo oppLo mineTop' oppTop (cols.set d (.top (t + 1)))
         else false
       | _ => false
     else false
@@ -647,8 +710,8 @@ noncomputable def checkReplyAfter (_w K T : Nat) (win : Bool) (tbl : BandTable)
     if hd : d < cols.size then
       match cols[d] with
       | .midOdd =>
-        both (checkStateMatch tbl jStay mineLo oppLo mineTop oppTop (cols.set d .midUsed))
-             (checkStateMatch tbl jExit mineLo oppLo mineTop oppTop (cols.set d (.top 0)))
+        both (checkStateMatchOrMirror w K T tbl jStay mineLo oppLo mineTop oppTop (cols.set d .midUsed))
+             (checkStateMatchOrMirror w K T tbl jExit mineLo oppLo mineTop oppTop (cols.set d (.top 0)))
       | _ => false
     else false
   | .drawEnd => both (Bool.not win) (allTopFull T cols)
@@ -685,13 +748,13 @@ noncomputable def checkColMove (w K T : Nat) (win : Bool) (tbl : BandTable)
           let oppLo' := st.oppLo |. 2 ^ bit (K + 3) c r
           both (quietLo w K st.mineLo oppLo') <|
           both (quietTop w K T st.mineLo oppLo' st.oppTop)
-            (checkStateMatch tbl j st.mineLo oppLo' st.mineTop st.oppTop (st.cols.set c .midOdd))
+            (checkStateMatchOrMirror w K T tbl j st.mineLo oppLo' st.mineTop st.oppTop (st.cols.set c .midOdd))
         | _ => false
       else false
     | .midEven | .midUsed =>
       match lookupReply c st.replies with
       | some (.midEvenStep j) =>
-        checkStateMatch tbl j st.mineLo st.oppLo st.mineTop st.oppTop (st.cols.set c (.top 0))
+        checkStateMatchOrMirror w K T tbl j st.mineLo st.oppLo st.mineTop st.oppTop (st.cols.set c (.top 0))
       | _ => false
     | .midOdd =>
       match lookupReply c st.replies with
@@ -710,6 +773,7 @@ noncomputable def checkBandState (w K T : Nat) (win : Bool) (tbl : BandTable) (s
   both (Nat.beq st.cols.size w) <|
   both (quietLo w K st.mineLo st.oppLo) <|
   both (quietTop w K T st.mineLo st.oppLo st.oppTop) <|
+  pick (both (Bool.not win) (checkTopClaimEven w K T st)) true <|
   both (pick win (hasPlayable T st.cols) true)
     (checkAllCols w K T win tbl st w)
 
@@ -820,6 +884,503 @@ private theorem checkStateMatch_elim {tbl : BandTable} {j mineLo oppLo mineTop o
   | some st =>
     simp only [hg, both_iff, beq_iff, beq_iff_eq] at h
     exact ⟨st, rfl, h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2⟩
+
+private theorem empties_mirrorBoard_aux {w h : Nat} {b : Board} :
+    ∀ k, k ≤ w → empties h (mirrorBoard w b) k + empties h b (w - k) = empties h b w := by
+  intro k
+  induction k with
+  | zero => intro _; simp [empties]
+  | succ k ih =>
+    intro hk
+    have h1 : w - k = (w - (k + 1)) + 1 := by omega
+    have h2 := ih (by omega)
+    rw [h1, empties] at h2
+    simp only [empties, mirrorBoard, show k < w by omega, ite_true,
+      show w - (k + 1) = w - 1 - k by omega] at h2 ⊢
+    omega
+
+private theorem empties_mirrorBoard {w h : Nat} {b : Board} :
+    empties h (mirrorBoard w b) w = empties h b w := by
+  simpa [empties] using empties_mirrorBoard_aux (w := w) (h := h) (b := b) w (Nat.le_refl w)
+
+private theorem forces_congr {w h : Nat} {p : Player} :
+    ∀ n q b1 b2, (∀ c, c < w → b1 c = b2 c) → Fits w h b1 → Fits w h b2 →
+      Forces w h p n q b1 → Forces w h p n q b2 := by
+  intro n
+  induction n with
+  | zero => intro _ _ _ _ _ _ hf; exact hf
+  | succ n ih =>
+    intro q b1 b2 heq hf1 hf2 hf
+    have hleg : ∀ c, b1.Legal w h c ↔ b2.Legal w h c := fun c => by
+      unfold Board.Legal; constructor <;> intro ⟨h1, h2⟩ <;> refine ⟨h1, ?_⟩
+      · rwa [← heq c h1]
+      · rwa [heq c h1]
+    have hdrop_eq : ∀ q' c x, x < w → (b1.drop q' c) x = (b2.drop q' c) x := fun q' c x hx => by
+      by_cases ex : x = c
+      · subst ex; simp [Board.drop, heq x hx]
+      · simp [Board.drop, ex, heq x hx]
+    rw [Forces] at hf ⊢
+    split at hf
+    · next hqp =>
+      rw [ite_eq_left hqp]
+      obtain ⟨c, hc, h4⟩ := hf
+      refine ⟨c, (hleg c).1 hc, ?_⟩
+      rcases h4 with h4 | hf'
+      · exact .inl (four_congr (hdrop_eq q c) (hf1.drop hc) h4)
+      · exact .inr (ih q.other _ _ (hdrop_eq q c) (hf1.drop hc) (hf2.drop ((hleg c).1 hc)) hf')
+    · next hqp =>
+      rw [ite_eq_right hqp]
+      intro c hc2
+      have hc1 := (hleg c).2 hc2
+      obtain ⟨h4, hf'⟩ := hf c hc1
+      refine ⟨fun h4' => h4 (four_congr (fun x hx => (hdrop_eq q c x hx).symm) (hf2.drop hc2) h4'),
+        ih q.other _ _ (hdrop_eq q c) (hf1.drop hc1) (hf2.drop hc2) hf'⟩
+
+private theorem forces_mirrorBoard_imp {w h : Nat} {p : Player} :
+    ∀ n q b, Fits w h b → Forces w h p n q (mirrorBoard w b) → Forces w h p n q b := by
+  intro n
+  induction n with
+  | zero => intro _ _ _ hf; exact hf
+  | succ n ih =>
+    intro q b hf hfm
+    rw [Forces] at hfm ⊢
+    split at hfm
+    · next hqp =>
+      rw [ite_eq_left hqp]
+      obtain ⟨c, hc, h4⟩ := hfm
+      obtain ⟨hcw, hc'⟩ := mirrorBoard_legal.1 hc
+      refine ⟨w - 1 - c, hc', ?_⟩
+      rcases h4 with h4 | hf'
+      · left
+        have h4m : (mirrorBoard w (b.drop q (w - 1 - c))).Four w h q :=
+          four_congr (mirrorBoard_drop_eq hcw) ((mirrorBoard_fits hf).drop hc) h4
+        exact mirrorBoard_four_imp h4m
+      · right
+        have hf'' : Forces w h p n q.other (mirrorBoard w (b.drop q (w - 1 - c))) :=
+          forces_congr n q.other _ _ (mirrorBoard_drop_eq hcw)
+            ((mirrorBoard_fits hf).drop hc) (mirrorBoard_fits (hf.drop hc')) hf'
+        exact ih q.other (b.drop q (w - 1 - c)) (hf.drop hc') hf''
+    · next hqp =>
+      rw [ite_eq_right hqp]
+      intro c hc
+      have hcw : c < w := hc.1
+      have hcm : (mirrorBoard w b).Legal w h (w - 1 - c) :=
+        mirrorBoard_legal.2 ⟨by omega, by rwa [show w - 1 - (w - 1 - c) = c by omega]⟩
+      obtain ⟨h4, hf'⟩ := hfm (w - 1 - c) hcm
+      have hdeq : ∀ x, x < w → ((mirrorBoard w b).drop q (w - 1 - c)) x = mirrorBoard w (b.drop q c) x := by
+        intro x hx
+        have h := mirrorBoard_drop_eq (b := b) (p := q) (c := w - 1 - c) (by omega) x hx
+        rwa [show w - 1 - (w - 1 - c) = c by omega] at h
+      refine ⟨fun h4b => h4 ?_, ?_⟩
+      · have h4m : (mirrorBoard w (b.drop q c)).Four w h q := by
+          have h4inv : (mirrorBoard w (mirrorBoard w (b.drop q c))).Four w h q :=
+            four_congr (fun x hx => (mirrorBoard_inv x hx).symm) (hf.drop hc) h4b
+          exact mirrorBoard_four_imp h4inv
+        exact four_congr (fun x hx => (hdeq x hx).symm) (mirrorBoard_fits (hf.drop hc)) h4m
+      · have hf'' : Forces w h p n q.other (mirrorBoard w (b.drop q c)) :=
+          forces_congr n q.other _ _ hdeq ((mirrorBoard_fits hf).drop hcm)
+            (mirrorBoard_fits (hf.drop hc)) hf'
+        exact ih q.other (b.drop q c) (hf.drop hc) hf''
+
+private theorem forces_mirrorBoard {w h : Nat} {p : Player} {n : Nat} {q : Player} {b : Board}
+    (hf : Fits w h b) : Forces w h p n q (mirrorBoard w b) ↔ Forces w h p n q b :=
+  ⟨forces_mirrorBoard_imp n q b hf, fun hb => by
+    have h1 : Forces w h p n q (mirrorBoard w (mirrorBoard w b)) :=
+      forces_congr n q b _ (fun x hx => (mirrorBoard_inv x hx).symm) hf (mirrorBoard_fits (mirrorBoard_fits hf)) hb
+    exact forces_mirrorBoard_imp n q (mirrorBoard w b) (mirrorBoard_fits hf) h1⟩
+
+private theorem holds_mirrorBoard {w h : Nat} {win : Bool} {p : Player} {b : Board}
+    (hf : Fits w h b) (hm : Holds w h win p (mirrorBoard w b)) : Holds w h win p b := by
+  unfold Holds at hm ⊢
+  rw [empties_mirrorBoard] at hm
+  cases win with
+  | true =>
+    rw [ite_eq_left rfl] at hm ⊢
+    exact (forces_mirrorBoard hf).1 hm
+  | false =>
+    rw [ite_eq_right (by simp)] at hm ⊢
+    exact fun h => hm ((forces_mirrorBoard hf).2 h)
+
+private theorem eqColsRevAux_get {a b : Array ColBand} {w : Nat} :
+    ∀ n, eqColsRevAux a b w n = true →
+      ∀ c, c < n → ∃ (h1 : c < a.size) (h2 : w - 1 - c < b.size), a[c] = b[w - 1 - c] := by
+  intro n
+  induction n with
+  | zero => intro _ c hc; omega
+  | succ n ih =>
+    intro h c hc
+    unfold eqColsRevAux at h
+    split at h
+    · next h1 =>
+      split at h
+      · next h2 =>
+        rw [both_iff, beq_iff_eq] at h
+        rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hc) with hlt | rfl
+        · exact ih h.2 c hlt
+        · exact ⟨h1, h2, h.1⟩
+      · simp at h
+    · simp at h
+
+private theorem bandInv_mirrorBoard {w K T m : Nat} {p : Player} {b : Board}
+    {mineLo oppLo mineTop oppTop : Nat} {cols : Array ColBand} {st : BandState}
+    (hinv : BandInv w K T m p b { mineLo, oppLo, mineTop, oppTop, cols, replies := [] })
+    (hml : st.mineLo = mirrorMask (K + 3) w mineLo)
+    (hol : st.oppLo = mirrorMask (K + 3) w oppLo)
+    (hmt : st.mineTop = mirrorMask (T + 3) w mineTop)
+    (hot : st.oppTop = mirrorMask (T + 3) w oppTop)
+    (hcols : eqColsRev w st.cols cols = true) :
+    BandInv w K T m p (mirrorBoard w b) st := by
+  simp only [eqColsRev, both_iff, beq_iff] at hcols
+  obtain ⟨hsz_st, hsz_c, hrev⟩ := hcols
+  refine ⟨mirrorBoard_fits hinv.fits, hsz_st, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro c r hr
+    rw [hml, testBit_mirrorMask hr, mirrorBoard_has]
+    by_cases hcw : c < w
+    · simp only [hcw, ite_true, true_and]; exact hinv.mineLo (w - 1 - c) r hr
+    · simp [hcw]
+  · intro c r hr
+    rw [hol, testBit_mirrorMask hr, mirrorBoard_has]
+    by_cases hcw : c < w
+    · simp only [hcw, ite_true, true_and]; exact hinv.oppLo (w - 1 - c) r hr
+    · simp [hcw]
+  · intro c r hr
+    rw [hmt, testBit_mirrorMask hr, mirrorBoard_has]
+    by_cases hcw : c < w
+    · simp only [hcw, ite_true, true_and]; exact hinv.mineTop (w - 1 - c) r hr
+    · simp [hcw]
+  · intro c r hr
+    rw [hot, testBit_mirrorMask hr, mirrorBoard_has]
+    by_cases hcw : c < w
+    · simp only [hcw, ite_true, true_and]; exact hinv.oppTop (w - 1 - c) r hr
+    · simp [hcw]
+  · intro c hc
+    have hcw : c < w := hsz_st ▸ hc
+    obtain ⟨h1, h2, hget⟩ := eqColsRevAux_get w hrev c hcw
+    rw [hget]
+    have hmc := hinv.colMode (w - 1 - c) h2
+    have hlen : (mirrorBoard w b c).length = (b (w - 1 - c)).length := by
+      simp [mirrorBoard, hcw]
+    cases hcx : cols[w - 1 - c]'h2 with
+    | low r' => simp only [hcx] at hmc ⊢; rw [hlen]; exact hmc
+    | midEven =>
+      simp only [hcx] at hmc ⊢
+      rw [hlen, mirrorBoard_has, mirrorBoard_has]
+      exact ⟨hmc.1, hmc.2.1, hmc.2.2.1, ⟨hcw, hmc.2.2.2.1⟩, ⟨hcw, hmc.2.2.2.2⟩⟩
+    | midOdd =>
+      simp only [hcx] at hmc ⊢
+      rw [hlen, mirrorBoard_has, mirrorBoard_has]
+      exact ⟨hmc.1, hmc.2.1, hmc.2.2.1, ⟨hcw, hmc.2.2.2.1⟩, ⟨hcw, hmc.2.2.2.2⟩⟩
+    | midUsed =>
+      simp only [hcx] at hmc ⊢
+      rw [hlen, mirrorBoard_has, mirrorBoard_has]
+      exact ⟨hmc.1, hmc.2.1, hmc.2.2.1, ⟨hcw, hmc.2.2.2.1⟩, ⟨hcw, hmc.2.2.2.2⟩⟩
+    | top t' => simp only [hcx] at hmc ⊢; rw [hlen]; exact hmc
+  · intro c r hr1 hr2 hh
+    obtain ⟨hcw, hh'⟩ := mirrorBoard_has.1 hh
+    obtain ⟨s, hs, hps⟩ := hinv.mid_above (w - 1 - c) r hr1 hr2 hh'
+    exact ⟨s, hs, mirrorBoard_has.2 ⟨hcw, hps⟩⟩
+  · intro c r hr1 hr2 hpk hmod hh
+    obtain ⟨hcw, hpk'⟩ := mirrorBoard_has.1 hpk
+    obtain ⟨_, hh'⟩ := mirrorBoard_has.1 hh
+    exact hinv.mid_even (w - 1 - c) r hr1 hr2 hpk' hmod hh'
+  · intro c hqk hh
+    obtain ⟨hcw, hqk'⟩ := mirrorBoard_has.1 hqk
+    obtain ⟨_, hh'⟩ := mirrorBoard_has.1 hh
+    exact hinv.mid_odd (w - 1 - c) hqk' hh'
+
+private theorem band_step_ih {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTable}
+    {b2 : Board} {j mineLo oppLo mineTop oppTop : Nat} {cols : Array ColBand}
+    (hmatch : checkStateMatchOrMirror w K T tbl j mineLo oppLo mineTop oppTop cols = true)
+    (hinv : BandInv w K T m p b2 { mineLo, oppLo, mineTop, oppTop, cols, replies := [] })
+    (hnp : ¬b2.Four w (K + 2 * m + T) p)
+    (hIH : ∀ b' j' st', empties (K + 2 * m + T) b' w = empties (K + 2 * m + T) b2 w →
+      tbl.get? j' = some st' → BandInv w K T m p b' st' → ¬b'.Four w (K + 2 * m + T) p →
+      Holds w (K + 2 * m + T) win p b') :
+    Holds w (K + 2 * m + T) win p b2 := by
+  unfold checkStateMatchOrMirror at hmatch
+  cases hg : tbl.get? j with
+  | none => simp [hg] at hmatch
+  | some st =>
+    simp only [hg, Bool.or_eq_true, both_iff, beq_iff] at hmatch
+    rcases hmatch with ⟨hml, hol, hmt, hot, hcols⟩ | ⟨hml, hol, hmt, hot, hcols⟩
+    · have hcols' : st.cols = cols := beq_iff_eq.1 hcols
+      refine hIH b2 j st rfl hg ?_ hnp
+      exact ⟨hinv.fits, hcols' ▸ hinv.size, hml ▸ hinv.mineLo, hol ▸ hinv.oppLo,
+        hmt ▸ hinv.mineTop, hot ▸ hinv.oppTop, fun c hc => by
+          have hc' : c < cols.size := hcols' ▸ hc
+          have h := hinv.colMode c hc'
+          simpa [hcols'] using h,
+        hinv.mid_above, hinv.mid_even, hinv.mid_odd⟩
+    · refine holds_mirrorBoard hinv.fits ?_
+      refine hIH (mirrorBoard w b2) j st empties_mirrorBoard hg
+        (bandInv_mirrorBoard hinv hml hol hmt hot hcols)
+        (fun h4 => hnp (mirrorBoard_four_imp h4))
+
+private theorem testBit_colEvenBits {T c : Nat} :
+    ∀ fuel r0 x y, y ≤ T + 3 → T ≤ r0 + 2 * fuel →
+      ((colEvenBits T c fuel r0).testBit (bit (T + 3) x y) = true ↔
+        x = c ∧ 3 + r0 ≤ y ∧ y < 3 + T ∧ (y - (3 + r0)) % 2 = 0) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro r0 x y _ hfuel
+    simp only [colEvenBits, Nat.zero_testBit, Bool.false_eq_true, false_iff]
+    omega
+  | succ fuel ih =>
+    intro r0 x y hy hfuel
+    unfold colEvenBits
+    by_cases hlt : r0 < T
+    · rw [ite_eq_left hlt, lor_eq, Nat.testBit_or, Bool.or_eq_true, Nat.testBit_two_pow,
+        decide_eq_true_eq, bit_inj (by omega) hy, ih (r0 + 2) x y hy (by omega)]
+      constructor
+      · rintro (⟨rfl, rfl⟩ | ⟨rfl, h1, h2, h3⟩)
+        · exact ⟨rfl, by omega, by omega, by omega⟩
+        · exact ⟨rfl, by omega, h2, by omega⟩
+      · rintro ⟨rfl, h1, h2, h3⟩
+        by_cases ey : y = 3 + r0
+        · exact .inl ⟨rfl, ey.symm⟩
+        · exact .inr ⟨rfl, by omega, h2, by omega⟩
+    · rw [ite_eq_right hlt]
+      simp only [Nat.zero_testBit, Bool.false_eq_true, false_iff]
+      omega
+
+private theorem testBit_topEvenFill {T : Nat} {cols : Array ColBand} :
+    ∀ n c r, r < T → c < n → (hc : c < cols.size) →
+      (match cols[c] with
+        | .midEven | .midUsed => r % 2 = 0
+        | .top t => t ≤ r ∧ (r - t) % 2 = 0
+        | _ => False) →
+      (topEvenFill T cols n).testBit (bit (T + 3) c (3 + r)) = true := by
+  intro n
+  induction n with
+  | zero => intro c _ _ hlt; omega
+  | succ n ih =>
+    intro c r hr hcn hc hmode
+    unfold topEvenFill
+    by_cases e : c = n
+    · subst e
+      rw [dite_eq_left hc]
+      cases hcc : cols[c] with
+      | midEven =>
+        simp only [hcc] at hmode ⊢
+        rw [lor_eq, Nat.testBit_or, Bool.or_eq_true]
+        right
+        exact (testBit_colEvenBits T 0 c (3 + r) (by omega) (by omega)).2 ⟨rfl, by omega, by omega, by omega⟩
+      | midUsed =>
+        simp only [hcc] at hmode ⊢
+        rw [lor_eq, Nat.testBit_or, Bool.or_eq_true]
+        right
+        exact (testBit_colEvenBits T 0 c (3 + r) (by omega) (by omega)).2 ⟨rfl, by omega, by omega, by omega⟩
+      | top t =>
+        simp only [hcc] at hmode ⊢
+        rw [lor_eq, Nat.testBit_or, Bool.or_eq_true]
+        right
+        exact (testBit_colEvenBits T t c (3 + r) (by omega) (by omega)).2 ⟨rfl, by omega, by omega, by omega⟩
+      | low _ => simp [hcc] at hmode
+      | midOdd => simp [hcc] at hmode
+    · have hih := ih c r hr (by omega) hc hmode
+      split
+      · cases cols[n] <;> simp [Nat.testBit_or, hih]
+      · exact hih
+
+private theorem colsAllEvenTop_get {T : Nat} {cols : Array ColBand} :
+    ∀ n, colsAllEvenTop T cols n = true →
+      ∀ c, c < n → ∃ hc : c < cols.size,
+        match cols[c] with
+        | .midEven | .midUsed => True
+        | .top t => t ≤ T ∧ (T - t) % 2 = 0
+        | _ => False := by
+  intro n
+  induction n with
+  | zero => intro _ c hc; omega
+  | succ n ih =>
+    intro h c hc
+    unfold colsAllEvenTop at h
+    split at h
+    · next hn =>
+      rw [both_iff] at h
+      rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hc) with hlt | rfl
+      · exact ih h.1 c hlt
+      · refine ⟨hn, ?_⟩
+        have h2 := h.2
+        cases hcn : cols[c] with
+        | midEven => simp
+        | midUsed => simp
+        | top t =>
+          simp only [hcn, both_iff, Nat.ble_eq, beq_iff] at h2
+          exact ⟨h2.1, h2.2⟩
+        | low _ => simp [hcn] at h2
+        | midOdd => simp [hcn] at h2
+    · simp at h
+
+private theorem topClaimEven_sound {w K T m : Nat} {p : Player} {b : Board} {st : BandState}
+    (hK : 2 ≤ K) (hm : 2 ≤ m)
+    (hinv : BandInv w K T m p b st) (hnp : ¬b.Four w (K + 2 * m + T) p)
+    (hql : quietLo w K st.mineLo st.oppLo = true)
+    (htce : checkTopClaimEven w K T st = true) :
+    Holds w (K + 2 * m + T) false p b := by
+  simp only [checkTopClaimEven, both_iff, beq_iff] at htce
+  obtain ⟨hTev, hall, hqtAll⟩ := htce
+  change T % 2 = 0 at hTev
+  let oppTopAll := st.oppTop ||| topEvenFill T st.cols w
+  have key : ∀ n (b' : Board), empties (K + 2 * m + T) b' w = n →
+      Fits w (K + 2 * m + T) b' →
+      (∀ c r, r ≤ K + 3 → (st.mineLo.testBit (bit (K + 3) c r) = true ↔ r < K ∧ b'.Has p c r)) →
+      (∀ c r, r ≤ K + 3 → (st.oppLo.testBit (bit (K + 3) c r) = true ↔ r < K ∧ b'.Has p.other c r)) →
+      (∀ c r, 3 ≤ r → r < 3 + T → b'.Has p.other c (K + 2 * m + (r - 3)) →
+        oppTopAll.testBit (bit (T + 3) c r) = true) →
+      (∀ c, c < w →
+        K ≤ (b' c).length ∧ (K + 2 * m + T - (b' c).length) % 2 = 0 ∧
+        ((b' c).length < K + 2 * m → b'.Has p c ((b' c).length - 1)) ∧
+        (∀ r, (b' c).length ≤ K + 2 * m + r → r < T → r % 2 = 0 →
+          oppTopAll.testBit (bit (T + 3) c (3 + r)) = true)) →
+      (∀ c r, K ≤ r → r < K + 2 * m → b'.Has p.other c r → ∃ s, r = s + 1 ∧ b'.Has p c s) →
+      (∀ c r, K ≤ r → r < K + 2 * m → b'.Has p c (K - 1) → (r - K) % 2 = 1 → ¬b'.Has p.other c r) →
+      (∀ c, b'.Has p.other c (K - 1) → ¬b'.Has p.other c K) →
+      ¬b'.Four w (K + 2 * m + T) p →
+      Holds w (K + 2 * m + T) false p b' := by
+    intro n
+    induction n using Nat.strongRecOn with
+    | ind n ih =>
+      intro b' hn hfits hml hol hot hcol hma hme hmo hnp'
+      refine Holds.step (fun h => by simp at h) (fun c hleg => ?_)
+      have hcc := hcol c hleg.1
+      have hlen_lt : (b' c).length < K + 2 * m + T := hleg.2
+      have hlen2 : (b' c).length + 2 ≤ K + 2 * m + T := by omega
+      have hfits1 := hfits.drop (p := p.other) hleg
+      have hnp1 : ¬(b'.drop p.other c).Four w (K + 2 * m + T) p :=
+        not_four_drop (player_ne_other p) hnp'
+      have hml1 : ∀ x y, y ≤ K + 3 →
+          (st.mineLo.testBit (bit (K + 3) x y) = true ↔ y < K ∧ (b'.drop p.other c).Has p x y) := by
+        intro x y hy; rw [hml x y hy, has_drop]; simp [player_ne_other p]
+      have hol1 : ∀ x y, y ≤ K + 3 →
+          (st.oppLo.testBit (bit (K + 3) x y) = true ↔ y < K ∧ (b'.drop p.other c).Has p.other x y) := by
+        intro x y hy
+        rw [hol x y hy, has_drop]
+        constructor
+        · rintro ⟨h1, h2⟩; exact ⟨h1, .inl h2⟩
+        · rintro ⟨h1, h2 | ⟨_, rfl, h3⟩⟩
+          · exact ⟨h1, h2⟩
+          · omega
+      have hot1 : ∀ x y, 3 ≤ y → y < 3 + T →
+          (b'.drop p.other c).Has p.other x (K + 2 * m + (y - 3)) →
+          oppTopAll.testBit (bit (T + 3) x y) = true := by
+        intro x y hy1 hy2 hh
+        rcases has_drop.1 hh with hh' | ⟨_, rfl, hlen⟩
+        · exact hot x y hy1 hy2 hh'
+        · have hyr : y = 3 + (y - 3) := by omega
+          rw [hyr]
+          exact hcc.2.2.2 (y - 3) (by omega) (by omega) (by omega)
+      have hma1 : ∀ x y, K ≤ y → y < K + 2 * m → (b'.drop p.other c).Has p.other x y →
+          ∃ s, y = s + 1 ∧ (b'.drop p.other c).Has p x s := by
+        intro x y hy1 hy2 hh
+        rcases has_drop.1 hh with hh' | ⟨_, rfl, rfl⟩
+        · obtain ⟨s, hs, hps⟩ := hma x y hy1 hy2 hh'
+          exact ⟨s, hs, has_drop.2 (.inl hps)⟩
+        · exact ⟨(b' x).length - 1, by omega, has_drop.2 (.inl (hcc.2.2.1 hy2))⟩
+      have hme1 : ∀ x y, K ≤ y → y < K + 2 * m → (b'.drop p.other c).Has p x (K - 1) →
+          (y - K) % 2 = 1 → ¬(b'.drop p.other c).Has p.other x y := by
+        intro x y hy1 hy2 hpk hmod hh
+        have hpk' : b'.Has p x (K - 1) := (has_drop.1 hpk).resolve_right (fun k => player_ne_other p k.1)
+        rcases has_drop.1 hh with hh' | ⟨_, rfl, rfl⟩
+        · exact hme x y hy1 hy2 hpk' hmod hh'
+        · omega
+      have hmo1 : ∀ x, (b'.drop p.other c).Has p.other x (K - 1) → ¬(b'.drop p.other c).Has p.other x K := by
+        intro x hqk hh
+        have hqk' : b'.Has p.other x (K - 1) := by
+          rcases has_drop.1 hqk with h | ⟨_, rfl, hlen⟩
+          · exact h
+          · omega
+        rcases has_drop.1 hh with hh' | ⟨_, rfl, hlen⟩
+        · exact hmo x hqk' hh'
+        · have hpK1 : b'.Has p x (K - 1) := by
+            have := hcc.2.2.1 (by omega)
+            rwa [show (b' x).length - 1 = K - 1 by omega] at this
+          exact not_has_both hpK1 hqk'
+      refine ⟨quiet_band_sound hK hm hfits1 hml1 hol1 hot1 hma1 hme1 hmo1 hnp1 hql hqtAll, ?_⟩
+      have hleg2 : (b'.drop p.other c).Legal w (K + 2 * m + T) c :=
+        ⟨hleg.1, by rw [length_drop_same]; omega⟩
+      right
+      refine ⟨c, hleg2, ?_⟩
+      by_cases hwin4 : ((b'.drop p.other c).drop p c).Four w (K + 2 * m + T) p
+      · exact .inl hwin4
+      · right
+        have hemp1 := empties_drop (p := p.other) hleg
+        have hemp2 := empties_drop (p := p) hleg2
+        refine ih _ (by omega) ((b'.drop p.other c).drop p c) rfl (hfits1.drop hleg2) ?_ ?_ ?_ ?_ ?_ ?_ ?_ hwin4
+        · intro x y hy
+          rw [hml1 x y hy, has_drop (b := b'.drop p.other c)]
+          constructor
+          · rintro ⟨h1, h2⟩; exact ⟨h1, .inl h2⟩
+          · rintro ⟨h1, h2 | ⟨_, rfl, h3⟩⟩
+            · exact ⟨h1, h2⟩
+            · rw [length_drop_same] at h3; omega
+        · intro x y hy; rw [hol1 x y hy, has_drop (b := b'.drop p.other c)]; simp [player_other_ne p]
+        · intro x y hy1 hy2 hh
+          have hh1 : (b'.drop p.other c).Has p.other x (K + 2 * m + (y - 3)) :=
+            (has_drop.1 hh).resolve_right (fun k => player_other_ne p k.1)
+          exact hot1 x y hy1 hy2 hh1
+        · intro x hx
+          by_cases ex : x = c
+          · subst ex
+            rw [length_drop_same, length_drop_same]
+            refine ⟨by omega, by omega, fun _ => ?_, fun r hr1 hr2 hr3 =>
+              hcc.2.2.2 r (by omega) hr2 hr3⟩
+            rw [has_drop]
+            right
+            exact ⟨rfl, rfl, by rw [length_drop_same]; omega⟩
+          · have hcx := hcol x hx
+            rw [length_drop_ne _ _ ex, length_drop_ne _ _ ex]
+            refine ⟨hcx.1, hcx.2.1, fun hlt =>
+              has_drop.2 (.inl (has_drop.2 (.inl (hcx.2.2.1 hlt)))),
+              hcx.2.2.2⟩
+        · intro x y hy1 hy2 hh
+          have hh1 : (b'.drop p.other c).Has p.other x y :=
+            (has_drop.1 hh).resolve_right (fun k => player_other_ne p k.1)
+          obtain ⟨s, hs, hps⟩ := hma1 x y hy1 hy2 hh1
+          exact ⟨s, hs, has_drop.2 (.inl hps)⟩
+        · intro x y hy1 hy2 hpk hmod hh
+          have hh1 : (b'.drop p.other c).Has p.other x y :=
+            (has_drop.1 hh).resolve_right (fun k => player_other_ne p k.1)
+          rcases has_drop.1 hpk with hpk1 | ⟨_, rfl, hlen⟩
+          · exact hme1 x y hy1 hy2 hpk1 hmod hh1
+          · rw [length_drop_same] at hlen; omega
+        · intro x hqk hh
+          have hh1 : (b'.drop p.other c).Has p.other x K :=
+            (has_drop.1 hh).resolve_right (fun k => player_other_ne p k.1)
+          have hqk1 : (b'.drop p.other c).Has p.other x (K - 1) :=
+            (has_drop.1 hqk).resolve_right (fun k => player_other_ne p k.1)
+          exact hmo1 x hqk1 hh1
+  refine key (empties (K + 2 * m + T) b w) b rfl hinv.fits hinv.mineLo hinv.oppLo ?_ ?_
+    hinv.mid_above hinv.mid_even hinv.mid_odd hnp
+  · intro c r hr1 hr2 hh
+    rw [Nat.testBit_or, Bool.or_eq_true]
+    left
+    exact (hinv.oppTop c r (by omega)).2 ⟨hr1, hr2, hh⟩
+  · intro c hcw
+    obtain ⟨hc, hmode⟩ := colsAllEvenTop_get w hall c hcw
+    have hmc := hinv.colMode c hc
+    cases hcc : st.cols[c] with
+    | midEven =>
+      simp only [hcc] at hmc hmode
+      refine ⟨hmc.1, by omega, fun _ => hmc.2.2.2.2, fun r _ hr2 hr3 => ?_⟩
+      rw [Nat.testBit_or, Bool.or_eq_true]
+      right
+      exact testBit_topEvenFill w c r hr2 hcw hc (by simp [hcc, hr3])
+    | midUsed =>
+      simp only [hcc] at hmc hmode
+      refine ⟨by omega, by omega, fun _ => hmc.2.2.2.2, fun r _ hr2 hr3 => ?_⟩
+      rw [Nat.testBit_or, Bool.or_eq_true]
+      right
+      exact testBit_topEvenFill w c r hr2 hcw hc (by simp [hcc, hr3])
+    | top t =>
+      simp only [hcc] at hmc hmode
+      refine ⟨by omega, by omega, fun hlt => by omega, fun r hr1 hr2 hr3 => ?_⟩
+      rw [Nat.testBit_or, Bool.or_eq_true]
+      right
+      exact testBit_topEvenFill w c r hr2 hcw hc (by simp [hcc]; omega)
+    | low _ => simp [hcc] at hmode
+    | midOdd => simp [hcc] at hmode
 
 private theorem four_of_mineLo {w K T m : Nat} {p : Player} {b : Board} {mineLo : Nat}
     (hb : Fits w (K + 2 * m + T) b)
@@ -1011,7 +1572,6 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
         simp only [hcd] at hrep hmd
         split at hrep
         · next hrK =>
-          obtain ⟨st, hst, hml, hol, hmt, hot, hcols⟩ := checkStateMatch_elim hrep
           have hleg : b1.Legal w (K + 2 * m + T) d := ⟨by omega, by omega⟩
           right
           refine ⟨d, hleg, ?_⟩
@@ -1019,10 +1579,11 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
           · exact .inl hwin4
           · right
             have hemp := empties_drop (p := p) hleg
-            refine hIH (b1.drop p d) j st (by omega) hst ?_ hwin4
-            refine ⟨hfits1.drop hleg, by rw [hcols, Array.size_set, hsize1], ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+            refine band_step_ih hrep ?_ hwin4 (fun b' j' st' hemp' hget' hinv' hnp' =>
+              hIH b' j' st' (by omega) hget' hinv' hnp')
+            refine ⟨hfits1.drop hleg, by rw [Array.size_set, hsize1], ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
             · intro x y hy
-              rw [hml, lor_eq, Nat.testBit_or, Bool.or_eq_true, hmineLo1 x y hy, Nat.testBit_two_pow,
+              rw [lor_eq, Nat.testBit_or, Bool.or_eq_true, hmineLo1 x y hy, Nat.testBit_two_pow,
                 decide_eq_true_eq, bit_inj (by omega) hy, has_drop]
               constructor
               · rintro (⟨h1, h2⟩ | ⟨rfl, rfl⟩)
@@ -1032,21 +1593,20 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
                 · exact .inl ⟨h1, h2⟩
                 · exact .inr ⟨rfl, by omega⟩
             · intro x y hy
-              rw [hol, hoppLo1 x y hy, has_drop]
+              rw [hoppLo1 x y hy, has_drop]
               simp [player_other_ne p]
             · intro x y hy
-              rw [hmt, hmineTop1 x y hy, has_drop]
+              rw [hmineTop1 x y hy, has_drop]
               constructor
               · rintro ⟨h1, h2, h3⟩; exact ⟨h1, h2, .inl h3⟩
               · rintro ⟨h1, h2, h3 | ⟨_, rfl, h4⟩⟩
                 · exact ⟨h1, h2, h3⟩
                 · omega
             · intro x y hy
-              rw [hot, hoppTop1 x y hy, has_drop]
+              rw [hoppTop1 x y hy, has_drop]
               simp [player_other_ne p]
             · intro x hx
-              have hx1 : x < cols1.size := by rw [hcols, Array.size_set] at hx; exact hx
-              simp only [hcols]
+              have hx1 : x < cols1.size := by rw [Array.size_set] at hx; exact hx
               by_cases ex : x = d
               · subst ex
                 rw [Array.getElem_set_self]
@@ -1107,7 +1667,6 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
         simp only [hcd] at hrep hmd
         split at hrep
         · next htT =>
-          obtain ⟨st, hst, hml, hol, hmt, hot, hcols⟩ := checkStateMatch_elim hrep
           have hleg : b1.Legal w (K + 2 * m + T) d := ⟨by omega, by omega⟩
           right
           refine ⟨d, hleg, ?_⟩
@@ -1115,20 +1674,21 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
           · exact .inl hwin4
           · right
             have hemp := empties_drop (p := p) hleg
-            refine hIH (b1.drop p d) j st (by omega) hst ?_ hwin4
-            refine ⟨hfits1.drop hleg, by rw [hcols, Array.size_set, hsize1], ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+            refine band_step_ih hrep ?_ hwin4 (fun b' j' st' hemp' hget' hinv' hnp' =>
+              hIH b' j' st' (by omega) hget' hinv' hnp')
+            refine ⟨hfits1.drop hleg, by rw [Array.size_set, hsize1], ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
             · intro x y hy
-              rw [hml, hmineLo1 x y hy, has_drop]
+              rw [hmineLo1 x y hy, has_drop]
               constructor
               · rintro ⟨h1, h2⟩; exact ⟨h1, .inl h2⟩
               · rintro ⟨h1, h2 | ⟨_, rfl, h3⟩⟩
                 · exact ⟨h1, h2⟩
                 · omega
             · intro x y hy
-              rw [hol, hoppLo1 x y hy, has_drop]
+              rw [hoppLo1 x y hy, has_drop]
               simp [player_other_ne p]
             · intro x y hy
-              rw [hmt, lor_eq, Nat.testBit_or, Bool.or_eq_true, hmineTop1 x y hy, Nat.testBit_two_pow,
+              rw [lor_eq, Nat.testBit_or, Bool.or_eq_true, hmineTop1 x y hy, Nat.testBit_two_pow,
                 decide_eq_true_eq, bit_inj (by omega) hy, has_drop]
               constructor
               · rintro (⟨h1, h2, h3⟩ | ⟨rfl, rfl⟩)
@@ -1138,11 +1698,10 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
                 · exact .inl ⟨h1, h2, h3⟩
                 · exact .inr ⟨rfl, by omega⟩
             · intro x y hy
-              rw [hot, hoppTop1 x y hy, has_drop]
+              rw [hoppTop1 x y hy, has_drop]
               simp [player_other_ne p]
             · intro x hx
-              have hx1 : x < cols1.size := by rw [hcols, Array.size_set] at hx; exact hx
-              simp only [hcols]
+              have hx1 : x < cols1.size := by rw [Array.size_set] at hx; exact hx
               by_cases ex : x = d
               · subst ex
                 rw [Array.getElem_set_self, length_drop_same, hmd.1]
@@ -1194,8 +1753,6 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
       cases hcd : cols1[d] with
       | midOdd =>
         simp only [hcd, both_iff] at hrep hmd
-        obtain ⟨stS, hstS, hmlS, holS, hmtS, hotS, hcolsS⟩ := checkStateMatch_elim hrep.1
-        obtain ⟨stE, hstE, hmlE, holE, hmtE, hotE, hcolsE⟩ := checkStateMatch_elim hrep.2
         have hleg : b1.Legal w (K + 2 * m + T) d := ⟨by omega, by omega⟩
         right
         refine ⟨d, hleg, ?_⟩
@@ -1248,13 +1805,13 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
             have hqk' : b1.Has p.other x (K - 1) := (has_drop.1 hqk).resolve_right (fun k => player_other_ne p k.1)
             exact hmid_odd1 x hqk' hh'
           by_cases hstay : (b1 d).length + 1 < K + 2 * m
-          · refine hIH (b1.drop p d) jStay stS (by omega) hstS ?_ hwin4
-            refine ⟨hfits1.drop hleg, by rw [hcolsS, Array.size_set, hsize1],
-              by rwa [hmlS], by rwa [holS], by rwa [hmtS], by rwa [hotS], ?_,
+          · refine band_step_ih hrep.1 ?_ hwin4 (fun b' j' st' hemp' hget' hinv' hnp' =>
+              hIH b' j' st' (by omega) hget' hinv' hnp')
+            refine ⟨hfits1.drop hleg, by rw [Array.size_set, hsize1],
+              hmineLo2, hoppLo2, hmineTop2, hoppTop2, ?_,
               hmid_above2, hmid_even2, hmid_odd2⟩
             intro x hx
-            have hx1 : x < cols1.size := by rw [hcolsS, Array.size_set] at hx; exact hx
-            simp only [hcolsS]
+            have hx1 : x < cols1.size := by rw [Array.size_set] at hx; exact hx
             by_cases ex : x = d
             · subst ex
               rw [Array.getElem_set_self, length_drop_same]
@@ -1284,13 +1841,13 @@ private theorem band_reply_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl 
                   has_drop.2 (.inl hmx.2.2.2.1),
                   by rw [length_drop_ne _ _ ex]; exact has_drop.2 (.inl hmx.2.2.2.2)⟩
               | top t' => simpa [hcx, length_drop_ne _ _ ex] using hmx
-          · refine hIH (b1.drop p d) jExit stE (by omega) hstE ?_ hwin4
-            refine ⟨hfits1.drop hleg, by rw [hcolsE, Array.size_set, hsize1],
-              by rwa [hmlE], by rwa [holE], by rwa [hmtE], by rwa [hotE], ?_,
+          · refine band_step_ih hrep.2 ?_ hwin4 (fun b' j' st' hemp' hget' hinv' hnp' =>
+              hIH b' j' st' (by omega) hget' hinv' hnp')
+            refine ⟨hfits1.drop hleg, by rw [Array.size_set, hsize1],
+              hmineLo2, hoppLo2, hmineTop2, hoppTop2, ?_,
               hmid_above2, hmid_even2, hmid_odd2⟩
             intro x hx
-            have hx1 : x < cols1.size := by rw [hcolsE, Array.size_set] at hx; exact hx
-            simp only [hcolsE]
+            have hx1 : x < cols1.size := by rw [Array.size_set] at hx; exact hx
             by_cases ex : x = d
             · subst ex
               rw [Array.getElem_set_self, length_drop_same]
@@ -1351,7 +1908,18 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
     have hchk : checkBandState w K T win tbl st = true :=
       checkBandTree_lookup tbl.depth tbl.tree i st htbl hget
     simp only [checkBandState, both_iff, beq_iff] at hchk
-    obtain ⟨hsize, hql, hqt, hplay, hcols_ok⟩ := hchk
+    obtain ⟨hsize, hql, hqt, hrest⟩ := hchk
+    rw [pick_iff] at hrest
+    by_cases htce_case : both (Bool.not win) (checkTopClaimEven w K T st) = true
+    · rw [both_iff, Bool.not_eq_true'] at htce_case
+      rcases htce_case with ⟨rfl, htce⟩
+      exact topClaimEven_sound hK hm hinv hnp hql htce
+    have hplay_cols : both (pick win (hasPlayable T st.cols) true) (checkAllCols w K T win tbl st w) = true := by
+      rcases hrest with ⟨h1, _⟩ | ⟨_, h2⟩
+      · exact absurd h1 htce_case
+      · exact h2
+    rw [both_iff] at hplay_cols
+    obtain ⟨hplay, hcols_ok⟩ := hplay_cols
     refine Holds.step (fun hwin => ?_) (fun c hleg => ?_)
     · -- `win = true → ∃ c, b.Legal w (K + 2*m + T) c`
       rw [hwin, pick] at hplay
@@ -1441,7 +2009,8 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
             rcases has_drop.1 hh with hh' | ⟨_, rfl, hlen⟩
             · exact hinv.mid_odd x hqk' hh'
             · omega
-          refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1 hoppTop1
+          refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1
+            (fun x y hy1 hy2 hh => (hoppTop1 x y (by omega)).2 ⟨hy1, hy2, hh⟩)
             hmid_above1 hmid_even1 hmid_odd1 hnp1 hql hcm.1, ?_⟩
           refine band_reply_sound hK hm hfits1 (by rw [Array.size_set, hsize])
             hmineLo1 hoppLo1 hmineTop1 hoppTop1 ?_ hmid_above1 hmid_even1 hmid_odd1 hcm.2
@@ -1531,7 +2100,8 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
           | none => simp [hlu] at hcm
           | some rep =>
             simp only [hlu, both_iff] at hcm
-            refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1 hoppTop1
+            refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1
+            (fun x y hy1 hy2 hh => (hoppTop1 x y (by omega)).2 ⟨hy1, hy2, hh⟩)
               hmid_above1 hmid_even1 hmid_odd1 hnp1 hcm.1 hcm.2.1, ?_⟩
             refine band_reply_sound hK hm hfits1 (by rw [Array.size_set, hsize])
               hmineLo1 hoppLo1 hmineTop1 hoppTop1 ?_ hmid_above1 hmid_even1 hmid_odd1 hcm.2.2
@@ -1571,8 +2141,8 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
             | enterMidOdd j =>
               simp only [hlu, both_iff] at hcm
               obtain ⟨hql1, hqt1, hmatch⟩ := hcm
-              obtain ⟨st2, hget2, hml2, hol2, hmt2, hot2, hcols2⟩ := checkStateMatch_elim hmatch
-              refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1 hoppTop1
+              refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1
+            (fun x y hy1 hy2 hh => (hoppTop1 x y (by omega)).2 ⟨hy1, hy2, hh⟩)
                 hmid_above1 hmid_even1 hmid_odd1 hnp1 hql1 hqt1, ?_⟩
               have hleg2 : (b.drop p.other c).Legal w (K + 2 * m + T) c :=
                 ⟨hleg.1, by rw [length_drop_same, hmc.1]; omega⟩
@@ -1582,29 +2152,29 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
               · exact .inl hwin4
               · right
                 have hemp2 := empties_drop (p := p) hleg2
-                refine ih _ (by omega) ((b.drop p.other c).drop p c) j st2 rfl hget2 ?_ hwin4
-                refine ⟨hfits1.drop hleg2, by rw [hcols2, Array.size_set, hsize], ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+                refine band_step_ih hmatch ?_ hwin4 (fun b' j' st' hemp' hget' hinv' hnp' =>
+                  ih _ (by omega) b' j' st' rfl hget' hinv' hnp')
+                refine ⟨hfits1.drop hleg2, by rw [Array.size_set, hsize], ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
                 · intro x y hy
-                  rw [hml2, hmineLo1 x y hy, has_drop (b := b.drop p.other c)]
+                  rw [hmineLo1 x y hy, has_drop (b := b.drop p.other c)]
                   constructor
                   · rintro ⟨h1, h2⟩; exact ⟨h1, .inl h2⟩
                   · rintro ⟨h1, h2 | ⟨_, rfl, h3⟩⟩
                     · exact ⟨h1, h2⟩
                     · rw [length_drop_same, hmc.1] at h3; omega
                 · intro x y hy
-                  rw [hol2, lor_eq, hoppLo1 x y hy, has_drop (b := b.drop p.other c)]; simp [player_other_ne p]
+                  rw [lor_eq, hoppLo1 x y hy, has_drop (b := b.drop p.other c)]; simp [player_other_ne p]
                 · intro x y hy
-                  rw [hmt2, hmineTop1 x y hy, has_drop (b := b.drop p.other c)]
+                  rw [hmineTop1 x y hy, has_drop (b := b.drop p.other c)]
                   constructor
                   · rintro ⟨h1, h2, h3⟩; exact ⟨h1, h2, .inl h3⟩
                   · rintro ⟨h1, h2, h3 | ⟨_, rfl, h4⟩⟩
                     · exact ⟨h1, h2, h3⟩
                     · rw [length_drop_same, hmc.1] at h4; omega
                 · intro x y hy
-                  rw [hot2, hoppTop1 x y hy, has_drop (b := b.drop p.other c)]; simp [player_other_ne p]
+                  rw [hoppTop1 x y hy, has_drop (b := b.drop p.other c)]; simp [player_other_ne p]
                 · intro x hx
-                  have hx0 : x < st.cols.size := by rw [hcols2, Array.size_set] at hx; exact hx
-                  simp only [hcols2]
+                  have hx0 : x < st.cols.size := by rw [Array.size_set] at hx; exact hx
                   by_cases ex : x = c
                   · subst ex
                     rw [Array.getElem_set_self, length_drop_same, length_drop_same, hmc.1]
@@ -1660,7 +2230,6 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
           cases rep with
           | midEvenStep j =>
             simp only [hlu] at hcm
-            obtain ⟨st2, hget2, hml2, hol2, hmt2, hot2, hcols2⟩ := checkStateMatch_elim hcm
             -- Opponent drops at even middle row `len = (b c).length`, sitting directly on `p`!
             have hmineLo1 : ∀ x y, y ≤ K + 3 →
                 (st.mineLo.testBit (bit (K + 3) x y) = true ↔ y < K ∧ (b.drop p.other c).Has p x y) := by
@@ -1707,7 +2276,8 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
               rcases has_drop.1 hh with hh' | ⟨_, rfl, hlen⟩
               · exact hinv.mid_odd x hqk' hh'
               · exact not_has_both hmc.2.2.2.1 hqk'
-            refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1 hoppTop1
+            refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1
+            (fun x y hy1 hy2 hh => (hoppTop1 x y (by omega)).2 ⟨hy1, hy2, hh⟩)
               hmid_above1 hmid_even1 hmid_odd1 hnp1 hql hqt, ?_⟩
             have hleg2 : (b.drop p.other c).Legal w (K + 2 * m + T) c :=
               ⟨hleg.1, by rw [length_drop_same]; omega⟩
@@ -1807,13 +2377,13 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
                       by simp only [length_drop_ne _ _ ex]; exact has_drop.2 (.inl (has_drop.2 (.inl hmx.2.2.2.2)))⟩
                   | top t' => simpa [hcx, length_drop_ne _ _ ex] using hmx
               · -- Exits `.midEven → .top 0`! Transition to `st2` at index `j`!
-                refine ih _ (by omega) ((b.drop p.other c).drop p c) j st2 rfl hget2 ?_ hwin4
-                refine ⟨hfits1.drop hleg2, by rw [hcols2, Array.size_set, hsize],
-                  by rwa [hml2], by rwa [hol2], by rwa [hmt2], by rwa [hot2], ?_,
+                refine band_step_ih hcm ?_ hwin4 (fun b' j' st' hemp' hget' hinv' hnp' =>
+                  ih _ (by omega) b' j' st' rfl hget' hinv' hnp')
+                refine ⟨hfits1.drop hleg2, by rw [Array.size_set, hsize],
+                  hmineLo2, hoppLo2, hmineTop2, hoppTop2, ?_,
                   hmid_above2, hmid_even2, hmid_odd2⟩
                 intro x hx
-                have hx0 : x < st.cols.size := by rw [hcols2, Array.size_set] at hx; exact hx
-                simp only [hcols2]
+                have hx0 : x < st.cols.size := by rw [Array.size_set] at hx; exact hx
                 by_cases ex : x = c
                 · subst ex
                   rw [Array.getElem_set_self, length_drop_same, length_drop_same]
@@ -1850,7 +2420,6 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
           cases rep with
           | midEvenStep j =>
             simp only [hlu] at hcm
-            obtain ⟨st2, hget2, hml2, hol2, hmt2, hot2, hcols2⟩ := checkStateMatch_elim hcm
             have hmineLo1 : ∀ x y, y ≤ K + 3 →
                 (st.mineLo.testBit (bit (K + 3) x y) = true ↔ y < K ∧ (b.drop p.other c).Has p x y) := by
               intro x y hy; rw [hinv.mineLo x y hy, has_drop]; simp [player_ne_other p]
@@ -1896,7 +2465,8 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
               rcases has_drop.1 hh with hh' | ⟨_, rfl, hlen⟩
               · exact hinv.mid_odd x hqk' hh'
               · omega
-            refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1 hoppTop1
+            refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1
+            (fun x y hy1 hy2 hh => (hoppTop1 x y (by omega)).2 ⟨hy1, hy2, hh⟩)
               hmid_above1 hmid_even1 hmid_odd1 hnp1 hql hqt, ?_⟩
             have hleg2 : (b.drop p.other c).Legal w (K + 2 * m + T) c :=
               ⟨hleg.1, by rw [length_drop_same]; omega⟩
@@ -1994,13 +2564,13 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
                       has_drop.2 (.inl (has_drop.2 (.inl hmx.2.2.2.1))),
                       by simp only [length_drop_ne _ _ ex]; exact has_drop.2 (.inl (has_drop.2 (.inl hmx.2.2.2.2)))⟩
                   | top t' => simpa [hcx, length_drop_ne _ _ ex] using hmx
-              · refine ih _ (by omega) ((b.drop p.other c).drop p c) j st2 rfl hget2 ?_ hwin4
-                refine ⟨hfits1.drop hleg2, by rw [hcols2, Array.size_set, hsize],
-                  by rwa [hml2], by rwa [hol2], by rwa [hmt2], by rwa [hot2], ?_,
+              · refine band_step_ih hcm ?_ hwin4 (fun b' j' st' hemp' hget' hinv' hnp' =>
+                  ih _ (by omega) b' j' st' rfl hget' hinv' hnp')
+                refine ⟨hfits1.drop hleg2, by rw [Array.size_set, hsize],
+                  hmineLo2, hoppLo2, hmineTop2, hoppTop2, ?_,
                   hmid_above2, hmid_even2, hmid_odd2⟩
                 intro x hx
-                have hx0 : x < st.cols.size := by rw [hcols2, Array.size_set] at hx; exact hx
-                simp only [hcols2]
+                have hx0 : x < st.cols.size := by rw [Array.size_set] at hx; exact hx
                 by_cases ex : x = c
                 · subst ex
                   rw [Array.getElem_set_self, length_drop_same, length_drop_same]
@@ -2085,7 +2655,8 @@ theorem band_table_sound {w K T m : Nat} {win : Bool} {p : Player} {tbl : BandTa
             rcases has_drop.1 hh with hh' | ⟨_, rfl, hlen⟩
             · exact hinv.mid_odd x hqk' hh'
             · omega
-          refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1 hoppTop1
+          refine ⟨quiet_band_sound hK hm hfits1 hmineLo1 hoppLo1
+            (fun x y hy1 hy2 hh => (hoppTop1 x y (by omega)).2 ⟨hy1, hy2, hh⟩)
             hmid_above1 hmid_even1 hmid_odd1 hnp1 hql hqt, ?_⟩
           by_cases hstay : (b c).length + 1 < K + 2 * m
           · -- Still strictly inside middle band: `p` replies on top in `c`, staying in `.midOdd`!
