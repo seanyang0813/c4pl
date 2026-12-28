@@ -183,5 +183,28 @@ Following Wave 1, we paused cloud spend (~\$0.59 / \$10.00 spent total; 0 active
 - **Opening-Move Verification (`9×8`):** `df-pn` root polarity (`pn=229.6k` vs `dn=69.2k` on `first@4`) diagnosed a non-winning center opening; checking `strategies/9x8-first-wins.txt` confirmed `9×8` wins from off-center **`first@3`**, and a 37s local A/B immediately showed `first@3` (`pn=7,577 < dn=8,093`) beats `first@4` (`pn=11,440 > dn=8,992`) by **−34% `pn`**. Always run open boards (`10×8`, `11×7`, `12×6`) in full `first` mode (all symmetric openings) rather than hardcoding center.
 - **Exact Fast-Exit Gates:** Adding the mathematically necessary `count_ones >= h` stone-count gate on `Frame` oracles (`dfpn.rs`) and `k_odd == 0 && lines_in(1, att_m | low_all) != 0` early-exit (`victor.rs`) lifted wide-board `12×6` local throughput **+33%** (`0.18M → 0.24M n/s`) with 14/14 soundness tests passing.
 
+---
+
+## 11. Wave 5 Parallel Genoa Spot Dual-Track Push (`c2340ed`, ~\$0.29 total / 30 min)
+
+**Hardware:** Two parallel `c3d-highmem-16` Spot VMs (`c4pl-w5-finite` in `us-central1-a` + `c4pl-w5-band` in `us-east1-b`, 16 AMD Genoa vCPUs + 128 GiB RAM each, ~30 min each, **~\$0.29 total**, cumulative spend **~\$1.29 / \$10.00**, **~\$8.71 remaining**).
+
+### A. Wave 5A Finite Frontier (`c4pl-w5-finite`, `64 GB` 8B `PackedTT`)
+
+| Target | Mode | TT Size | Nodes | Wall Time | TT Used | Verdict & Signal |
+|---|---|---:|---:|---:|---:|---|
+| **`8×8`** | `SecondWins` (`80k` states) | 16 GB (`2^31`) | 960.0M | 253.02s | 710.6M | `BUDGET` (`pn=161.8k, dn=37.8k`, `3.79M n/s`) |
+| **`9×6`** | `SecondWins` (`161k` states) | 16 GB (`2^31`) | 960.0M | 251.02s | 704.3M | `BUDGET` (`pn=115.2k, dn=13.5k`, `3.82M n/s`) |
+| **`9×8`** | `FirstWins` (**`open col 3`**) | **64 GB (`2^33`)** | ~4.0B | 1230s (cap) | **3.003B** | **`pn=83.8k` vs `dn=225.0k`** (**2.74× lower `pn`, 3.25× higher `dn` — 8.9× swing** vs Wave 4 `first@4`!) |
+
+### B. Wave 5B Infinite-Height Band (`c4pl-w5-band`, `Exact MidOdd + MidLoose Parity`, `81–89 B/state`)
+
+| Target | Geometry | Budget | Throughput | Peak RSS | Result & Key Signal |
+|---|---|---:|---:|---:|---|
+| **`6×(4+2m+2)`** | `SecondWins` ($\forall H \ge 10$ even) | **200M** | **2.90M n/s** | 5.8 GB | **ALIVE** across all 3 openings (`c0..c2 dn = 7,390 / 5,040 / 4,422` — **64× deeper** than `6×(2+2m+4)`!) |
+| **`7×(5+2m+2)`** | `¬FirstWins` (open odd $H \ge 15$) | **1.50B** | 2.03M n/s | 34.2 GB (`88.7 B/state`) | **ALIVE** across all 4 openings (`385.5M` unique states, `c0..c3 dn = 65.5k / 40.7k / 25.2k / 5.2k`, peak `c3 dn = 28.6k`) |
+| **`8×(4+2m+2)`** | `¬FirstWins` (open 8-col even $H \ge 10$) | **1.50B** | 1.75M n/s | 34.2 GB | **ALIVE** across all 4 openings (`237M+` states, **peak `c3 dn = 11,051` — 3.20× stronger** than pre-upgrade `2.00B`-node Genoa `3,454`!) |
+
+
 
 

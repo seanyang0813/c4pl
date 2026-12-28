@@ -26,7 +26,10 @@ Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v
   - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL +Frame +Victor` **PROVED `SecondWins`** in **`6.02s`** (`21.1M` nodes, `3.50M n/s`, `32 MB` TT — **4.67× fewer nodes** than Wave 1 Genoa) and compressed extracted Lean `DagTree` proofs by **−61.4%** (`299.9k → 115.9k` entries).
   - **`9×4` `SecondWins` (Dynamic `Frame` Decomposition + Allis `Victor` Set-Cover Oracle):** dropped from `1.056B` nodes / `417.5M` TT slots (`be06fab` Wave 1) to **`199.7M` nodes / `16.78M` TT slots (`128 MB`)** (**5.29× fewer nodes, 24.9× less TT RAM**, `426.4k` `Frame` hits + `112.6k` `Victor` hits, solved in **`56.04s`** on 4 devbox cores; `188.7M` nodes at `rem ≥ 6`). Verified sound across 541 randomized `ExactSolver` positions (`victor_set_cover_sound_against_exact`) and 360 search positions (`fast_ab_sound_against_exact`).
 - **Parallel `df-pn` + Merged `TSS` + Allis `Victor` (`ClaimOdd` + `Aftereven`) + O(1) `Frame` (`dfpn.rs`, `victor.rs` — 4+4 cache-line 8B `PackedTT`):**
-  - **Wave 4 16-Core AMD Genoa Spot (`0c04d23`, `+ClaimOdd +Aftereven +1-ply +50% ε`, `c3d-highmem-16`, 30m, ~\$0.145, cumulative ~\$1.00 / \$10.00):**
+  - **Wave 5A 16-Core AMD Genoa Spot (`c2340ed`, `c3d-highmem-16`, 30m, ~\$0.145, cumulative ~\$1.29 / \$10.00 incl. Wave 5B):**
+    - **`9×8` `FirstWins` (`open col 3`, true winning opening, `64 GB` TT):** pushed `3.00B` unique TT entries (`~4.0B` nodes, `1230s`) with **`pn = 83.8k` vs `dn = 225.0k`** (**2.74× lower `pn`, 3.25× higher `dn` — an 8.9× ratio swing** vs Wave 4's wrong `first@4`!).
+    - **`8×8` `SecondWins` (`80k` states) & `9×6` `SecondWins` (`161k` states):** probed `960M` nodes each (`253s` / `251s` @ `3.8M n/s`, `~705M` TT each).
+  - **Wave 4 16-Core AMD Genoa Spot (`0c04d23`, `+ClaimOdd +Aftereven +1-ply +50% ε`, `c3d-highmem-16`, 30m, ~\$0.145):**
     - **`7×6` PROVED `FirstWins` (`open col 3`) in `3.00s`** (`15.72M` nodes @ `5.24M n/s` — **11.7× faster / 55.2× fewer nodes** than Wave 2 Alpha-Beta's `35.0s / 867.3M`, and **−40.4% nodes** vs Wave 3).
     - **`8×7` PROVED `FirstWins` (`open col 3`, 56 cells — largest finite board proved by `c4pl`!) in `212.02s` (3.5m)** (`916.7M` nodes @ `4.32M n/s`, `650.5M` TT, `99.8M` direct oracle/refute hits).
     - **`9×8` (`72` cells):** Wave 4 `first@4` (`4.00B` nodes, `pn=229.6k > dn=69.2k`) exposed that center col `4` is non-winning; confirmed **`9×8` wins from off-center `first@3`** (`pn=7.6k < dn=8.1k`, −34% lower `pn` than `first@4` in 37s locally).
@@ -86,13 +89,14 @@ Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ al
 
 The experimental Rust solver extends `Band` with even-row free moves (`MidEven -> MidEvenShifted`), `FR=1` (`MidLoose`, `H_lo = K + 4`), `FullClaimEvenNu` / `FullQuietAllNu`, and **Concrete-to-Infinite Gap-Mined Exact `MidOdd` + `MidLoose/MidUsed` Parity** (`quiet_lo2_exact` / `quiet_top2_exact` + `even_cols`/`odd_cols` at **0 extra bytes** per 64B cache-line state — discovered in two iterations of `band-gap-mine` exposing `88%` and `92%` `OVERAPPROX_LO` gaps). Verified **14/14** by exhaustive concrete-board adversary replay on `4x8..6x8` (`band-verify-fr1`).
 
-- **`6×(2+2m+4)` `SecondWins`:** survived **219× longer** locally (`36.2k → 7.89M` nodes; `open c2` jumped `1.98M → 3.13M` after `MidLoose` fix).
+- **Wave 5B Genoa Spot (`c2340ed`, `Exact MidOdd + MidLoose Parity`, `c3d-highmem-16`, `us-east1-b`, 29m, ~\$0.145, `3.2B` total Band nodes):**
+  - **`6×(4+2m+2)` `SecondWins` (all even $H \ge 10$):** survived **`200M` nodes** (`60s`, `2.90M n/s`, `5.8 GB` RSS) with **zero disproofs** across all 3 symmetric openings (`c0..c2 dn = 7.4k / 5.0k / 4.4k` — **64× deeper** than `6×(2+2m+4)`!).
+  - **`7×(5+2m+2)` `¬FirstWins` (open odd $H \ge 15$):** survived **`1.50B` nodes** (`385.5M` unique states, `34.2 GB` RSS = **`88.7 B/state`**) with **zero disproofs** (`c0..c3 dn = 65.5k / 40.7k / 25.2k / 5.2k`, peak `c3 dn = 28.6k`).
+  - **`8×(4+2m+2)` `¬FirstWins` (open 8-col even $H \ge 10$):** ran **`1.50B` nodes** (`237M+` states, `34.2 GB` RSS) with **zero disproofs** and **`c3 dn` peaking at `11,051`** (**3.20× stronger** than our pre-upgrade `2.00B`-node Genoa run's `3,454`!).
 - **`8×(2+2m+2)` `¬FirstWins` (200M Genoa probe):** `c3` survived **7.1× deeper** (`6.16M → 43.6M` nodes), `c2` to `148.8M`, `c1` to `161.1M` before disproving — definitively confirming `K = 4, T = 2` (`8×(4+2m+2)`) as the minimal `w = 8` Band geometry!
-- **`8×(4+2m+2)`** (all even $H \ge 10$, 4-core `20M`): `FR=1` baseline (`pn=33,233, 148.7s`) → **`pn=29,786` (−10.4%), `113.6s` (+31% faster, `98.8 B/state`)**, with `c3` reaching **`dn=4,829`** (**1.40× stronger** than pre-upgrade `2.00B`-node Genoa `c3 dn=3,454` at 100× fewer nodes!).
-- **`7×(5+2m+2)`** (all odd $H \ge 11$, open $\ge 15$, 4-core `20M`): `FR=1` baseline (`pn=32,762, 121.2s`) → **`pn=29,318` (−10.5%), `96.1s` (+26% faster, `93.3 B/state`, `dn=6,527`)** — alive across all 4 symmetric openings.
-- **Multi-Region Cloud Spot Frontier & Pareto Runs ([`PARETO_REPORT.md`](PARETO_REPORT.md)):**
+- **Earlier Multi-Region Cloud Spot Frontier & Pareto Runs ([`PARETO_REPORT.md`](PARETO_REPORT.md)):**
   - `c3d-standard-16` (`800M` nodes, `~$0.03`): reached **2.70M nodes/s** (~35–45B nodes/\$1) and confirmed `FR=1` strictly Pareto-dominates `FR=0` (~2× `dn`, -39% to -45% `pn`).
-  - Two parallel `c3d-highmem-16` VMs (`us-central1-a` + `us-east1-b`, `4.18B` nodes in ~15 min, `~$0.15` total) with 64-byte cache-line `PackedBandKey` (cutting RAM 2.5× down to **`82.1 B/state`**): **`7×(3+2m+2)`** definitively **DISPROVED** on all 4 openings in `77.5s` (`183.2M` nodes); **`7×(5+2m+2)`** (open odd $H \ge 15$) and **`8×(4+2m+2)`** (open 8-col even $H \ge 10$) both survived **2.00B nodes each** with zero disproofs (`513M` / `425M` unique states, `66.6 GB` / `33.3 GB` RSS).
+  - Two parallel `c3d-highmem-16` VMs (`4.18B` nodes in ~15 min, `~$0.15` total) with 64-byte cache-line `PackedBandKey` (`82.1 B/state`): **`7×(3+2m+2)`** definitively **DISPROVED** on all 4 openings in `77.5s` (`183.2M` nodes).
 
 ## Repository Layout
 
