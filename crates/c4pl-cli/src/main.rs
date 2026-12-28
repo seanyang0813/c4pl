@@ -1,4 +1,5 @@
 mod band;
+mod band_opt;
 mod dfpn;
 mod difftest;
 
@@ -25,7 +26,9 @@ fn main() {
         eprintln!("  c4pl-cli mine <slean_strategies_dir> <out_lean> <out_report_md> [--max-per-corpus N]");
         eprintln!("  c4pl-cli solve-draw <w> <h> <namespace> <thm_name> <out_lean> [--chunk N]");
         eprintln!("  c4pl-cli band-discover <out_lean>");
+        eprintln!("  c4pl-cli band-opt-probe");
         eprintln!("  c4pl-cli dfpn-probe");
+        eprintln!("  c4pl-cli bench-tt");
         std::process::exit(1);
     }
 
@@ -36,8 +39,10 @@ fn main() {
         "mine" => cmd_mine(&args[2..]),
         "solve-draw" => cmd_solve_draw(&args[2..]),
         "band-discover" => cmd_band_discover(&args[2..]),
+        "band-opt-probe" => band_opt::run_band_opt_probe(),
         "dfpn-probe" => dfpn::run_probe_big(),
         "window-probe" => dfpn::run_window_probe(),
+        "bench-tt" => dfpn::run_bench_tt(),
         other => {
             eprintln!("Unknown command: {}", other);
             std::process::exit(1);

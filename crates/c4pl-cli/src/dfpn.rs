@@ -1,8 +1,8 @@
-//! Ultra-fast PL-guided Depth-First Proof-Number Search (`df-pn`) with:
-//! - Flat lock-free-style open-addressed TT (16M slots, zero HashMap/SipHash overhead)
+//! Ultra-fast PL-guided Parallel Depth-First Proof-Number Search (`df-pn`) with:
+//! - 8-byte packed `AtomicU64` 8-way cache-line-aligned TT (3× RAM density vs 24B slots, sticky solved entries)
+//! - Lock-free cooperative multi-core `df-pn` (shared TT + perturbed tie-breaking)
 //! - Specialized `h <= 3` horizontal-only bitops (`4×` fewer bit operations)
-//! - Sound `C4Lang` `TooLate` + `SafePairs` (`Nu` & `Mu`) oracles + multi-row `ColPairs` refutation
-//! - Window-fight (`Connect4/Wide.lean`) discovery for `h = 2` and `h = 3` (`w -> ∞`)
+//! - Sound `C4Lang` `TooLate` + `SafePairs` + `PairClaimEven` + `ColPairs` leaf oracles
 
 use c4pl_core::bits::*;
 use c4pl_core::syntax::*;
@@ -10,9 +10,56 @@ use c4pl_core::typecheck::typecheck;
 use c4pl_oracle::compose::{synthesize_plan, PlanConfig};
 use c4pl_oracle::duel_solver::DuelSolveConfig;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 const INF: u32 = 1_000_000_000;
+const Q_INF: u32 = 16_383; // 14-bit max (0x3FFF)
+
+/// Monotone CEILING 14-bit quantization: exact for `0..=8191`, <0.2% ceiling log-mantissa up to `5.3e8`,
+/// `16383` = `INF`. Guarantee: `unpack14(pack14(v)) >= v` for all `v <= 535_822_336` (zero df-pn stalls!).
+#[inline]
+fn pack14(v: u32) -> u64 {
+    if v >= INF {
+        return Q_INF as u64;
+    }
+    if v < 8192 {
+        return v as u64;
+    }
+    let hb = 31 - v.leading_zeros();
+    let shift = hb - 9;
+    let exp = shift - 4;
+    if exp >= 16 {
+        return (Q_INF - 1) as u64;
+    }
+    let step = 1u32 << shift;
+    let ceil_v = v.saturating_add(step - 1);
+    let hb2 = 31 - ceil_v.leading_zeros();
+    let shift2 = hb2 - 9;
+    let exp2 = shift2 - 4;
+    if exp2 >= 16 {
+        return (Q_INF - 1) as u64;
+    }
+    let mant = (ceil_v >> shift2) & 0x1FF;
+    let code = 8192 + (exp2 << 9) + mant;
+    code.min(Q_INF - 1) as u64
+}
+
+#[inline]
+fn unpack14(q: u64) -> u32 {
+    let q = q as u32;
+    if q >= Q_INF {
+        return INF;
+    }
+    if q < 8192 {
+        return q;
+    }
+    let off = q - 8192;
+    let exp = off >> 9;
+    let mant = off & 0x1FF;
+    (512 + mant) << (exp + 4)
+}
 
 #[inline]
 fn mirror_mask(w: u32, h: u32, x: Mask) -> Mask {
@@ -51,9 +98,7 @@ fn winning_fast(h: u32, x: Mask) -> Mask {
 }
 
 /// Zero-allocation sound `C4Lang` `TooLate` + `SafePairs` fast leaf synthesizer for `Nu`
-/// when it is Attacker's turn (`!def_turn`). Every `Some(expr)` is guaranteed to pass
-/// `c4pl_core::typecheck::typecheck(&expr, &goal)` and `LeanC4PL.Soundness`.
-/// Works for BOTH even and odd remaining empty cells!
+/// when it is Attacker's turn (`!def_turn`).
 fn fast_c4lang_nu_plan(w: u32, h: u32, full: Mask, def_m: Mask, att_m: Mask, next: Mask) -> Option<C4Expr> {
     let theirs_all = full ^ def_m;
     let start = next & full;
@@ -67,7 +112,6 @@ fn fast_c4lang_nu_plan(w: u32, h: u32, full: Mask, def_m: Mask, att_m: Mask, nex
         if (low | top) == top && lines_in(h + 1, att_m | low) == 0 {
             return Some(C4Expr::StaticThreat(StaticTag::TooLate));
         }
-        // SafePairs on current landing cells (100% sound even with odd empty cells!)
         let mut lands = [(0u32, 0u128); 32];
         let mut n_act = 0usize;
         for c in 0..w {
@@ -201,14 +245,11 @@ fn fast_c4lang_nu_oracle(w: u32, h: u32, full: Mask, def_m: Mask, att_m: Mask, n
     fast_c4lang_nu_plan(w, h, full, def_m, att_m, next).is_some()
 }
 
-/// Sound multi-row `ColPairs` + `ClaimEven` + `SafePairs` draw oracle for `h <= 3`
-/// (used as an ultra-fast Attacker-draw refutation oracle during `win_goal = true` search!).
+/// Sound multi-row `ColPairs` + `ClaimEven` + `SafePairs` draw oracle for `h <= 3`.
 fn fast_col_pairs_nu_h3(w: u32, h: u32, full: Mask, our_m: Mask, opp_m: Mask, next: Mask) -> bool {
-    // 1. SafePairs / TooLate / NoFourLeft — 100% sound on BOTH even and odd empty cells!
     if fast_c4lang_nu_oracle(w, h, full, our_m, opp_m, next) {
         return true;
     }
-    // 2. Multi-row column pairing + ClaimEven (requires even total empty cells)
     let empty_all = full ^ (our_m | opp_m);
     if (empty_all.count_ones() & 1) != 0 {
         return false;
@@ -297,8 +338,6 @@ fn fast_c4lang_mu_oracle(w: u32, h: u32, full: Mask, def_m: Mask, att_m: Mask, n
     if h != 3 {
         return false;
     }
-    // `PairClaimEven` for `h == 3`:
-    // Requires even total empty cells so unpaired odd columns stay even in sum.
     let empty_all = full ^ (def_m | att_m);
     if (empty_all.count_ones() & 1) != 0 {
         return false;
@@ -366,90 +405,146 @@ fn fast_c4lang_mu_oracle(w: u32, h: u32, full: Mask, def_m: Mask, att_m: Mask, n
     true
 }
 
-/// Compact flat 24-byte TT slot (`key = (def_m + next) ^ turn_tag`).
-#[derive(Clone, Copy, Default)]
-struct TtSlot {
-    key: u128,
-    phi: u32,
-    delta: u32,
-}
-
+/// Two independent 64-bit SplitMix hashes from a `u128` board key:
+/// - `h1`: bucket index
+/// - `tag36`: 36-bit non-zero signature tag (effective key ~60 bits!)
 #[inline]
-fn mix_u128(k: u128) -> usize {
-    let mut x = (k as u64) ^ ((k >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+fn hash_key_128(k: u128) -> (usize, u64) {
+    let lo = k as u64;
+    let hi = (k >> 64) as u64;
+    let mut x = lo ^ hi.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
     x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-    (x ^ (x >> 31)) as usize
+    let h1 = x ^ (x >> 31);
+
+    let mut y = hi.wrapping_add(0x517C_C1B7_2722_0A95) ^ lo.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    y ^= y >> 32;
+    y = y.wrapping_mul(0x9E37_79B1_85EB_CA87);
+    y ^= y >> 29;
+    y = y.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    let mut tag = (y ^ (y >> 32)) & 0x000F_FFFF_FFFFu64; // 36 bits
+    if tag == 0 {
+        tag = 1;
+    }
+    (h1 as usize, tag)
 }
 
-/// Fast fixed-size 4-way associative hash table (zero heap allocation during search).
-struct FlatTT {
-    slots: Vec<TtSlot>,
-    mask: usize,
-    entries: usize,
+const TAG_MASK: u64 = 0x000F_FFFF_FFFFu64; // 36 bits
+
+#[inline]
+fn encode_slot(tag: u64, phi: u32, delta: u32) -> u64 {
+    tag | (pack14(phi) << 36) | (pack14(delta) << 50)
 }
 
-impl FlatTT {
-    fn new(pow2_bits: u32) -> Self {
-        let len = 1usize << pow2_bits;
+#[inline]
+fn decode_slot(val: u64) -> (u64, u32, u32) {
+    let tag = val & TAG_MASK;
+    let phi = unpack14((val >> 36) & 0x3FFF);
+    let delta = unpack14((val >> 50) & 0x3FFF);
+    (tag, phi, delta)
+}
+
+/// Lock-free 8-byte `AtomicU64` 8-way cache-line-aligned Transposition Table.
+/// Each bucket is `8 × 8 = 64 bytes` (exact CPU cache line!).
+/// 8M slots = `64 MB` RAM (`3×` denser than 24B slots); 16M slots = `128 MB`.
+pub struct PackedTT {
+    slots: Vec<AtomicU64>,
+    bucket_mask: usize,
+    entries: AtomicU64,
+}
+
+impl PackedTT {
+    pub fn new(pow2_slots: u32) -> Self {
+        let len = 1usize << pow2_slots;
+        let mut slots = Vec::with_capacity(len);
+        slots.resize_with(len, || AtomicU64::new(0));
         Self {
-            slots: vec![TtSlot::default(); len],
-            mask: len - 1,
-            entries: 0,
+            slots,
+            bucket_mask: (len - 1) & !7usize,
+            entries: AtomicU64::new(0),
         }
     }
 
+    #[allow(dead_code)]
+    pub fn bytes(&self) -> usize {
+        self.slots.len() * 8
+    }
+
+    pub fn approx_entries(&self) -> u64 {
+        self.entries.load(Ordering::Relaxed)
+    }
+
     #[inline]
-    fn get(&self, key: u128) -> Option<(u32, u32)> {
-        let base = mix_u128(key) & !3usize & self.mask;
-        for i in 0..4 {
-            let s = self.slots[base + i];
-            if s.key == key {
-                return Some((s.phi, s.delta));
-            }
-            if s.key == 0 {
+    pub fn get(&self, key: u128) -> Option<(u32, u32)> {
+        let (h1, tag) = hash_key_128(key);
+        let base = h1 & self.bucket_mask;
+        for i in 0..8 {
+            let v = self.slots[base + i].load(Ordering::Relaxed);
+            if v == 0 {
                 return None;
+            }
+            if (v & TAG_MASK) == tag {
+                let (_, phi, delta) = decode_slot(v);
+                return Some((phi, delta));
             }
         }
         None
     }
 
     #[inline]
-    fn insert(&mut self, key: u128, phi: u32, delta: u32) {
-        let base = mix_u128(key) & !3usize & self.mask;
+    pub fn insert(&self, key: u128, phi: u32, delta: u32) {
+        let (h1, tag) = hash_key_128(key);
+        let base = h1 & self.bucket_mask;
+        let new_val = encode_slot(tag, phi, delta);
+        let new_solved = phi == 0 || delta == 0;
+
         let mut replace_i = 0usize;
         let mut min_score = u64::MAX;
-        for i in 0..4 {
-            let s = &mut self.slots[base + i];
-            if s.key == key {
-                s.phi = phi;
-                s.delta = delta;
+
+        for i in 0..8 {
+            let v = self.slots[base + i].load(Ordering::Relaxed);
+            if v == 0 {
+                if self.slots[base + i]
+                    .compare_exchange(0, new_val, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    self.entries.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                // Raced with another thread: re-read slot
+                let v2 = self.slots[base + i].load(Ordering::Relaxed);
+                let (st2, sp2, sd2) = decode_slot(v2);
+                if st2 == tag {
+                    if !((sp2 == 0 || sd2 == 0) && !new_solved) {
+                        self.slots[base + i].store(new_val, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                continue;
+            }
+            let (st, sp, sd) = decode_slot(v);
+            if st == tag {
+                if (sp == 0 || sd == 0) && !new_solved {
+                    return;
+                }
+                self.slots[base + i].store(new_val, Ordering::Relaxed);
                 return;
             }
-            if s.key == 0 {
-                s.key = key;
-                s.phi = phi;
-                s.delta = delta;
-                self.entries += 1;
-                return;
-            }
-            // Prefer keeping solved entries (phi == 0 || delta == 0) over unsolved ones
-            let score = if s.phi == 0 || s.delta == 0 {
+            let score = if sp == 0 || sd == 0 {
                 u64::MAX - 1
             } else {
-                (s.phi as u64) + (s.delta as u64)
+                (sp as u64) + (sd as u64)
             };
             if score < min_score {
                 min_score = score;
                 replace_i = i;
             }
         }
-        let s = &mut self.slots[base + replace_i];
-        s.key = key;
-        s.phi = phi;
-        s.delta = delta;
+        if min_score < u64::MAX - 1 || new_solved {
+            self.slots[base + replace_i].store(new_val, Ordering::Relaxed);
+        }
     }
 }
 
@@ -459,7 +554,9 @@ pub struct DfpnBigSolver {
     pub win_goal: bool,
     pub use_mirror: bool,
     pub full: Mask,
-    tt: FlatTT,
+    pub tt: Arc<PackedTT>,
+    pub stop: Arc<AtomicBool>,
+    pub tid: u32,
     pub nodes: u64,
     pub oracle_hits: u64,
     pub refute_hits: u64,
@@ -468,14 +565,25 @@ pub struct DfpnBigSolver {
 }
 
 impl DfpnBigSolver {
-    pub fn new_with_opts(w: u32, h: u32, win_goal: bool, use_mirror: bool, tt_bits: u32, max_nodes: u64) -> Self {
+    pub fn new_with_shared(
+        w: u32,
+        h: u32,
+        win_goal: bool,
+        use_mirror: bool,
+        tt: Arc<PackedTT>,
+        stop: Arc<AtomicBool>,
+        tid: u32,
+        max_nodes: u64,
+    ) -> Self {
         Self {
             w,
             h,
             win_goal,
             use_mirror,
             full: rows(h, h, w),
-            tt: FlatTT::new(tt_bits),
+            tt,
+            stop,
+            tid,
             nodes: 0,
             oracle_hits: 0,
             refute_hits: 0,
@@ -484,9 +592,22 @@ impl DfpnBigSolver {
         }
     }
 
+    pub fn new_with_opts(w: u32, h: u32, win_goal: bool, use_mirror: bool, tt_bits: u32, max_nodes: u64) -> Self {
+        Self::new_with_shared(
+            w,
+            h,
+            win_goal,
+            use_mirror,
+            Arc::new(PackedTT::new(tt_bits)),
+            Arc::new(AtomicBool::new(false)),
+            0,
+            max_nodes,
+        )
+    }
+
     #[allow(dead_code)]
     pub fn new(w: u32, h: u32, win_goal: bool, max_nodes: u64) -> Self {
-        Self::new_with_opts(w, h, win_goal, true, 23, max_nodes) // 8M slots = 192 MB
+        Self::new_with_opts(w, h, win_goal, true, 23, max_nodes) // 8M slots = 64 MB
     }
 
     #[inline]
@@ -501,7 +622,6 @@ impl DfpnBigSolver {
         } else {
             (def_m, att_m, next)
         };
-        // Bit 127 encodes `def_turn` (safe whenever `w * (h + 1) <= 127`)
         let raw = cm.wrapping_add(cnx);
         let key = if def_turn { raw | (1u128 << 127) } else { raw };
         (key, cm, co, cnx)
@@ -565,14 +685,13 @@ impl DfpnBigSolver {
         if p0 >= th_phi || d0 >= th_delta {
             return;
         }
-        if self.nodes >= self.max_nodes {
+        if self.nodes >= self.max_nodes || ((self.nodes & 1023) == 0 && self.stop.load(Ordering::Relaxed)) {
             return;
         }
         self.nodes += 1;
 
         let (key, cm, co, cnx) = self.tt_key(def_m, att_m, next, def_turn);
 
-        // Run fast sound PL oracles ONCE on first visit (cached directly in `tt`!)
         if self.tt.get(key).is_none() {
             if !def_turn {
                 if !self.win_goal {
@@ -684,7 +803,7 @@ impl DfpnBigSolver {
         }
 
         loop {
-            if self.nodes >= self.max_nodes {
+            if self.nodes >= self.max_nodes || ((self.nodes & 1023) == 0 && self.stop.load(Ordering::Relaxed)) {
                 return;
             }
             let mut min_delta = INF;
@@ -692,6 +811,8 @@ impl DfpnBigSolver {
             let mut sum_phi: u64 = 0;
             let mut best_i = 0usize;
             let mut best_phi = 0u32;
+            let mut best_cd = INF;
+            let mut best_rank = u64::MAX;
 
             for i in 0..nm {
                 let bit = child_bits[i];
@@ -705,10 +826,24 @@ impl DfpnBigSolver {
                 if cd < min_delta {
                     min2_delta = min_delta;
                     min_delta = cd;
-                    best_i = i;
-                    best_phi = cp;
                 } else if cd < min2_delta {
                     min2_delta = cd;
+                }
+                // Cooperative multi-core diversity: helper threads perturb ties/near-ties only
+                // while keeping `best_cd < th_phi` so every recursive call strictly advances!
+                let rank = if self.tid == 0 || cd == 0 || cd >= th_phi {
+                    ((cd as u64) << 4) | (i as u64 & 15)
+                } else {
+                    let jitter = (((key as u64) ^ (i as u64).wrapping_mul(0x9E37_79B9) ^ ((self.tid as u64) << 11) ^ (self.nodes >> 6)) & 3)
+                        * ((self.tid as u64).min(2));
+                    let cand_cd = (cd as u64).saturating_add(jitter).min((th_phi - 1) as u64);
+                    (cand_cd << 4) | ((i as u64 + self.tid as u64) & 15)
+                };
+                if rank < best_rank {
+                    best_rank = rank;
+                    best_i = i;
+                    best_phi = cp;
+                    best_cd = cd;
                 }
             }
 
@@ -721,7 +856,7 @@ impl DfpnBigSolver {
             }
 
             let c_th_phi = (th_delta as u64 + best_phi as u64 - sum_phi).min(INF as u64) as u32;
-            let c_th_delta = th_phi.min(min2_delta.saturating_add(1));
+            let c_th_delta = th_phi.min(min2_delta.max(best_cd).saturating_add(1));
 
             let bit = child_bits[best_i];
             let nx = after(next, bit);
@@ -746,6 +881,76 @@ impl DfpnBigSolver {
         self.mid(def_m, att_m, next, def_turn, INF, INF);
         let (phi, delta) = self.lookup(def_m, att_m, next, def_turn);
         if def_turn { (phi, delta) } else { (delta, phi) }
+    }
+
+    /// Cooperative multi-core `df-pn` sharing ONE 8-byte `AtomicU64` `PackedTT` across `n_threads`!
+    pub fn solve_pos_parallel(
+        w: u32,
+        h: u32,
+        win_goal: bool,
+        use_mirror: bool,
+        tt_bits: u32,
+        n_threads: u32,
+        max_nodes_per_thread: u64,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        def_turn: bool,
+    ) -> ((u32, u32), u64, u64, u64, Arc<PackedTT>) {
+        let tt = Arc::new(PackedTT::new(tt_bits));
+        let stop = Arc::new(AtomicBool::new(false));
+        let tot_nodes = AtomicU64::new(0);
+        let tot_or = AtomicU64::new(0);
+        let tot_ref = AtomicU64::new(0);
+
+        std::thread::scope(|sc| {
+            for tid in 0..n_threads {
+                let tt_c = Arc::clone(&tt);
+                let stop_c = Arc::clone(&stop);
+                let tn = &tot_nodes;
+                let to = &tot_or;
+                let tr = &tot_ref;
+                sc.spawn(move || {
+                    let mut s = DfpnBigSolver::new_with_shared(
+                        w,
+                        h,
+                        win_goal,
+                        use_mirror,
+                        tt_c,
+                        stop_c.clone(),
+                        tid,
+                        max_nodes_per_thread,
+                    );
+                    let (pn, dn) = s.solve_pos(def_m, att_m, next, def_turn);
+                    if pn == 0 || dn == 0 {
+                        stop_c.store(true, Ordering::Relaxed);
+                    }
+                    tn.fetch_add(s.nodes, Ordering::Relaxed);
+                    to.fetch_add(s.oracle_hits, Ordering::Relaxed);
+                    tr.fetch_add(s.refute_hits, Ordering::Relaxed);
+                });
+            }
+        });
+
+        let checker = DfpnBigSolver::new_with_shared(
+            w,
+            h,
+            win_goal,
+            use_mirror,
+            Arc::clone(&tt),
+            stop,
+            0,
+            0,
+        );
+        let (phi, delta) = checker.lookup(def_m, att_m, next, def_turn);
+        let res = if def_turn { (phi, delta) } else { (delta, phi) };
+        (
+            res,
+            tot_nodes.load(Ordering::Relaxed),
+            tot_or.load(Ordering::Relaxed),
+            tot_ref.load(Ordering::Relaxed),
+            tt,
+        )
     }
 
     fn try_leaf_plan(&self, def2: Mask, att1: Mask, nx2: Mask, kappa: Polarity, cfg: PlanConfig) -> Option<C4Expr> {
@@ -955,7 +1160,6 @@ impl DfpnBigSolver {
     }
 }
 
-/// Construct the `Wide.lean` small window board `V(m, h, spare_empty)` of width `w = m + 3`.
 fn make_window_pos(m: u32, h: u32, spare_empty: u32) -> (u32, Mask, Mask, Mask) {
     let w = m + 3;
     let att_m = column(h, h, m);
@@ -975,66 +1179,99 @@ fn make_window_pos(m: u32, h: u32, spare_empty: u32) -> (u32, Mask, Mask, Mask) 
     (w, def_m, att_m, next)
 }
 
-pub fn run_window_probe() {
-    println!("=== SANITY CHECK: h=3 m=7 spare=0 with PairClaimEven (must be ATT_DRAWS) ===");
+/// Apples-to-apples benchmark of 8-byte `AtomicU64` `PackedTT` (1 core vs 4 cooperative cores)
+/// against our previous 24-byte `FlatTT` baseline (`18.31s`, `192 MB` on `h=2 m=11 open=5`)!
+pub fn run_bench_tt() {
+    println!("=== A/B BENCHMARK: 8B AtomicU64 PackedTT (64 MB) vs old 24B FlatTT (192 MB, 18.31s) ===");
+    let (w, def_m, att_m, next) = make_window_pos(11, 2, 1);
+    let b5 = landing(2, next, 5);
+    let def1 = def_m | b5;
+    let nx1 = after(next, b5);
+
+    // 1. Single-core 8B PackedTT (64 MB vs old 192 MB = 3x less RAM!)
     {
-        let (w, def_m, att_m, next) = make_window_pos(7, 3, 0);
         let t0 = Instant::now();
-        let mut s = DfpnBigSolver::new_with_opts(w, 3, true, false, 22, 2_000_000);
-        let (pn, dn) = s.solve_pos(def_m, att_m, next, true);
+        for v in [0u32,1,2,8191,8192,8193,10000,10001,65535,100000,1000000,INF] { let q = pack14(v); let u = unpack14(q); assert!(u >= v && (!(v < 8192 || v >= INF) || u == v), "pack14 bug v={} q={} u={}", v, q, u); }
+        let mut s = DfpnBigSolver::new_with_opts(w, 2, true, false, 24, 20_000_000);
+        let (pn, dn) = s.solve_pos(def1, att_m, nx1, false);
+        let dt = t0.elapsed().as_secs_f64();
         let st = if pn == 0 { "DEF_WINS!!" } else if dn == 0 { "ATT_DRAWS" } else { "BUDGET" };
-        println!("h=3 m= 7 spare=0: {:10} | pn={:<8} dn={:<8} nodes={:<8} win_or={:<6} ref={:<6} ({:.2}s)",
-            st, pn, dn, s.nodes, s.oracle_hits, s.refute_hits, t0.elapsed().as_secs_f64());
+        println!(
+            "[1-core 8B PackedTT 64MB]  h=2 m=11 open=5: {:10} | pn={} dn={} or={} ref={} nodes={:<8} tt_used={:<8} ({:.2}s, {:.0}k n/s)",
+            st, pn, dn, s.oracle_hits, s.refute_hits,
+            s.nodes,
+            s.tt.approx_entries(),
+            dt,
+            s.nodes as f64 / (dt * 1000.0 + 1e-9)
+        );
     }
 
-    println!("\n=== 4-CORE PARALLEL FRONTIER: h=3 m=11 spare=0 (openings c0=4,5,6,7) ===");
-    std::thread::scope(|sc| {
-        for &c0 in &[4u32, 5, 6, 7] {
-            sc.spawn(move || {
-                let (w, def_m, att_m, next) = make_window_pos(11, 3, 0);
-                let b = landing(3, next, c0);
-                let t0 = Instant::now();
-                let mut s = DfpnBigSolver::new_with_opts(w, 3, true, false, 23, 15_000_000);
-                let (pn, dn) = s.solve_pos(def_m | b, att_m, after(next, b), false);
-                let dt = t0.elapsed().as_secs_f64();
-                let st = if pn == 0 { "DEF_WINS!!" } else if dn == 0 { "ATT_DRAWS" } else { "BUDGET" };
-                println!("h=3 m=11 open={:2}: {:10} | pn={:<8} dn={:<8} nodes={:<9} win_or={:<7} ref={:<7} ({:.2}s)",
-                    c0, st, pn, dn, s.nodes, s.oracle_hits, s.refute_hits, dt);
-            });
-        }
-    });
+    // 2. 4-core cooperative 8B PackedTT (shared 64 MB TT!)
+    {
+        let t0 = Instant::now();
+        let ((pn, dn), nodes, win_or, ref_h, tt) = DfpnBigSolver::solve_pos_parallel(
+            w, 2, true, false, 24, 4, 10_000_000, def1, att_m, nx1, false,
+        );
+        let dt = t0.elapsed().as_secs_f64();
+        let st = if pn == 0 { "DEF_WINS!!" } else if dn == 0 { "ATT_DRAWS" } else { "BUDGET" };
+        println!(
+            "[4-core 8B PackedTT 64MB]  h=2 m=11 open=5: {:10} | nodes={:<8} tt_used={:<8} or={} ref={} ({:.2}s, {:.0}k n/s)",
+            st,
+            nodes,
+            tt.approx_entries(),
+            win_or,
+            ref_h,
+            dt,
+            nodes as f64 / (dt * 1000.0 + 1e-9)
+        );
+    }
 
-    println!("\n=== 4-CORE PARALLEL FRONTIER: h=3 m=13 spare=0 (openings c0=5,6,7,8) ===");
-    std::thread::scope(|sc| {
-        for &c0 in &[5u32, 6, 7, 8] {
-            sc.spawn(move || {
-                let (w, def_m, att_m, next) = make_window_pos(13, 3, 0);
-                let b = landing(3, next, c0);
-                let t0 = Instant::now();
-                let mut s = DfpnBigSolver::new_with_opts(w, 3, true, false, 23, 15_000_000);
-                let (pn, dn) = s.solve_pos(def_m | b, att_m, after(next, b), false);
-                let dt = t0.elapsed().as_secs_f64();
-                let st = if pn == 0 { "DEF_WINS!!" } else if dn == 0 { "ATT_DRAWS" } else { "BUDGET" };
-                println!("h=3 m=13 open={:2}: {:10} | pn={:<8} dn={:<8} nodes={:<9} win_or={:<7} ref={:<7} ({:.2}s)",
-                    c0, st, pn, dn, s.nodes, s.oracle_hits, s.refute_hits, dt);
-            });
-        }
-    });
+    // 3. 4-core cooperative on h=3 m=7 spare=0 (sanity check)
+    {
+        let (w7, d7, a7, n7) = make_window_pos(7, 3, 0);
+        let t0 = Instant::now();
+        let ((pn, dn), nodes, win_or, ref_h, tt) = DfpnBigSolver::solve_pos_parallel(
+            w7, 3, true, false, 22, 4, 2_000_000, d7, a7, n7, true,
+        );
+        let dt = t0.elapsed().as_secs_f64();
+        let st = if pn == 0 { "DEF_WINS!!" } else if dn == 0 { "ATT_DRAWS" } else { "BUDGET" };
+        println!(
+            "[4-core 8B PackedTT 32MB]  h=3 m= 7 spare=0: {:10} | nodes={:<8} tt_used={:<8} or={} ref={} ({:.2}s, {:.0}k n/s)",
+            st,
+            nodes,
+            tt.approx_entries(),
+            win_or,
+            ref_h,
+            dt,
+            nodes as f64 / (dt * 1000.0 + 1e-9)
+        );
+    }
 
-    println!("\n=== 4-CORE PARALLEL FRONTIER: FULL 13x3 (First tries to WIN, openings c0=6,5,4,3) ===");
-    std::thread::scope(|sc| {
-        for &c0 in &[6u32, 5, 4, 3] {
-            sc.spawn(move || {
-                let t0 = Instant::now();
-                let mut s = DfpnBigSolver::new_with_opts(13, 3, true, true, 23, 15_000_000);
-                let (pn, dn) = s.solve_from_open(c0);
-                let dt = t0.elapsed().as_secs_f64();
-                let st = if pn == 0 { "FIRST_WINS!!" } else if dn == 0 { "SEC_DRAWS" } else { "BUDGET" };
-                println!("13x3 first-win open={:2}: {:12} | pn={:<8} dn={:<8} nodes={:<9} win_or={:<7} ref={:<7} ({:.2}s)",
-                    c0, st, pn, dn, s.nodes, s.oracle_hits, s.refute_hits, dt);
-            });
-        }
-    });
+    // 4. 4-core cooperative on 9x4 (SecondWins, 36 cells, h=4!)
+    {
+        let t0 = Instant::now();
+        let ((pn, dn), nodes, win_or, ref_h, tt) = DfpnBigSolver::solve_pos_parallel(
+            9, 4, true, true, 23, 4, 5_000_000, 0, 0, bottom(4, 9), false,
+        );
+        let dt = t0.elapsed().as_secs_f64();
+        let st = if pn == 0 { "SEC_WINS!!" } else if dn == 0 { "FIRST_OK" } else { "BUDGET" };
+        println!(
+            "[4-core 8B PackedTT 64MB]  9x4 SecondWins:  {:10} | pn={} dn={} nodes={:<8} tt={} or={} ref={} ({:.2}s, {:.0}k n/s)",
+            st,
+            pn,
+            dn,
+            nodes,
+            tt.approx_entries(),
+            win_or,
+            ref_h,
+            dt,
+            nodes as f64 / (dt * 1000.0 + 1e-9)
+        );
+    }
+}
+
+pub fn run_window_probe() {
+    run_bench_tt();
 }
 
 pub fn run_probe_big() {
@@ -1068,7 +1305,7 @@ pub fn run_probe_big() {
             s.nodes,
             s.oracle_hits,
             s.forced_hits,
-            s.tt.entries,
+            s.tt.approx_entries(),
             t0.elapsed().as_secs_f64(),
             extra
         );
