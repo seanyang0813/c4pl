@@ -40,6 +40,17 @@ fn main() {
         "solve-draw" => cmd_solve_draw(&args[2..]),
         "band-discover" => cmd_band_discover(&args[2..]),
         "band-opt-probe" => band_opt::run_band_opt_probe(),
+        "band-verify-fr1" => band_opt::run_band_verify_fr1(),
+        "band-8-attack" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(2);
+            let budget = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(20_000_000);
+            let fr1 = args.get(6).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) != 0;
+            band_opt::run_band8_attack(w, k, t, budget, fr1);
+        }
+        "band-seven-full" => band_opt::run_band_seven_full_experiment(),
+        "band-ablation" => band_opt::run_band_ablation(),
         "band-export-opt" => band_opt::run_band_export_opt(
             args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
         ),

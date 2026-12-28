@@ -954,3 +954,171 @@ pub fn typecheck(e: &C4Expr, g: &Goal) -> bool {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_col_goal(w: u32, h: u32, footprint: Mask, threats: ThreatMask) -> Goal {
+        let (mine0, opp0, next0) = second_start(w, h);
+        Goal {
+            w,
+            h,
+            mine0,
+            opp0,
+            next0,
+            footprint,
+            threats,
+            tempo: TempoKind::ZERO,
+            kappa: Polarity::Nu,
+        }
+    }
+
+    #[test]
+    fn valid_claim_even_and_frame_on_narrow_board() {
+        // On a 3x4 board, no horizontal/diagonal 4-in-a-row exists; only vertical threats exist.
+        // Partitioning columns {0} and {1, 2} via Frame with vertical threats split per region passes.
+        let g = Goal::second(3, 4, Polarity::Nu);
+        let t_all = ThreatMask::all(3, 4);
+        assert_eq!(t_all.h, 0);
+        assert_eq!(t_all.u, 0);
+        assert_eq!(t_all.d, 0);
+
+        let f0 = 1u128 << 0;
+        let f1 = 1u128 << 1;
+        let f2 = 1u128 << 2;
+        let v0 = lines_in(1, column(4, 4, 0));
+        let v1 = lines_in(1, column(4, 4, 1));
+        let v2 = lines_in(1, column(4, 4, 2));
+
+        let g0 = empty_col_goal(3, 4, f0, ThreatMask { v: v0, h: 0, u: 0, d: 0 });
+        let g1 = empty_col_goal(3, 4, f1, ThreatMask { v: v1, h: 0, u: 0, d: 0 });
+        let g2 = empty_col_goal(3, 4, f2, ThreatMask { v: v2, h: 0, u: 0, d: 0 });
+        let g12 = empty_col_goal(3, 4, f1 | f2, ThreatMask { v: v1 | v2, h: 0, u: 0, d: 0 });
+
+        assert!(typecheck(&C4Expr::ClaimEven(0), &g0));
+        assert!(typecheck(&C4Expr::ClaimEven(1), &g1));
+        assert!(typecheck(&C4Expr::ClaimEven(2), &g2));
+
+        let e12 = C4Expr::Frame(
+            Box::new(g1),
+            Box::new(C4Expr::ClaimEven(1)),
+            Box::new(g2),
+            Box::new(C4Expr::ClaimEven(2)),
+        );
+        assert!(typecheck(&e12, &g12));
+
+        let e012 = C4Expr::Frame(
+            Box::new(g0),
+            Box::new(C4Expr::ClaimEven(0)),
+            Box::new(g12),
+            Box::new(e12),
+        );
+        assert!(typecheck(&e012, &g));
+        assert!(typecheck(&C4Expr::Mirror(Box::new(e012)), &g));
+    }
+
+    #[test]
+    fn reject_claim_even_on_odd_height_column() {
+        // On a 3x5 board, each column has odd remaining height (5), so ClaimEven must be rejected.
+        let g0 = empty_col_goal(3, 5, 1u128 << 0, ThreatMask { v: lines_in(1, column(5, 5, 0)), h: 0, u: 0, d: 0 });
+        assert!(!typecheck(&C4Expr::ClaimEven(0), &g0));
+    }
+
+    #[test]
+    fn reject_frame_with_cross_boundary_horizontal_threat() {
+        // On a 4x4 board, columns {0, 1} and {2, 3} are disjoint, BUT horizontal 4-in-a-row
+        // lines cross the boundary between {0, 1} and {2, 3}! Even if each side tries to claim
+        // vertical + horizontal threats locally, neither region can stop the opponent from
+        // completing a cross-boundary horizontal threat at row 0 (even row).
+        let g = Goal::second(4, 4, Polarity::Nu);
+        let t_all = ThreatMask::all(4, 4);
+        assert_ne!(t_all.h, 0, "4x4 must have cross-boundary horizontal threats");
+
+        let f_left = (1u128 << 0) | (1u128 << 1);
+        let f_right = (1u128 << 2) | (1u128 << 3);
+
+        // Attempt 1: omit cross-boundary horizontal threats from both subgoals -> Frame must reject (union doesn't cover g.threats).
+        let t_v_left = ThreatMask { v: lines_in(1, column(4, 4, 0) | column(4, 4, 1)), h: 0, u: 0, d: 0 };
+        let t_v_right = ThreatMask { v: lines_in(1, column(4, 4, 2) | column(4, 4, 3)), h: 0, u: 0, d: 0 };
+        let g_left = empty_col_goal(4, 4, f_left, t_v_left);
+        let g_right = empty_col_goal(4, 4, f_right, t_v_right);
+        let e_left = C4Expr::Pair(0, 1);
+        let e_right = C4Expr::Pair(2, 3);
+        let bad_frame_uncovered = C4Expr::Frame(
+            Box::new(g_left),
+            Box::new(e_left.clone()),
+            Box::new(g_right),
+            Box::new(e_right.clone()),
+        );
+        assert!(!typecheck(&bad_frame_uncovered, &g));
+
+        // Attempt 2: assign cross-boundary horizontal threats to left subgoal -> left Pair(0, 1) must reject
+        // because opponent can play row 0 in cols 0,1 and outside cols 2,3!
+        let mut g_left_all_h = g_left;
+        g_left_all_h.threats.h = t_all.h;
+        g_left_all_h.threats.u = t_all.u;
+        g_left_all_h.threats.d = t_all.d;
+        let bad_frame_assigned = C4Expr::Frame(
+            Box::new(g_left_all_h),
+            Box::new(e_left),
+            Box::new(g_right),
+            Box::new(e_right),
+        );
+        assert!(!typecheck(&bad_frame_assigned, &g));
+    }
+
+    #[test]
+    fn reject_frame_with_overlapping_footprints() {
+        let g = Goal::second(3, 4, Polarity::Nu);
+        let v01 = ThreatMask { v: lines_in(1, column(4, 4, 0) | column(4, 4, 1)), h: 0, u: 0, d: 0 };
+        let v12 = ThreatMask { v: lines_in(1, column(4, 4, 1) | column(4, 4, 2)), h: 0, u: 0, d: 0 };
+        let g1 = empty_col_goal(3, 4, (1u128 << 0) | (1u128 << 1), v01);
+        let g2 = empty_col_goal(3, 4, (1u128 << 1) | (1u128 << 2), v12);
+        let bad = C4Expr::Frame(
+            Box::new(g1),
+            Box::new(C4Expr::Pair(0, 1)),
+            Box::new(g2),
+            Box::new(C4Expr::Pair(1, 2)),
+        );
+        assert!(!typecheck(&bad, &g));
+    }
+
+    #[test]
+    fn reject_handoff_without_tempo_obligation() {
+        // Linear Handoff requires subgoal 1 to spill (tout=true) and subgoal 2 to accept (tin=true).
+        // Using TempoKind::ZERO on both subgoals must be rejected.
+        let g = Goal::second(2, 4, Polarity::Nu);
+        let g0 = empty_col_goal(2, 4, 1u128 << 0, ThreatMask { v: lines_in(1, column(4, 4, 0)), h: 0, u: 0, d: 0 });
+        let g1 = empty_col_goal(2, 4, 1u128 << 1, ThreatMask { v: lines_in(1, column(4, 4, 1)), h: 0, u: 0, d: 0 });
+        let bad = C4Expr::Handoff(
+            Box::new(g0),
+            Box::new(C4Expr::ClaimEven(0)),
+            Box::new(g1),
+            Box::new(C4Expr::ClaimEven(1)),
+        );
+        assert!(!typecheck(&bad, &g));
+    }
+
+    #[test]
+    fn reject_duel_missing_opponent_move_branch() {
+        let g = empty_col_goal(2, 4, (1u128 << 0) | (1u128 << 1), ThreatMask::all(2, 4));
+        let dt = DuelTable {
+            cols: vec![0, 1],
+            states: vec![DuelState {
+                ob: g.opp0,
+                pb: g.mine0,
+                nx: g.next0,
+                tempo: TempoKind::ZERO,
+                kappa: Polarity::Nu,
+                exit: None,
+                handoff: None,
+                // Missing all opponent column moves!
+                moves: vec![],
+            }],
+        };
+        assert!(!typecheck(&C4Expr::Duel(dt.clone()), &g));
+        let ce = check_duel_detailed(&dt, &g);
+        assert!(matches!(ce, Err(DuelCounterexample::MissingMove { opp_col: 0, .. })));
+    }
+}

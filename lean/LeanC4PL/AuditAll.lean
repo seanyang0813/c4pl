@@ -6,6 +6,7 @@ import LeanC4PL.Exports.B6x5
 import LeanC4PL.Exports.B7x6CompactCert
 import LeanC4PL.Exports.DiscoveredRules
 import LeanC4PL.Exports.InfiniteHeights
+import LeanC4PL.Exports.Band4x3m2Cert
 import LeanC4PL.Exports.Band5x2m2Cert
 import LeanC4PL.Exports.Band6x2m2Cert
 
@@ -46,5 +47,6 @@ with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
 #print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_4_even_all
 #print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_5_even_all
 #print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_4_even_band
+#print axioms LeanC4PL.Exports.Band4x3m2Cert.not_firstWins_4_odd_band
 #print axioms LeanC4PL.Exports.Band5x2m2Cert.not_firstWins_5_even_band
 #print axioms LeanC4PL.Exports.Band6x2m2Cert.not_firstWins_6_even_band

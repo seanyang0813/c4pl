@@ -110,43 +110,51 @@ fn rows_mask(h: u32, k: u32, w: u32) -> u128 {
     acc
 }
 
-fn row_mask_lo(w: u32, k: u32) -> u128 {
-    rows_mask(k + 3, k, w) ^ rows_mask(k + 3, k - 1, w)
+fn row_mask_lo(w: u32, h_lo: u32, k: u32) -> u128 {
+    rows_mask(h_lo, k, w) ^ rows_mask(h_lo, k - 1, w)
 }
 
-fn col_row_k1_lo(w: u32, k: u32, mask16: u16) -> u128 {
+fn col_row_k1_lo(w: u32, h_lo: u32, k: u32, mask16: u16) -> u128 {
     let mut acc = 0u128;
     for c in 0..w {
         if ((mask16 >> c) & 1) != 0 {
-            acc |= 1u128 << bit(k + 3, c, k - 1);
+            acc |= 1u128 << bit(h_lo, c, k - 1);
         }
     }
     acc
 }
 
 /// Sound bottom-zone quietness with `shifted` (even-row free move) AND `loose` (`FR=1`) support:
-/// - Unshifted `p` at `K-1`: `q` can only get `K` (`<< 1`) and `K+2` (`<< 3`).
-/// - Shifted `p` at `K-1`: `q` can get `K, K+1, K+2` (`<< 1 | << 2 | << 3`).
-/// - `q` at `K-1` (normal): `p` answered at `K`, so `q` can get `K+1, K+2` (`<< 2 | << 3`).
-/// - `q` at `K-1` (`loose` / `FR=1`): `q` can ALSO get row `K` (`ml << 1`) AS AN UNSUPPORTED CELL (included in `v` and vertical `hit(1)`!).
-fn quiet_lo2(w: u32, k: u32, mine_lo: u128, opp_lo: u128, shifted: u16, loose: u16) -> bool {
-    let h = k + 3;
-    let rm = row_mask_lo(w, k);
+/// - Standard (`h_lo = K + 3`, `loose = 0`): unsupported cells are `< K`, so any line lies in `0 .. K + 2`.
+/// - With `FR=1` (`h_lo = K + 4`): row `K` can be unsupported (`loose_k`), so a diagonal line through
+///   row `K` can reach row `K + 3` (`<< 4`), which still stays strictly below `Top(0) = K + 2*m` for `m >= 2`!
+/// - Unshifted `p` at `K-1`: `q` can only get even offsets above `K`: `K` (`<< 1`), `K+2` (`<< 3`).
+/// - Shifted `p` at `K-1`: `q` can get `K, K+1, K+2` (and `K+3` when `h_lo >= K + 4`).
+/// - `q` at `K-1` (normal): `p` answered at `K`, so `q` can get `K+1, K+2` (and `K+3` when `h_lo >= K + 4`).
+/// - `q` at `K-1` (`loose` / `FR=1`): `q` can ALSO get row `K` (`ml << 1`) AS AN UNSUPPORTED CELL (in `v` and vertical `hit(1)`).
+fn quiet_lo2(w: u32, h_lo: u32, k: u32, mine_lo: u128, opp_lo: u128, shifted: u16, loose: u16) -> bool {
+    let rm = row_mask_lo(w, h_lo, k);
     let mp = mine_lo & rm;
     let mq = opp_lo & rm;
-    let ms = mp & col_row_k1_lo(w, k, shifted);
-    let ml = mq & col_row_k1_lo(w, k, loose);
+    let ms = mp & col_row_k1_lo(w, h_lo, k, shifted);
+    let ml = mq & col_row_k1_lo(w, h_lo, k, loose);
     let loose_k = ml << 1; // unsupported cell at row K!
-    let highs = (mp << 1) | (mp << 3) | (ms << 2) | loose_k | (mq << 2) | (mq << 3);
-    let v = (opp_lo & ((opp_lo << 1) | rows_mask(h, 1, w))) | loose_k;
+    let mut highs = (mp << 1) | (mp << 3) | (ms << 2) | loose_k | (mq << 2) | (mq << 3);
+    if h_lo >= k + 4 {
+        highs |= (ms << 4) | (mq << 4);
+    }
+    let v = (opp_lo & ((opp_lo << 1) | rows_mask(h_lo, 1, w))) | loose_k;
     let n = opp_lo | highs;
-    !hit(1, opp_lo | loose_k) && !through(h + 1, n, v) && !through(h + 2, n, v) && !through(h, n, v)
+    !hit(1, opp_lo | loose_k)
+        && !through(h_lo + 1, n, v)
+        && !through(h_lo + 2, n, v)
+        && !through(h_lo, n, v)
 }
 
-fn project_row_k1(w: u32, k: u32, t: u32, mask: u128) -> u128 {
+fn project_row_k1(w: u32, h_lo: u32, k: u32, t: u32, mask: u128) -> u128 {
     let mut acc = 0u128;
     for c in 0..w {
-        if (mask >> bit(k + 3, c, k - 1)) & 1 == 1 {
+        if (mask >> bit(h_lo, c, k - 1)) & 1 == 1 {
             acc |= 1u128 << bit(t + 3, c, 0);
         }
     }
@@ -164,10 +172,10 @@ fn project_shifted_top(w: u32, t: u32, shifted: u16) -> u128 {
 }
 
 /// Sound top-zone quietness with `shifted` (even-row free move) support.
-fn quiet_top2(w: u32, k: u32, t: u32, mine_lo: u128, opp_lo: u128, opp_top: u128, shifted: u16) -> bool {
+fn quiet_top2(w: u32, h_lo: u32, k: u32, t: u32, mine_lo: u128, opp_lo: u128, opp_top: u128, shifted: u16) -> bool {
     let h = t + 3;
-    let fp = project_row_k1(w, k, t, mine_lo);
-    let fq = project_row_k1(w, k, t, opp_lo);
+    let fp = project_row_k1(w, h_lo, k, t, mine_lo);
+    let fq = project_row_k1(w, h_lo, k, t, opp_lo);
     let fs = fp & project_shifted_top(w, t, shifted);
     let f_odd_top = fq | fs;
     let lows_top = (fp << 1) | f_odd_top | (f_odd_top << 1) | (f_odd_top << 2);
@@ -190,7 +198,7 @@ fn mirror_bits(w: u32, h: u32, x: u128) -> u128 {
     r
 }
 
-fn mirror_key(w: u32, k: u32, t: u32, key: &BandKey2) -> BandKey2 {
+fn mirror_key(w: u32, h_lo: u32, t: u32, key: &BandKey2) -> BandKey2 {
     let mut cols = [ColBand2::Top(0); 8];
     let mut sh = 0u16;
     let mut lo = 0u16;
@@ -205,8 +213,8 @@ fn mirror_key(w: u32, k: u32, t: u32, key: &BandKey2) -> BandKey2 {
         }
     }
     BandKey2 {
-        mine_lo: mirror_bits(w, k + 3, key.mine_lo),
-        opp_lo: mirror_bits(w, k + 3, key.opp_lo),
+        mine_lo: mirror_bits(w, h_lo, key.mine_lo),
+        opp_lo: mirror_bits(w, h_lo, key.opp_lo),
         mine_top: mirror_bits(w, t + 3, key.mine_top),
         opp_top: mirror_bits(w, t + 3, key.opp_top),
         shifted: sh,
@@ -215,8 +223,8 @@ fn mirror_key(w: u32, k: u32, t: u32, key: &BandKey2) -> BandKey2 {
     }
 }
 
-fn canon_key(w: u32, k: u32, t: u32, key: &BandKey2) -> BandKey2 {
-    let m = mirror_key(w, k, t, key);
+fn canon_key(w: u32, h_lo: u32, t: u32, key: &BandKey2) -> BandKey2 {
+    let m = mirror_key(w, h_lo, t, key);
     if &m < key { m } else { key.clone() }
 }
 
@@ -234,6 +242,7 @@ pub struct AfterOppKey {
 pub struct BandDfpnSolver {
     pub w: u32,
     pub k: u32,
+    pub h_lo: u32,
     pub t: u32,
     pub win: bool,
     pub allow_even_free: bool,
@@ -262,9 +271,18 @@ impl BandDfpnSolver {
         for (i, &c) in ord.iter().enumerate() {
             center_order[i] = c;
         }
+        let h_lo = if allow_loose_fr { k + 4 } else { k + 3 };
+        assert!(
+            (w as u32) * (h_lo + 1) <= 128 && (w as u32) * (t + 4) <= 128,
+            "Band bitboard exceeds u128 (w={}, h_lo={}, t={})",
+            w,
+            h_lo,
+            t
+        );
         Self {
             w,
             k,
+            h_lo,
             t,
             win,
             allow_even_free,
@@ -313,19 +331,49 @@ impl BandDfpnSolver {
                 _ => return false,
             }
         }
-        quiet_top2(self.w, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, key.shifted)
+        quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, key.shifted)
+    }
+
+    /// Universal parity-free `TopQuietAll` leaf oracle for `win = false` (works on BOTH even AND odd boards!):
+    /// If every column has height >= K (no `Low`, no `MidLoose`) and `quiet_lo2` + `quiet_top2` hold even
+    /// with ALL columns allowed to be shifted (`shifted_all`) and Opponent given EVERY remaining top cell,
+    /// then answering on top whenever possible (and playing any remaining col when a column tops out)
+    /// guarantees Defender NEVER loses at any height `K + 2m + T` (`m >= 2`).
+    fn fast_top_quiet_all_nu(&self, key: &BandKey2) -> bool {
+        if self.win {
+            return false;
+        }
+        let mut opp_top_all = key.opp_top;
+        for c in 0..self.w {
+            match key.cols[c as usize] {
+                ColBand2::Low(_) | ColBand2::MidLoose => return false,
+                ColBand2::MidEven | ColBand2::MidEvenShifted | ColBand2::MidOdd | ColBand2::MidUsed => {
+                    for r in 0..self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                    }
+                }
+                ColBand2::Top(tt) => {
+                    for r in (tt as u32)..self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                    }
+                }
+            }
+        }
+        let shifted_all = (1u16 << self.w) - 1;
+        quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, shifted_all, key.loose)
+            && quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, shifted_all)
     }
 
     fn eval_and_terminal(&self, key: &BandKey2) -> Option<(u32, u32)> {
-        if !quiet_lo2(self.w, self.k, key.mine_lo, key.opp_lo, key.shifted, key.loose)
-            || !quiet_top2(self.w, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
+        if !quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, key.shifted, key.loose)
+            || !quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
         {
             return Some((0, INF));
         }
         if self.all_full(&key.cols) {
             return Some(if self.win { (0, INF) } else { (INF, 0) });
         }
-        if self.fast_top_claim_even_nu(key) {
+        if self.fast_top_claim_even_nu(key) || self.fast_top_quiet_all_nu(key) {
             return Some((INF, 0));
         }
         None
@@ -335,21 +383,21 @@ impl BandDfpnSolver {
         if let Some(v) = self.eval_and_terminal(key) {
             return v;
         }
-        let ck = canon_key(self.w, self.k, self.t, key);
+        let ck = canon_key(self.w, self.h_lo, self.t, key);
         *self.tt_and.get(&ck).unwrap_or(&(1, 1))
     }
 
     fn eval_or_terminal(&self, st: &AfterOppKey) -> Option<(u32, u32)> {
-        if !quiet_lo2(self.w, self.k, st.mine_lo, st.opp_lo, st.shifted, st.loose)
-            || !quiet_top2(self.w, self.k, self.t, st.mine_lo, st.opp_lo, st.opp_top, st.shifted)
+        if !quiet_lo2(self.w, self.h_lo, self.k, st.mine_lo, st.opp_lo, st.shifted, st.loose)
+            || !quiet_top2(self.w, self.h_lo, self.k, self.t, st.mine_lo, st.opp_lo, st.opp_top, st.shifted)
         {
             return Some((INF, 0));
         }
         for d in 0..self.w as usize {
             match st.cols[d] {
                 ColBand2::Low(r) if (r as u32) < self.k => {
-                    let ml = st.mine_lo | (1u128 << bit(self.k + 3, d as u32, r as u32));
-                    if four(self.k + 3, ml) {
+                    let ml = st.mine_lo | (1u128 << bit(self.h_lo, d as u32, r as u32));
+                    if four(self.h_lo, ml) {
                         return Some((0, INF));
                     }
                 }
@@ -392,7 +440,7 @@ impl BandDfpnSolver {
             let loose_if_other = all_loose_cols;
             match st.cols[di] {
                 ColBand2::Low(r) if (r as u32) < self.k => {
-                    let ml = st.mine_lo | (1u128 << bit(self.k + 3, d, r as u32));
+                    let ml = st.mine_lo | (1u128 << bit(self.h_lo, d, r as u32));
                     let mut cols2 = st.cols;
                     cols2[di] = if (r as u32) + 1 < self.k {
                         ColBand2::Low(r + 1)
@@ -430,11 +478,10 @@ impl BandDfpnSolver {
                     ));
                 }
                 ColBand2::MidLoose => {
-                    // Defender plays row K in `d`: becomes standard `MidOdd`!
-                    // Keep `st.loose` (without adding `d` to loose if it wasn't already loose!).
+                    // Defender plays row K in `d`: becomes standard `MidOdd` and `q` never gets `(d, K)`!
                     let mut cols2 = st.cols;
                     cols2[di] = ColBand2::MidOdd;
-                    let loose2 = (all_loose_cols & !(1u16 << d)) | (st.loose & (1u16 << d));
+                    let loose2 = all_loose_cols & !(1u16 << d);
                     out.push((
                         BandKey2 {
                             mine_lo: st.mine_lo,
@@ -582,7 +629,7 @@ impl BandDfpnSolver {
         }
         self.nodes += 1;
 
-        let ck = canon_key(self.w, self.k, self.t, key);
+        let ck = canon_key(self.w, self.h_lo, self.t, key);
         enum OppBranch {
             Or(AfterOppKey),
             DirectAnd(BandKey2),
@@ -606,7 +653,7 @@ impl BandDfpnSolver {
                     }));
                 }
                 ColBand2::Low(r) if (r as u32) + 1 < self.k => {
-                    let ol = ck.opp_lo | (1u128 << bit(self.k + 3, c, r as u32));
+                    let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
                     let mut cols1 = ck.cols;
                     cols1[ci] = ColBand2::Low(r + 1);
                     branches.push(OppBranch::Or(AfterOppKey {
@@ -620,7 +667,7 @@ impl BandDfpnSolver {
                     }));
                 }
                 ColBand2::Low(r) if (r as u32) + 1 == self.k => {
-                    let ol = ck.opp_lo | (1u128 << bit(self.k + 3, c, r as u32));
+                    let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
                     if self.allow_loose_fr {
                         // `FR=1`: Defender may EITHER answer immediately at row K (entering MidOdd with loose cleared!)
                         // OR answer elsewhere (leaving col `c` in `MidLoose` with `loose |= 1 << c`!).
@@ -778,7 +825,7 @@ impl BandDfpnSolver {
             cols,
         };
         let mut seen: HashSet<BandKey2> = HashSet::new();
-        let mut stack = vec![canon_key(self.w, self.k, self.t, &root)];
+        let mut stack = vec![canon_key(self.w, self.h_lo, self.t, &root)];
         while let Some(ck) = stack.pop() {
             if self.eval_and_terminal(&ck).is_some() {
                 continue;
@@ -790,7 +837,7 @@ impl BandDfpnSolver {
                 let ci = c as usize;
                 match ck.cols[ci] {
                     ColBand2::Low(r) if (r as u32) + 1 == self.k => {
-                        let ol = ck.opp_lo | (1u128 << bit(self.k + 3, c, r as u32));
+                        let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
                         if self.allow_loose_fr {
                             let mut cols1 = ck.cols;
                             cols1[ci] = ColBand2::MidLoose;
@@ -809,7 +856,7 @@ impl BandDfpnSolver {
                             cols1[ci] = ColBand2::MidOdd;
                             stack.push(canon_key(
                                 self.w,
-                                self.k,
+                                self.h_lo,
                                 self.t,
                                 &BandKey2 {
                                     mine_lo: ck.mine_lo,
@@ -828,7 +875,7 @@ impl BandDfpnSolver {
                         cols1[ci] = ColBand2::MidUsed;
                         stack.push(canon_key(
                             self.w,
-                            self.k,
+                            self.h_lo,
                             self.t,
                             &BandKey2 {
                                 mine_lo: ck.mine_lo,
@@ -846,7 +893,7 @@ impl BandDfpnSolver {
                         cols1[ci] = ColBand2::Top(0);
                         stack.push(canon_key(
                             self.w,
-                            self.k,
+                            self.h_lo,
                             self.t,
                             &BandKey2 {
                                 mine_lo: ck.mine_lo,
@@ -875,7 +922,7 @@ impl BandDfpnSolver {
                         self.push_proved_reply(&st, &seen, &mut stack);
                     }
                     ColBand2::Low(r) if (r as u32) + 1 < self.k => {
-                        let ol = ck.opp_lo | (1u128 << bit(self.k + 3, c, r as u32));
+                        let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
                         let mut cols1 = ck.cols;
                         cols1[ci] = ColBand2::Low(r + 1);
                         let st = AfterOppKey {
@@ -933,12 +980,12 @@ impl BandDfpnSolver {
             }
         }
         for (k1, k2_opt) in &proved {
-            let c1 = canon_key(self.w, self.k, self.t, k1);
+            let c1 = canon_key(self.w, self.h_lo, self.t, k1);
             let done1 = self.eval_and_terminal(&c1).is_some() || seen.contains(&c1);
             let done2 = match k2_opt {
                 None => true,
                 Some(k2) => {
-                    let c2 = canon_key(self.w, self.k, self.t, k2);
+                    let c2 = canon_key(self.w, self.h_lo, self.t, k2);
                     self.eval_and_terminal(&c2).is_some() || seen.contains(&c2)
                 }
             };
@@ -947,9 +994,9 @@ impl BandDfpnSolver {
             }
         }
         if let Some((k1, k2_opt)) = proved.into_iter().next() {
-            stack.push(canon_key(self.w, self.k, self.t, &k1));
+            stack.push(canon_key(self.w, self.h_lo, self.t, &k1));
             if let Some(k2) = k2_opt {
-                stack.push(canon_key(self.w, self.k, self.t, &k2));
+                stack.push(canon_key(self.w, self.h_lo, self.t, &k2));
             }
         }
     }
@@ -977,8 +1024,8 @@ impl BandDfpnSolver {
             for d in 0..self.w {
                 match st.cols[d as usize] {
                     ColBand2::Low(r) if (r as u32) < self.k => {
-                        let ml = st.mine_lo | (1u128 << bit(self.k + 3, d, r as u32));
-                        if four(self.k + 3, ml) {
+                        let ml = st.mine_lo | (1u128 << bit(self.h_lo, d, r as u32));
+                        if four(self.h_lo, ml) {
                             return RawLeanReply::WinLow(d);
                         }
                     }
@@ -1003,7 +1050,7 @@ impl BandDfpnSolver {
                 let di = d as usize;
                 match st.cols[di] {
                     ColBand2::Low(r) if (r as u32) < self.k => {
-                        let ml = st.mine_lo | (1u128 << bit(self.k + 3, d, r as u32));
+                        let ml = st.mine_lo | (1u128 << bit(self.h_lo, d, r as u32));
                         let mut cols2 = st.cols;
                         cols2[di] = if (r as u32) + 1 < self.k {
                             ColBand2::Low(r + 1)
@@ -1022,7 +1069,7 @@ impl BandDfpnSolver {
                         if self.lookup_and(&k1).1 == 0 {
                             proved.push(RawLeanReply::PlayLow(
                                 d,
-                                canon_key(self.w, self.k, self.t, &k1),
+                                canon_key(self.w, self.h_lo, self.t, &k1),
                             ));
                         }
                     }
@@ -1042,7 +1089,7 @@ impl BandDfpnSolver {
                         if self.lookup_and(&k1).1 == 0 {
                             proved.push(RawLeanReply::PlayTop(
                                 d,
-                                canon_key(self.w, self.k, self.t, &k1),
+                                canon_key(self.w, self.h_lo, self.t, &k1),
                             ));
                         }
                     }
@@ -1072,8 +1119,8 @@ impl BandDfpnSolver {
                         if self.lookup_and(&k_stay).1 == 0 && self.lookup_and(&k_exit).1 == 0 {
                             proved.push(RawLeanReply::PlayMidOdd(
                                 d,
-                                canon_key(self.w, self.k, self.t, &k_stay),
-                                canon_key(self.w, self.k, self.t, &k_exit),
+                                canon_key(self.w, self.h_lo, self.t, &k_stay),
+                                canon_key(self.w, self.h_lo, self.t, &k_exit),
                             ));
                         }
                     }
@@ -1126,7 +1173,7 @@ impl BandDfpnSolver {
             loose: 0,
             cols,
         };
-        let root_c = canon_key(self.w, self.k, self.t, &root);
+        let root_c = canon_key(self.w, self.h_lo, self.t, &root);
 
         let mut id_of: HashMap<BandKey2, usize> = HashMap::new();
         let mut order: Vec<BandKey2> = Vec::new();
@@ -1190,7 +1237,7 @@ impl BandDfpnSolver {
                         reps.push((c, r));
                     }
                     ColBand2::Low(r) if (r as u32) + 1 < self.k => {
-                        let ol = ck.opp_lo | (1u128 << bit(self.k + 3, c, r as u32));
+                        let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
                         let mut cols1 = ck.cols;
                         cols1[ci] = ColBand2::Low(r + 1);
                         let st = AfterOppKey {
@@ -1216,12 +1263,12 @@ impl BandDfpnSolver {
                         reps.push((c, rep));
                     }
                     ColBand2::Low(r) if (r as u32) + 1 == self.k => {
-                        let ol = ck.opp_lo | (1u128 << bit(self.k + 3, c, r as u32));
+                        let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
                         let mut cols1 = ck.cols;
                         cols1[ci] = ColBand2::MidOdd;
                         let nxt = canon_key(
                             self.w,
-                            self.k,
+                            self.h_lo,
                             self.t,
                             &BandKey2 {
                                 mine_lo: ck.mine_lo,
@@ -1241,7 +1288,7 @@ impl BandDfpnSolver {
                         cols1[ci] = ColBand2::Top(0);
                         let nxt = canon_key(
                             self.w,
-                            self.k,
+                            self.h_lo,
                             self.t,
                             &BandKey2 {
                                 mine_lo: ck.mine_lo,
@@ -1402,7 +1449,7 @@ pub fn verify_lean_band_table(
                 _ => return false,
             }
         }
-        quiet_top2(w, k, t, st.key.mine_lo, st.key.opp_lo, opp_top_all, 0)
+        quiet_top2(w, k + 3, k, t, st.key.mine_lo, st.key.opp_lo, opp_top_all, 0)
     };
     let check_reply = |ml: u128, ol: u128, mt: u128, ot: u128, cols: &[ColBand], rep: BandReply| -> bool {
         match rep {
@@ -1449,10 +1496,10 @@ pub fn verify_lean_band_table(
         if st.key.cols.len() != w as usize {
             return Err(format!("state {}: bad cols len", idx));
         }
-        if !quiet_lo2(w, k, st.key.mine_lo, st.key.opp_lo, 0, 0) {
+        if !quiet_lo2(w, k + 3, k, st.key.mine_lo, st.key.opp_lo, 0, 0) {
             return Err(format!("state {}: quietLo failed", idx));
         }
-        if !quiet_top2(w, k, t, st.key.mine_lo, st.key.opp_lo, st.key.opp_top, 0) {
+        if !quiet_top2(w, k + 3, k, t, st.key.mine_lo, st.key.opp_lo, st.key.opp_top, 0) {
             return Err(format!("state {}: quietTop failed", idx));
         }
         if check_tce(st) {
@@ -1467,7 +1514,7 @@ pub fn verify_lean_band_table(
                         return Err(format!("state {} col {}: missing reply", idx, c));
                     };
                     let ot = st.key.opp_top | (1u128 << bit(t + 3, c, 3 + tt));
-                    if !quiet_top2(w, k, t, st.key.mine_lo, st.key.opp_lo, ot, 0) {
+                    if !quiet_top2(w, k + 3, k, t, st.key.mine_lo, st.key.opp_lo, ot, 0) {
                         return Err(format!("state {} col {}: quietTop after top failed", idx, c));
                     }
                     let mut c1 = st.key.cols.clone();
@@ -1486,8 +1533,8 @@ pub fn verify_lean_band_table(
                         return Err(format!("state {} col {}: missing low reply", idx, c));
                     };
                     let ol = st.key.opp_lo | (1u128 << bit(k + 3, c, r));
-                    if !quiet_lo2(w, k, st.key.mine_lo, ol, 0, 0)
-                        || !quiet_top2(w, k, t, st.key.mine_lo, ol, st.key.opp_top, 0)
+                    if !quiet_lo2(w, k + 3, k, st.key.mine_lo, ol, 0, 0)
+                        || !quiet_top2(w, k + 3, k, t, st.key.mine_lo, ol, st.key.opp_top, 0)
                     {
                         return Err(format!("state {} col {}: quiet after low failed", idx, c));
                     }
@@ -1502,8 +1549,8 @@ pub fn verify_lean_band_table(
                         return Err(format!("state {} col {}: missing enterMidOdd", idx, c));
                     };
                     let ol = st.key.opp_lo | (1u128 << bit(k + 3, c, r));
-                    if !quiet_lo2(w, k, st.key.mine_lo, ol, 0, 0)
-                        || !quiet_top2(w, k, t, st.key.mine_lo, ol, st.key.opp_top, 0)
+                    if !quiet_lo2(w, k + 3, k, st.key.mine_lo, ol, 0, 0)
+                        || !quiet_top2(w, k + 3, k, t, st.key.mine_lo, ol, st.key.opp_top, 0)
                     {
                         return Err(format!("state {} col {}: quiet enterMidOdd failed", idx, c));
                     }
@@ -1743,6 +1790,7 @@ pub fn emit_band_sharded(
 pub fn run_band_export_opt(exports_dir: &str) {
     let dir = std::path::Path::new(exports_dir);
     let specs: &[(u32, u32, u32, u32, &str, &str)] = &[
+        (4, 3, 2, 1, "Band4x3m2", "not_firstWins_4_odd_band"),
         (5, 2, 2, 2, "Band5x2m2", "not_firstWins_5_even_band"),
         (6, 2, 2, 3, "Band6x2m2", "not_firstWins_6_even_band"),
     ];
@@ -1806,4 +1854,1639 @@ pub fn run_band_opt_probe() {
             });
         }
     });
+}
+
+// ============================================================================
+// Exhaustive Concrete-Board Replay Soundness Verifier for +EvenFree +FR=1
+// ============================================================================
+
+#[derive(Default)]
+pub struct ReplayStats {
+    pub concrete_nodes: u64,
+    pub tce_nodes: u64,
+    pub even_free_used: u64,
+    pub mid_loose_deferred: u64,
+    pub mid_loose_taken: u64,
+    pub def_wins: u64,
+}
+
+fn canon_with_flip(w: u32, h_lo: u32, t: u32, key: &BandKey2, mir: bool) -> (BandKey2, bool) {
+    let m = mirror_key(w, h_lo, t, key);
+    if &m < key {
+        (m, !mir)
+    } else {
+        (key.clone(), mir)
+    }
+}
+
+fn verify_tce_concrete(
+    w: u32,
+    h: u32,
+    mine: u128,
+    opp: u128,
+    heights: [u8; 8],
+    seen: &mut std::collections::HashSet<(u128, u128), std::hash::BuildHasherDefault<FxHasher>>,
+    stats: &mut ReplayStats,
+) -> Result<(), String> {
+    if !seen.insert((mine, opp)) {
+        return Ok(());
+    }
+    stats.tce_nodes += 1;
+    for c in 0..w {
+        let ci = c as usize;
+        let hc = heights[ci] as u32;
+        if hc >= h {
+            continue;
+        }
+        let opp1 = opp | (1u128 << bit(h, c, hc));
+        if four(h, opp1) {
+            return Err(format!("SOUNDNESS BUG in TopClaimEven: opp wins at col {} row {}!", c, hc));
+        }
+        if hc + 1 >= h {
+            return Err(format!("SOUNDNESS BUG in TopClaimEven: odd height at col {} ({}/{})!", c, hc, h));
+        }
+        let mine2 = mine | (1u128 << bit(h, c, hc + 1));
+        if four(h, mine2) {
+            stats.def_wins += 1;
+            continue;
+        }
+        let mut h2 = heights;
+        h2[ci] += 2;
+        verify_tce_concrete(w, h, mine2, opp1, h2, seen, stats)?;
+    }
+    Ok(())
+}
+
+/// Exhaustive concrete-board adversary replay for `TopQuietAll`:
+/// whenever Opponent plays `(c, hc)`, Defender answers `(c, hc + 1)` if `hc + 1 < h`,
+/// else plays the first remaining non-full column (or draws if the board is full).
+fn verify_tqa_concrete(
+    w: u32,
+    h: u32,
+    mine: u128,
+    opp: u128,
+    heights: [u8; 8],
+    seen: &mut std::collections::HashSet<(u128, u128), std::hash::BuildHasherDefault<FxHasher>>,
+    stats: &mut ReplayStats,
+) -> Result<(), String> {
+    if !seen.insert((mine, opp)) {
+        return Ok(());
+    }
+    stats.tce_nodes += 1;
+    for c in 0..w {
+        let ci = c as usize;
+        let hc = heights[ci] as u32;
+        if hc >= h {
+            continue;
+        }
+        let opp1 = opp | (1u128 << bit(h, c, hc));
+        if four(h, opp1) {
+            return Err(format!("SOUNDNESS BUG in TopQuietAll: opp wins at col {} row {}!", c, hc));
+        }
+        let mut h2 = heights;
+        h2[ci] += 1;
+        let d_col = if hc + 1 < h {
+            Some(c)
+        } else {
+            (0..w).find(|&c2| (h2[c2 as usize] as u32) < h)
+        };
+        let Some(dc) = d_col else {
+            // Board full after Opponent's non-winning move -> Draw!
+            continue;
+        };
+        let hdc = h2[dc as usize] as u32;
+        let mine2 = mine | (1u128 << bit(h, dc, hdc));
+        if four(h, mine2) {
+            stats.def_wins += 1;
+            continue;
+        }
+        h2[dc as usize] += 1;
+        verify_tqa_concrete(w, h, mine2, opp1, h2, seen, stats)?;
+    }
+    Ok(())
+}
+
+/// Picks a proved defender reply `(d_sym, next_key)` for `AfterOppKey`, optionally preferring
+/// `EvenFree` / `FR=1` branches when `prefer_advanced = true` so those rules are actively stress-tested!
+fn pick_proved_band2_reply(
+    solver: &BandDfpnSolver,
+    st: &AfterOppKey,
+    heights: &[u8; 8],
+    mir: bool,
+    k: u32,
+    m: u32,
+    prefer_advanced: bool,
+) -> Result<Option<(u32, BandKey2, bool, bool)>, String> {
+    // (d_sym, next_key, is_even_free, is_mid_loose_deferred)
+    let w = solver.w;
+    let h_lo = solver.h_lo;
+    let t = solver.t;
+
+    // 1. Immediate win in Low or Top
+    for d in 0..w {
+        let di = d as usize;
+        match st.cols[di] {
+            ColBand2::Low(r) if (r as u32) < k => {
+                let ml = st.mine_lo | (1u128 << bit(h_lo, d, r as u32));
+                if four(h_lo, ml) {
+                    return Ok(Some((d, BandKey2 {
+                        mine_lo: ml,
+                        opp_lo: st.opp_lo,
+                        mine_top: st.mine_top,
+                        opp_top: st.opp_top,
+                        shifted: st.shifted,
+                        loose: st.loose,
+                        cols: st.cols,
+                    }, false, false)));
+                }
+            }
+            ColBand2::Top(tt) if (tt as u32) < t => {
+                let mt = st.mine_top | (1u128 << bit(t + 3, d, 3 + tt as u32));
+                if four(t + 3, mt) {
+                    return Ok(Some((d, BandKey2 {
+                        mine_lo: st.mine_lo,
+                        opp_lo: st.opp_lo,
+                        mine_top: mt,
+                        opp_top: st.opp_top,
+                        shifted: st.shifted,
+                        loose: st.loose,
+                        cols: st.cols,
+                    }, false, false)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !solver.win && solver.all_full(&st.cols) {
+        return Ok(None); // draw end
+    }
+
+    let mut all_loose_cols = st.loose;
+    let mut had_new_loose = false;
+    for c in 0..w {
+        if st.cols[c as usize] == ColBand2::MidLoose {
+            if ((st.loose >> c) & 1) == 0 {
+                had_new_loose = true;
+            }
+            all_loose_cols |= 1u16 << c;
+        }
+    }
+
+    let mut cands: Vec<(u8, u32, BandKey2, bool, bool)> = Vec::new();
+    for &d in &solver.center_order[..w as usize] {
+        let di = d as usize;
+        let dc = if mir { (w - 1 - d) as usize } else { di };
+        let h_dc = heights[dc] as u32;
+        match st.cols[di] {
+            ColBand2::Low(r) if (r as u32) < k => {
+                let ml = st.mine_lo | (1u128 << bit(h_lo, d, r as u32));
+                let mut cols2 = st.cols;
+                cols2[di] = if (r as u32) + 1 < k { ColBand2::Low(r + 1) } else { ColBand2::MidEven };
+                let k1 = BandKey2 {
+                    mine_lo: ml,
+                    opp_lo: st.opp_lo,
+                    mine_top: st.mine_top,
+                    opp_top: st.opp_top,
+                    shifted: st.shifted,
+                    loose: all_loose_cols,
+                    cols: cols2,
+                };
+                if solver.lookup_and(&k1).1 == 0 {
+                    let prio = if prefer_advanced && had_new_loose { 1 } else { 2 };
+                    cands.push((prio, d, k1, false, had_new_loose));
+                }
+            }
+            ColBand2::Top(tt) if (tt as u32) < t => {
+                let mt = st.mine_top | (1u128 << bit(t + 3, d, 3 + tt as u32));
+                let mut cols2 = st.cols;
+                cols2[di] = ColBand2::Top(tt + 1);
+                let k1 = BandKey2 {
+                    mine_lo: st.mine_lo,
+                    opp_lo: st.opp_lo,
+                    mine_top: mt,
+                    opp_top: st.opp_top,
+                    shifted: st.shifted,
+                    loose: all_loose_cols,
+                    cols: cols2,
+                };
+                if solver.lookup_and(&k1).1 == 0 {
+                    let prio = if prefer_advanced && had_new_loose { 1 } else { 2 };
+                    cands.push((prio, d, k1, false, had_new_loose));
+                }
+            }
+            ColBand2::MidLoose => {
+                let mut cols2 = st.cols;
+                cols2[di] = ColBand2::MidOdd;
+                let loose2 = all_loose_cols & !(1u16 << d);
+                let k1 = BandKey2 {
+                    mine_lo: st.mine_lo,
+                    opp_lo: st.opp_lo,
+                    mine_top: st.mine_top,
+                    opp_top: st.opp_top,
+                    shifted: st.shifted,
+                    loose: loose2,
+                    cols: cols2,
+                };
+                if solver.lookup_and(&k1).1 == 0 {
+                    let prio = if prefer_advanced { 3 } else { 2 };
+                    cands.push((prio, d, k1, false, false));
+                }
+            }
+            ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                let mut cols_stay = st.cols;
+                cols_stay[di] = ColBand2::MidUsed;
+                let mut cols_exit = st.cols;
+                cols_exit[di] = ColBand2::Top(0);
+                let k_stay = BandKey2 {
+                    mine_lo: st.mine_lo,
+                    opp_lo: st.opp_lo,
+                    mine_top: st.mine_top,
+                    opp_top: st.opp_top,
+                    shifted: st.shifted,
+                    loose: all_loose_cols,
+                    cols: cols_stay,
+                };
+                let k_exit = BandKey2 {
+                    mine_lo: st.mine_lo,
+                    opp_lo: st.opp_lo,
+                    mine_top: st.mine_top,
+                    opp_top: st.opp_top,
+                    shifted: st.shifted,
+                    loose: all_loose_cols,
+                    cols: cols_exit,
+                };
+                if solver.lookup_and(&k_stay).1 == 0 && solver.lookup_and(&k_exit).1 == 0 {
+                    let chosen = if h_dc + 1 < k + 2 * m { k_stay } else { k_exit };
+                    let prio = if prefer_advanced && had_new_loose { 1 } else { 2 };
+                    cands.push((prio, d, chosen, false, had_new_loose));
+                }
+            }
+            ColBand2::MidEven if solver.allow_even_free => {
+                let mut cols2 = st.cols;
+                cols2[di] = ColBand2::MidEvenShifted;
+                let k1 = BandKey2 {
+                    mine_lo: st.mine_lo,
+                    opp_lo: st.opp_lo,
+                    mine_top: st.mine_top,
+                    opp_top: st.opp_top,
+                    shifted: st.shifted | (1u16 << d),
+                    loose: all_loose_cols,
+                    cols: cols2,
+                };
+                if solver.lookup_and(&k1).1 == 0 {
+                    let prio = if prefer_advanced { 0 } else { 4 };
+                    cands.push((prio, d, k1, true, had_new_loose));
+                }
+            }
+            _ => {}
+        }
+    }
+    cands.sort_by_key(|c| c.0);
+    if let Some((_, d, nk, is_ef, is_ml)) = cands.into_iter().next() {
+        Ok(Some((d, nk, is_ef, is_ml)))
+    } else {
+        Err("SOUNDNESS BUG: no proved defender reply found during concrete replay!".to_string())
+    }
+}
+
+pub fn verify_band2_concrete(
+    solver: &BandDfpnSolver,
+    m: u32,
+    prefer_advanced: bool,
+) -> Result<ReplayStats, String> {
+    let w = solver.w;
+    let k = solver.k;
+    let t = solver.t;
+    let h = k + 2 * m + t;
+    assert!(w * (h + 1) <= 128, "concrete board exceeds u128 ({}x{})", w, h);
+
+    let mut cols = [ColBand2::Top(0); 8];
+    for c in 0..w as usize {
+        cols[c] = ColBand2::Low(0);
+    }
+    let root = BandKey2 {
+        mine_lo: 0,
+        opp_lo: 0,
+        mine_top: 0,
+        opp_top: 0,
+        shifted: 0,
+        loose: 0,
+        cols,
+    };
+    let (ck0, mir0) = canon_with_flip(w, solver.h_lo, t, &root, false);
+
+    let mut seen: std::collections::HashSet<(u128, u128), std::hash::BuildHasherDefault<FxHasher>> =
+        Default::default();
+    let mut stats = ReplayStats::default();
+
+    fn dfs(
+        solver: &BandDfpnSolver,
+        m: u32,
+        h: u32,
+        prefer_advanced: bool,
+        mine: u128,
+        opp: u128,
+        heights: [u8; 8],
+        ck: BandKey2,
+        mir: bool,
+        seen: &mut std::collections::HashSet<(u128, u128), std::hash::BuildHasherDefault<FxHasher>>,
+        stats: &mut ReplayStats,
+    ) -> Result<(), String> {
+        let w = solver.w;
+        let k = solver.k;
+        let t = solver.t;
+        let h_lo = solver.h_lo;
+        if four(h, opp) {
+            return Err("SOUNDNESS BUG: opp already has 4 at AND node!".into());
+        }
+        if !seen.insert((mine, opp)) {
+            return Ok(());
+        }
+        stats.concrete_nodes += 1;
+
+        // Verify column height invariants!
+        for c in 0..w {
+            let sc = if mir { (w - 1 - c) as usize } else { c as usize };
+            let hc = heights[c as usize] as u32;
+            match ck.cols[sc] {
+                ColBand2::Low(r) => {
+                    if hc != r as u32 {
+                        return Err(format!("INVARIANT BUG: col {} Low({}) vs h={}", c, r, hc));
+                    }
+                }
+                ColBand2::MidLoose => {
+                    if hc != k {
+                        return Err(format!("INVARIANT BUG: col {} MidLoose vs h={}", c, hc));
+                    }
+                }
+                ColBand2::MidEven => {
+                    if hc < k || hc >= k + 2 * m || (hc - k) % 2 != 0 {
+                        return Err(format!("INVARIANT BUG: col {} MidEven vs h={}", c, hc));
+                    }
+                }
+                ColBand2::MidEvenShifted | ColBand2::MidOdd => {
+                    if hc <= k || hc >= k + 2 * m || (hc - k) % 2 != 1 {
+                        return Err(format!("INVARIANT BUG: col {} MidOdd/Shifted vs h={}", c, hc));
+                    }
+                }
+                ColBand2::MidUsed => {
+                    if hc < k + 2 || hc >= k + 2 * m || (hc - k) % 2 != 0 {
+                        return Err(format!("INVARIANT BUG: col {} MidUsed vs h={}", c, hc));
+                    }
+                }
+                ColBand2::Top(tt) => {
+                    if hc != k + 2 * m + tt as u32 {
+                        return Err(format!("INVARIANT BUG: col {} Top({}) vs h={}", c, tt, hc));
+                    }
+                }
+            }
+        }
+
+        if !solver.win && solver.fast_top_claim_even_nu(&ck) {
+            return verify_tce_concrete(w, h, mine, opp, heights, seen, stats);
+        }
+        if !solver.win && solver.fast_top_quiet_all_nu(&ck) {
+            return verify_tqa_concrete(w, h, mine, opp, heights, seen, stats);
+        }
+
+        for c in 0..w {
+            let ci = c as usize;
+            let hc = heights[ci] as u32;
+            if hc >= h {
+                continue;
+            }
+            let opp1 = opp | (1u128 << bit(h, c, hc));
+            if four(h, opp1) {
+                return Err(format!(
+                    "SOUNDNESS BUG: Opponent formed 4-in-a-row on concrete {}x{} board at col {} row {} (mode={:?}, shifted={:#x}, loose={:#x})!",
+                    w, h, c, hc, ck.cols[if mir { (w - 1 - c) as usize } else { ci }], ck.shifted, ck.loose
+                ));
+            }
+            let mut h1 = heights;
+            h1[ci] += 1;
+            let sc = if mir { (w - 1 - c) as usize } else { ci };
+            let sc_u32 = sc as u32;
+
+            match ck.cols[sc] {
+                ColBand2::MidEven | ColBand2::MidUsed => {
+                    let mine2 = mine | (1u128 << bit(h, c, hc + 1));
+                    if four(h, mine2) {
+                        stats.def_wins += 1;
+                        continue;
+                    }
+                    let mut h2 = h1;
+                    h2[ci] += 1;
+                    let (ck2, mir2) = if hc + 2 < k + 2 * m {
+                        (ck.clone(), mir)
+                    } else {
+                        let mut cols1 = ck.cols;
+                        cols1[sc] = ColBand2::Top(0);
+                        let nk = BandKey2 { cols: cols1, ..ck.clone() };
+                        canon_with_flip(w, h_lo, t, &nk, mir)
+                    };
+                    dfs(solver, m, h, prefer_advanced, mine2, opp1, h2, ck2, mir2, seen, stats)?;
+                }
+                ColBand2::MidLoose => {
+                    stats.mid_loose_taken += 1;
+                    let mine2 = mine | (1u128 << bit(h, c, hc + 1));
+                    if four(h, mine2) {
+                        stats.def_wins += 1;
+                        continue;
+                    }
+                    let mut h2 = h1;
+                    h2[ci] += 1;
+                    let mut cols1 = ck.cols;
+                    cols1[sc] = ColBand2::MidUsed;
+                    let nk = BandKey2 { cols: cols1, ..ck.clone() };
+                    let (ck2, mir2) = canon_with_flip(w, h_lo, t, &nk, mir);
+                    dfs(solver, m, h, prefer_advanced, mine2, opp1, h2, ck2, mir2, seen, stats)?;
+                }
+                ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                    if hc + 1 < k + 2 * m {
+                        let mine2 = mine | (1u128 << bit(h, c, hc + 1));
+                        if four(h, mine2) {
+                            stats.def_wins += 1;
+                            continue;
+                        }
+                        let mut h2 = h1;
+                        h2[ci] += 1;
+                        dfs(solver, m, h, prefer_advanced, mine2, opp1, h2, ck.clone(), mir, seen, stats)?;
+                    } else {
+                        let mut cols1 = ck.cols;
+                        cols1[sc] = ColBand2::Top(0);
+                        let st = AfterOppKey {
+                            mine_lo: ck.mine_lo,
+                            opp_lo: ck.opp_lo,
+                            mine_top: ck.mine_top,
+                            opp_top: ck.opp_top,
+                            shifted: ck.shifted,
+                            loose: ck.loose,
+                            cols: cols1,
+                        };
+                        if let Some((d_sym, nk, is_ef, is_ml)) =
+                            pick_proved_band2_reply(solver, &st, &h1, mir, k, m, prefer_advanced)?
+                        {
+                            if is_ef { stats.even_free_used += 1; }
+                            if is_ml { stats.mid_loose_deferred += 1; }
+                            let d = if mir { w - 1 - d_sym } else { d_sym };
+                            let di = d as usize;
+                            let hd = h1[di] as u32;
+                            if hd >= h {
+                                return Err(format!("SOUNDNESS BUG: illegal defender reply col {}", d));
+                            }
+                            let mine2 = mine | (1u128 << bit(h, d, hd));
+                            if four(h, mine2) {
+                                stats.def_wins += 1;
+                                continue;
+                            }
+                            let mut h2 = h1;
+                            h2[di] += 1;
+                            let (ck2, mir2) = canon_with_flip(w, h_lo, t, &nk, mir);
+                            dfs(solver, m, h, prefer_advanced, mine2, opp1, h2, ck2, mir2, seen, stats)?;
+                        }
+                    }
+                }
+                ColBand2::Low(r) if (r as u32) + 1 == k => {
+                    let ol = ck.opp_lo | (1u128 << bit(h_lo, sc_u32, r as u32));
+                    if solver.allow_loose_fr {
+                        let mut cols1 = ck.cols;
+                        cols1[sc] = ColBand2::MidLoose;
+                        let st = AfterOppKey {
+                            mine_lo: ck.mine_lo,
+                            opp_lo: ol,
+                            mine_top: ck.mine_top,
+                            opp_top: ck.opp_top,
+                            shifted: ck.shifted,
+                            loose: ck.loose,
+                            cols: cols1,
+                        };
+                        if let Some((d_sym, nk, is_ef, is_ml)) =
+                            pick_proved_band2_reply(solver, &st, &h1, mir, k, m, prefer_advanced)?
+                        {
+                            if is_ef { stats.even_free_used += 1; }
+                            if is_ml { stats.mid_loose_deferred += 1; }
+                            let d = if mir { w - 1 - d_sym } else { d_sym };
+                            let di = d as usize;
+                            let hd = h1[di] as u32;
+                            if hd >= h {
+                                return Err(format!("SOUNDNESS BUG: illegal defender reply col {}", d));
+                            }
+                            let mine2 = mine | (1u128 << bit(h, d, hd));
+                            if four(h, mine2) {
+                                stats.def_wins += 1;
+                                continue;
+                            }
+                            let mut h2 = h1;
+                            h2[di] += 1;
+                            let (ck2, mir2) = canon_with_flip(w, h_lo, t, &nk, mir);
+                            dfs(solver, m, h, prefer_advanced, mine2, opp1, h2, ck2, mir2, seen, stats)?;
+                        }
+                    } else {
+                        let mine2 = mine | (1u128 << bit(h, c, hc + 1));
+                        if four(h, mine2) {
+                            stats.def_wins += 1;
+                            continue;
+                        }
+                        let mut h2 = h1;
+                        h2[ci] += 1;
+                        let mut cols1 = ck.cols;
+                        cols1[sc] = ColBand2::MidOdd;
+                        let nk = BandKey2 { opp_lo: ol, cols: cols1, ..ck.clone() };
+                        let (ck2, mir2) = canon_with_flip(w, h_lo, t, &nk, mir);
+                        dfs(solver, m, h, prefer_advanced, mine2, opp1, h2, ck2, mir2, seen, stats)?;
+                    }
+                }
+                ColBand2::Low(r) if (r as u32) + 1 < k => {
+                    let ol = ck.opp_lo | (1u128 << bit(h_lo, sc_u32, r as u32));
+                    let mut cols1 = ck.cols;
+                    cols1[sc] = ColBand2::Low(r + 1);
+                    let st = AfterOppKey {
+                        mine_lo: ck.mine_lo,
+                        opp_lo: ol,
+                        mine_top: ck.mine_top,
+                        opp_top: ck.opp_top,
+                        shifted: ck.shifted,
+                        loose: ck.loose,
+                        cols: cols1,
+                    };
+                    if let Some((d_sym, nk, is_ef, is_ml)) =
+                        pick_proved_band2_reply(solver, &st, &h1, mir, k, m, prefer_advanced)?
+                    {
+                        if is_ef { stats.even_free_used += 1; }
+                        if is_ml { stats.mid_loose_deferred += 1; }
+                        let d = if mir { w - 1 - d_sym } else { d_sym };
+                        let di = d as usize;
+                        let hd = h1[di] as u32;
+                        if hd >= h {
+                            return Err(format!("SOUNDNESS BUG: illegal defender reply col {}", d));
+                        }
+                        let mine2 = mine | (1u128 << bit(h, d, hd));
+                        if four(h, mine2) {
+                            stats.def_wins += 1;
+                            continue;
+                        }
+                        let mut h2 = h1;
+                        h2[di] += 1;
+                        let (ck2, mir2) = canon_with_flip(w, h_lo, t, &nk, mir);
+                        dfs(solver, m, h, prefer_advanced, mine2, opp1, h2, ck2, mir2, seen, stats)?;
+                    }
+                }
+                ColBand2::Top(tt) if (tt as u32) < t => {
+                    let ot = ck.opp_top | (1u128 << bit(t + 3, sc_u32, 3 + tt as u32));
+                    let mut cols1 = ck.cols;
+                    cols1[sc] = ColBand2::Top(tt + 1);
+                    let st = AfterOppKey {
+                        mine_lo: ck.mine_lo,
+                        opp_lo: ck.opp_lo,
+                        mine_top: ck.mine_top,
+                        opp_top: ot,
+                        shifted: ck.shifted,
+                        loose: ck.loose,
+                        cols: cols1,
+                    };
+                    if let Some((d_sym, nk, is_ef, is_ml)) =
+                        pick_proved_band2_reply(solver, &st, &h1, mir, k, m, prefer_advanced)?
+                    {
+                        if is_ef { stats.even_free_used += 1; }
+                        if is_ml { stats.mid_loose_deferred += 1; }
+                        let d = if mir { w - 1 - d_sym } else { d_sym };
+                        let di = d as usize;
+                        let hd = h1[di] as u32;
+                        if hd >= h {
+                            return Err(format!("SOUNDNESS BUG: illegal defender reply col {}", d));
+                        }
+                        let mine2 = mine | (1u128 << bit(h, d, hd));
+                        if four(h, mine2) {
+                            stats.def_wins += 1;
+                            continue;
+                        }
+                        let mut h2 = h1;
+                        h2[di] += 1;
+                        let (ck2, mir2) = canon_with_flip(w, h_lo, t, &nk, mir);
+                        dfs(solver, m, h, prefer_advanced, mine2, opp1, h2, ck2, mir2, seen, stats)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    dfs(solver, m, h, prefer_advanced, 0, 0, [0u8; 8], ck0, mir0, &mut seen, &mut stats)?;
+    Ok(stats)
+}
+
+pub fn run_band_verify_fr1() {
+    println!("=== EXHAUSTIVE CONCRETE-BOARD SOUNDNESS VERIFIER (+EvenFree +FR=1, H_lo=K+4) ===");
+    let cases: &[(u32, u32, u32, &[u32])] = &[
+        (4, 2, 2, &[2, 3]),
+        (4, 3, 2, &[2, 3]),
+        (5, 2, 2, &[2, 3]),
+        (6, 2, 2, &[2]),
+    ];
+    for &(w, k, t, ms) in cases {
+        let t0 = Instant::now();
+        let mut s = BandDfpnSolver::new(w, k, t, false, true, true, 5_000_000);
+        let (pn, dn) = s.solve_second();
+        assert_eq!(pn, 0, "{}x({}+2m+{}) +EF +FR=1 failed (pn={}, dn={})", w, k, t, pn, dn);
+        println!(
+            "Solved {}x({}+2m+{}) +EF +FR=1 (H_lo={}) in {:.2}s (nodes={}, and={})",
+            w, k, t, s.h_lo, t0.elapsed().as_secs_f64(), s.nodes, s.tt_and.len()
+        );
+        for &m in ms {
+            for &prefer_adv in &[false, true] {
+                let tv = Instant::now();
+                let st = verify_band2_concrete(&s, m, prefer_adv)
+                    .unwrap_or_else(|e| panic!("{}x{} (prefer_adv={}): {}", w, k + 2 * m + t, prefer_adv, e));
+                println!(
+                    "  [PASS EXHAUSTIVE {}x{} prefer_adv={:<5}] concrete={} tce={} evenFree={} midLooseDef={} midLooseTaken={} defWins={} ({:.2}s)",
+                    w,
+                    k + 2 * m + t,
+                    prefer_adv,
+                    st.concrete_nodes,
+                    st.tce_nodes,
+                    st.even_free_used,
+                    st.mid_loose_deferred,
+                    st.mid_loose_taken,
+                    st.def_wins,
+                    tv.elapsed().as_secs_f64()
+                );
+            }
+        }
+    }
+    println!("ALL EXHAUSTIVE CONCRETE-BOARD SOUNDNESS CHECKS PASSED!");
+}
+
+// ============================================================================
+// 4-Core Root-Split + Shared 64-Shard TT Cooperative BandDfpnSolver
+// ============================================================================
+
+const SHARDS: usize = 64;
+
+pub struct SharedBandTT {
+    shards: Vec<std::sync::Mutex<FxHashMap<BandKey2, (u32, u32)>>>,
+}
+
+impl SharedBandTT {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(SHARDS);
+        for _ in 0..SHARDS {
+            shards.push(std::sync::Mutex::new(FxHashMap::with_capacity_and_hasher(
+                1 << 12,
+                Default::default(),
+            )));
+        }
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard_idx(key: &BandKey2) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = FxHasher::default();
+        key.hash(&mut h);
+        (h.finish() as usize) & (SHARDS - 1)
+    }
+
+    #[inline]
+    pub fn get(&self, ck: &BandKey2) -> (u32, u32) {
+        let idx = Self::shard_idx(ck);
+        let guard = self.shards[idx].lock().unwrap();
+        *guard.get(ck).unwrap_or(&(1, 1))
+    }
+
+    #[inline]
+    pub fn insert(&self, ck: BandKey2, val: (u32, u32)) {
+        let idx = Self::shard_idx(&ck);
+        let mut guard = self.shards[idx].lock().unwrap();
+        // Sticky solved entries: never overwrite a proved/disproved entry with an unsolved bound
+        if let Some(&old) = guard.get(&ck) {
+            if (old.0 == 0 || old.1 == 0) && val.0 != 0 && val.1 != 0 {
+                return;
+            }
+        }
+        guard.insert(ck, val);
+    }
+
+    pub fn total_len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().unwrap().len()).sum()
+    }
+}
+
+struct SharedBandWorker<'a> {
+    w: u32,
+    k: u32,
+    h_lo: u32,
+    t: u32,
+    win: bool,
+    allow_even_free: bool,
+    allow_loose_fr: bool,
+    tid: usize,
+    center_order: [u32; 8],
+    tt_and: &'a SharedBandTT,
+    tt_or: FxHashMap<AfterOppKey, (u32, u32)>,
+    total_nodes: &'a std::sync::atomic::AtomicU64,
+    max_total_nodes: u64,
+    local_nodes: u64,
+}
+
+impl<'a> SharedBandWorker<'a> {
+    #[inline]
+    fn bump_node(&mut self) -> bool {
+        self.local_nodes += 1;
+        if (self.local_nodes & 1023) == 0 {
+            let prev = self.total_nodes.fetch_add(1024, std::sync::atomic::Ordering::Relaxed);
+            return prev + 1024 < self.max_total_nodes;
+        }
+        true
+    }
+
+    #[inline]
+    fn over_budget(&self) -> bool {
+        self.total_nodes.load(std::sync::atomic::Ordering::Relaxed) >= self.max_total_nodes
+    }
+
+    #[inline]
+    fn all_full(&self, cols: &[ColBand2; 8]) -> bool {
+        (0..self.w as usize).all(|c| cols[c] == ColBand2::Top(self.t as u8))
+    }
+
+    fn fast_top_claim_even_nu(&self, key: &BandKey2) -> bool {
+        if self.win || (self.t & 1) != 0 {
+            return false;
+        }
+        let mut opp_top_all = key.opp_top;
+        for c in 0..self.w {
+            match key.cols[c as usize] {
+                ColBand2::MidEven | ColBand2::MidUsed => {
+                    let mut r = 0u32;
+                    while r < self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                        r += 2;
+                    }
+                }
+                ColBand2::Top(tt) => {
+                    let ttu = tt as u32;
+                    if ((self.t - ttu) & 1) != 0 {
+                        return false;
+                    }
+                    let mut r = ttu;
+                    while r < self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                        r += 2;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, key.shifted)
+    }
+
+    fn fast_top_quiet_all_nu(&self, key: &BandKey2) -> bool {
+        if self.win {
+            return false;
+        }
+        let mut opp_top_all = key.opp_top;
+        for c in 0..self.w {
+            match key.cols[c as usize] {
+                ColBand2::Low(_) | ColBand2::MidLoose => return false,
+                ColBand2::MidEven | ColBand2::MidEvenShifted | ColBand2::MidOdd | ColBand2::MidUsed => {
+                    for r in 0..self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                    }
+                }
+                ColBand2::Top(tt) => {
+                    for r in (tt as u32)..self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                    }
+                }
+            }
+        }
+        let shifted_all = (1u16 << self.w) - 1;
+        quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, shifted_all, key.loose)
+            && quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, shifted_all)
+    }
+
+    #[inline]
+    fn eval_and_terminal(&self, key: &BandKey2) -> Option<(u32, u32)> {
+        if !quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, key.shifted, key.loose)
+            || !quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
+        {
+            return Some((0, INF));
+        }
+        if self.all_full(&key.cols) {
+            return Some(if self.win { (0, INF) } else { (INF, 0) });
+        }
+        if self.fast_top_claim_even_nu(key) || self.fast_top_quiet_all_nu(key) {
+            return Some((INF, 0));
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup_and(&self, key: &BandKey2) -> (u32, u32) {
+        if let Some(v) = self.eval_and_terminal(key) {
+            return v;
+        }
+        let ck = canon_key(self.w, self.h_lo, self.t, key);
+        self.tt_and.get(&ck)
+    }
+
+    #[inline]
+    fn eval_or_terminal(&self, st: &AfterOppKey) -> Option<(u32, u32)> {
+        if !quiet_lo2(self.w, self.h_lo, self.k, st.mine_lo, st.opp_lo, st.shifted, st.loose)
+            || !quiet_top2(self.w, self.h_lo, self.k, self.t, st.mine_lo, st.opp_lo, st.opp_top, st.shifted)
+        {
+            return Some((INF, 0));
+        }
+        for d in 0..self.w as usize {
+            match st.cols[d] {
+                ColBand2::Low(r) if (r as u32) < self.k => {
+                    let ml = st.mine_lo | (1u128 << bit(self.h_lo, d as u32, r as u32));
+                    if four(self.h_lo, ml) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::Top(tt) if (tt as u32) < self.t => {
+                    let mt = st.mine_top | (1u128 << bit(self.t + 3, d as u32, 3 + tt as u32));
+                    if four(self.t + 3, mt) {
+                        return Some((0, INF));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.all_full(&st.cols) {
+            return Some(if self.win { (INF, 0) } else { (0, INF) });
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup_or(&self, st: &AfterOppKey) -> (u32, u32) {
+        if let Some(v) = self.eval_or_terminal(st) {
+            return v;
+        }
+        *self.tt_or.get(st).unwrap_or(&(1, 1))
+    }
+
+    fn gen_def_replies(&self, st: &AfterOppKey, out: &mut [(BandKey2, Option<BandKey2>); 16]) -> usize {
+        let mut n = 0usize;
+        let mut all_loose_cols = st.loose;
+        for c in 0..self.w {
+            if st.cols[c as usize] == ColBand2::MidLoose {
+                all_loose_cols |= 1u16 << c;
+            }
+        }
+        let mut ef_buf: [Option<BandKey2>; 8] = Default::default();
+        let mut ef_n = 0usize;
+
+        for idx in 0..self.w as usize {
+            let d = self.center_order[(idx + self.tid) % (self.w as usize)];
+            let di = d as usize;
+            match st.cols[di] {
+                ColBand2::Low(r) if (r as u32) < self.k => {
+                    let ml = st.mine_lo | (1u128 << bit(self.h_lo, d, r as u32));
+                    let mut cols2 = st.cols;
+                    cols2[di] = if (r as u32) + 1 < self.k { ColBand2::Low(r + 1) } else { ColBand2::MidEven };
+                    out[n] = (BandKey2 {
+                        mine_lo: ml,
+                        opp_lo: st.opp_lo,
+                        mine_top: st.mine_top,
+                        opp_top: st.opp_top,
+                        shifted: st.shifted,
+                        loose: all_loose_cols,
+                        cols: cols2,
+                    }, None);
+                    n += 1;
+                }
+                ColBand2::Top(tt) if (tt as u32) < self.t => {
+                    let mt = st.mine_top | (1u128 << bit(self.t + 3, d, 3 + tt as u32));
+                    let mut cols2 = st.cols;
+                    cols2[di] = ColBand2::Top(tt + 1);
+                    out[n] = (BandKey2 {
+                        mine_lo: st.mine_lo,
+                        opp_lo: st.opp_lo,
+                        mine_top: mt,
+                        opp_top: st.opp_top,
+                        shifted: st.shifted,
+                        loose: all_loose_cols,
+                        cols: cols2,
+                    }, None);
+                    n += 1;
+                }
+                ColBand2::MidLoose => {
+                    let mut cols2 = st.cols;
+                    cols2[di] = ColBand2::MidOdd;
+                    let loose2 = all_loose_cols & !(1u16 << d);
+                    out[n] = (BandKey2 {
+                        mine_lo: st.mine_lo,
+                        opp_lo: st.opp_lo,
+                        mine_top: st.mine_top,
+                        opp_top: st.opp_top,
+                        shifted: st.shifted,
+                        loose: loose2,
+                        cols: cols2,
+                    }, None);
+                    n += 1;
+                }
+                ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                    let mut cols_stay = st.cols;
+                    cols_stay[di] = ColBand2::MidUsed;
+                    let mut cols_exit = st.cols;
+                    cols_exit[di] = ColBand2::Top(0);
+                    out[n] = (
+                        BandKey2 {
+                            mine_lo: st.mine_lo,
+                            opp_lo: st.opp_lo,
+                            mine_top: st.mine_top,
+                            opp_top: st.opp_top,
+                            shifted: st.shifted,
+                            loose: all_loose_cols,
+                            cols: cols_exit,
+                        },
+                        Some(BandKey2 {
+                            mine_lo: st.mine_lo,
+                            opp_lo: st.opp_lo,
+                            mine_top: st.mine_top,
+                            opp_top: st.opp_top,
+                            shifted: st.shifted,
+                            loose: all_loose_cols,
+                            cols: cols_stay,
+                        }),
+                    );
+                    n += 1;
+                }
+                ColBand2::MidEven if self.allow_even_free => {
+                    let mut cols2 = st.cols;
+                    cols2[di] = ColBand2::MidEvenShifted;
+                    ef_buf[ef_n] = Some(BandKey2 {
+                        mine_lo: st.mine_lo,
+                        opp_lo: st.opp_lo,
+                        mine_top: st.mine_top,
+                        opp_top: st.opp_top,
+                        shifted: st.shifted | (1u16 << d),
+                        loose: all_loose_cols,
+                        cols: cols2,
+                    });
+                    ef_n += 1;
+                }
+                _ => {}
+            }
+        }
+        for i in 0..ef_n {
+            out[n] = (ef_buf[i].take().unwrap(), None);
+            n += 1;
+        }
+        n
+    }
+
+    fn mid_or(&mut self, st: &AfterOppKey, th_phi: u32, th_delta: u32) {
+        let (p0, d0) = self.lookup_or(st);
+        if p0 >= th_phi || d0 >= th_delta || !self.bump_node() {
+            return;
+        }
+        let dummy = BandKey2 {
+            mine_lo: 0, opp_lo: 0, mine_top: 0, opp_top: 0, shifted: 0, loose: 0,
+            cols: [ColBand2::Top(0); 8],
+        };
+        let mut raw_replies: [(BandKey2, Option<BandKey2>); 16] = std::array::from_fn(|_| (dummy.clone(), None));
+        let n_raw = self.gen_def_replies(st, &mut raw_replies);
+
+        enum ActiveRep {
+            None,
+            Single(BandKey2),
+            Pair(BandKey2, BandKey2),
+        }
+        let mut replies: [ActiveRep; 16] = std::array::from_fn(|_| ActiveRep::None);
+        let mut n_rep = 0usize;
+
+        for i in 0..n_raw {
+            let (ref k1, ref k2_opt) = raw_replies[i];
+            let t1 = self.eval_and_terminal(k1);
+            if t1 == Some((0, INF)) {
+                continue; // dead reply
+            }
+            if let Some(ref k2) = k2_opt {
+                let t2 = self.eval_and_terminal(k2);
+                if t2 == Some((0, INF)) {
+                    continue; // dead reply
+                }
+                match (t1, t2) {
+                    (Some((INF, 0)), Some((INF, 0))) => {
+                        self.tt_or.insert(st.clone(), (0, INF));
+                        return;
+                    }
+                    (Some((INF, 0)), None) => {
+                        replies[n_rep] = ActiveRep::Single(canon_key(self.w, self.h_lo, self.t, k2));
+                        n_rep += 1;
+                    }
+                    (None, Some((INF, 0))) => {
+                        replies[n_rep] = ActiveRep::Single(canon_key(self.w, self.h_lo, self.t, k1));
+                        n_rep += 1;
+                    }
+                    (None, None) => {
+                        replies[n_rep] = ActiveRep::Pair(
+                            canon_key(self.w, self.h_lo, self.t, k1),
+                            canon_key(self.w, self.h_lo, self.t, k2),
+                        );
+                        n_rep += 1;
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                if t1 == Some((INF, 0)) {
+                    self.tt_or.insert(st.clone(), (0, INF));
+                    return;
+                }
+                replies[n_rep] = ActiveRep::Single(canon_key(self.w, self.h_lo, self.t, k1));
+                n_rep += 1;
+            }
+        }
+
+        if n_rep == 0 {
+            self.tt_or.insert(st.clone(), (INF, 0));
+            return;
+        }
+
+        loop {
+            if self.over_budget() {
+                return;
+            }
+            let mut min_pn = INF;
+            let mut min2_pn = INF;
+            let mut sum_dn: u64 = 0;
+            let mut best_i = 0usize;
+            let mut best_dn = 0u32;
+
+            for i in 0..n_rep {
+                let (cpn, cdn) = match &replies[i] {
+                    ActiveRep::Single(ck1) => {
+                        let (dn1, pn1) = self.tt_and.get(ck1);
+                        (pn1, dn1)
+                    }
+                    ActiveRep::Pair(ck1, ck2) => {
+                        let (dn1, pn1) = self.tt_and.get(ck1);
+                        let (dn2, pn2) = self.tt_and.get(ck2);
+                        ((pn1 as u64 + pn2 as u64).min(INF as u64) as u32, dn1.min(dn2))
+                    }
+                    ActiveRep::None => unreachable!(),
+                };
+                sum_dn = (sum_dn + cdn as u64).min(INF as u64);
+                if cpn < min_pn {
+                    min2_pn = min_pn;
+                    min_pn = cpn;
+                    best_i = i;
+                    best_dn = cdn;
+                } else if cpn < min2_pn {
+                    min2_pn = cpn;
+                }
+            }
+
+            let cur_phi = min_pn;
+            let cur_delta = sum_dn as u32;
+            self.tt_or.insert(st.clone(), (cur_phi, cur_delta));
+
+            if cur_phi >= th_phi || cur_delta >= th_delta {
+                return;
+            }
+
+            let c_th_dn = (th_delta as u64 + best_dn as u64 - sum_dn).min(INF as u64) as u32;
+            let base_pn = min2_pn.max(cur_phi);
+            let step_pn = (base_pn / 4).max(1);
+            let c_th_pn = th_phi.min(base_pn.saturating_add(step_pn));
+
+            match &replies[best_i] {
+                ActiveRep::Single(ck1) => {
+                    let k1 = ck1.clone();
+                    self.mid_and(&k1, c_th_dn, c_th_pn);
+                }
+                ActiveRep::Pair(ck1, ck2) => {
+                    let (dn1, pn1) = self.tt_and.get(ck1);
+                    let (dn2, pn2) = self.tt_and.get(ck2);
+                    let pick_k1 = if pn1 == 0 {
+                        false
+                    } else if pn2 == 0 {
+                        true
+                    } else {
+                        dn1 <= dn2
+                    };
+                    if pick_k1 {
+                        let k1 = ck1.clone();
+                        let sub_dn = c_th_dn.max(dn1.saturating_add(1)).min(INF);
+                        let sub_pn = c_th_pn.saturating_sub(pn2).max(pn1.saturating_add(1)).min(INF);
+                        self.mid_and(&k1, sub_dn, sub_pn);
+                    } else {
+                        let k2 = ck2.clone();
+                        let sub_dn = c_th_dn.max(dn2.saturating_add(1)).min(INF);
+                        let sub_pn = c_th_pn.saturating_sub(pn1).max(pn2.saturating_add(1)).min(INF);
+                        self.mid_and(&k2, sub_dn, sub_pn);
+                    }
+                }
+                ActiveRep::None => unreachable!(),
+            }
+        }
+    }
+
+    fn mid_and(&mut self, key: &BandKey2, th_phi: u32, th_delta: u32) {
+        let (p0, d0) = self.lookup_and(key);
+        if p0 >= th_phi || d0 >= th_delta || !self.bump_node() {
+            return;
+        }
+        let ck = canon_key(self.w, self.h_lo, self.t, key);
+        enum OppBr {
+            None,
+            Or(AfterOppKey),
+            And(BandKey2),
+        }
+        let mut branches: [OppBr; 8] = std::array::from_fn(|_| OppBr::None);
+        let mut n_br = 0usize;
+
+        for c in 0..self.w {
+            let ci = c as usize;
+            let cand = match ck.cols[ci] {
+                ColBand2::Top(tt) if (tt as u32) < self.t => {
+                    let ot = ck.opp_top | (1u128 << bit(self.t + 3, c, 3 + tt as u32));
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::Top(tt + 1);
+                    OppBr::Or(AfterOppKey {
+                        mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ot,
+                        shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                    })
+                }
+                ColBand2::Low(r) if (r as u32) + 1 < self.k => {
+                    let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::Low(r + 1);
+                    OppBr::Or(AfterOppKey {
+                        mine_lo: ck.mine_lo, opp_lo: ol, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                        shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                    })
+                }
+                ColBand2::Low(r) if (r as u32) + 1 == self.k => {
+                    let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
+                    let mut cols1 = ck.cols;
+                    if self.allow_loose_fr {
+                        cols1[ci] = ColBand2::MidLoose;
+                        OppBr::Or(AfterOppKey {
+                            mine_lo: ck.mine_lo, opp_lo: ol, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                            shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                        })
+                    } else {
+                        cols1[ci] = ColBand2::MidOdd;
+                        OppBr::And(BandKey2 {
+                            mine_lo: ck.mine_lo, opp_lo: ol, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                            shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                        })
+                    }
+                }
+                ColBand2::MidLoose => {
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::MidUsed;
+                    OppBr::And(BandKey2 {
+                        mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                        shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                    })
+                }
+                ColBand2::MidEven | ColBand2::MidUsed => {
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::Top(0);
+                    OppBr::And(BandKey2 {
+                        mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                        shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                    })
+                }
+                ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::Top(0);
+                    OppBr::Or(AfterOppKey {
+                        mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                        shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                    })
+                }
+                _ => OppBr::None,
+            };
+
+            match cand {
+                OppBr::Or(st) => match self.eval_or_terminal(&st) {
+                    Some((INF, 0)) => {
+                        self.tt_and.insert(ck, (0, INF));
+                        return;
+                    }
+                    Some((0, INF)) => {} // already proved
+                    None => {
+                        branches[n_br] = OppBr::Or(st);
+                        n_br += 1;
+                    }
+                    _ => unreachable!(),
+                },
+                OppBr::And(k2) => match self.eval_and_terminal(&k2) {
+                    Some((0, INF)) => {
+                        self.tt_and.insert(ck, (0, INF));
+                        return;
+                    }
+                    Some((INF, 0)) => {} // already proved
+                    None => {
+                        branches[n_br] = OppBr::And(canon_key(self.w, self.h_lo, self.t, &k2));
+                        n_br += 1;
+                    }
+                    _ => unreachable!(),
+                },
+                OppBr::None => {}
+            }
+        }
+
+        if n_br == 0 {
+            self.tt_and.insert(ck, (INF, 0));
+            return;
+        }
+
+        loop {
+            if self.over_budget() {
+                return;
+            }
+            let mut min_dn = INF;
+            let mut min2_dn = INF;
+            let mut sum_pn: u64 = 0;
+            let mut best_i = 0usize;
+            let mut best_pn = 0u32;
+
+            for i in 0..n_br {
+                let (cpn, cdn) = match &branches[i] {
+                    OppBr::Or(st) => *self.tt_or.get(st).unwrap_or(&(1, 1)),
+                    OppBr::And(ck2) => {
+                        let (dn, pn) = self.tt_and.get(ck2);
+                        (pn, dn)
+                    }
+                    OppBr::None => unreachable!(),
+                };
+                sum_pn = (sum_pn + cpn as u64).min(INF as u64);
+                if cdn < min_dn {
+                    min2_dn = min_dn;
+                    min_dn = cdn;
+                    best_i = i;
+                    best_pn = cpn;
+                } else if cdn < min2_dn {
+                    min2_dn = cdn;
+                }
+            }
+
+            let cur_phi = min_dn;
+            let cur_delta = sum_pn as u32;
+            self.tt_and.insert(ck.clone(), (cur_phi, cur_delta));
+
+            if cur_phi >= th_phi || cur_delta >= th_delta {
+                return;
+            }
+
+            let c_th_pn = (th_delta as u64 + best_pn as u64 - sum_pn).min(INF as u64) as u32;
+            let base_dn = min2_dn.max(cur_phi);
+            let step_dn = (base_dn / 4).max(1);
+            let c_th_dn = th_phi.min(base_dn.saturating_add(step_dn));
+
+            match &branches[best_i] {
+                OppBr::Or(st) => {
+                    let st_c = st.clone();
+                    self.mid_or(&st_c, c_th_pn, c_th_dn);
+                }
+                OppBr::And(ck2) => {
+                    let k2_c = ck2.clone();
+                    self.mid_and(&k2_c, c_th_dn, c_th_pn);
+                }
+                OppBr::None => unreachable!(),
+            }
+        }
+    }
+}
+
+pub fn run_band8_attack(w: u32, k: u32, t: u32, max_total_nodes: u64, allow_loose_fr: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let h_lo = if allow_loose_fr { k + 4 } else { k + 3 };
+    let half = ((w + 1) / 2) as usize;
+    let mode_lbl = if allow_loose_fr { "+EvenFree +FR=1 +TQA" } else { "+EvenFree +TQA (FR=0)" };
+    println!(
+        "=== 4-CORE SHARED-TT ROOT-SPLIT ATTACK: {}x({}+2m+{}) {} (H_lo={}, budget={}M nodes) ===",
+        w, k, t, mode_lbl, h_lo, max_total_nodes / 1_000_000
+    );
+    let t0 = Instant::now();
+    let tt_and = SharedBandTT::new();
+    let total_nodes = AtomicU64::new(0);
+    let disproved = AtomicBool::new(false);
+    let done_flags: Vec<AtomicBool> = (0..half).map(|_| AtomicBool::new(false)).collect();
+    let results: Vec<std::sync::Mutex<(u32, u32)>> = (0..half).map(|_| std::sync::Mutex::new((1, 1))).collect();
+
+    let mut ord: Vec<u32> = (0..w).collect();
+    let center2 = w - 1;
+    ord.sort_by_key(|&c| (2 * c).abs_diff(center2));
+    let mut center_order = [0u32; 8];
+    for (i, &c) in ord.iter().enumerate() {
+        center_order[i] = c;
+    }
+
+    let make_open_or = |open_c: u32| -> AfterOppKey {
+        let mut cols = [ColBand2::Top(0); 8];
+        for c in 0..w as usize {
+            cols[c] = ColBand2::Low(0);
+        }
+        cols[open_c as usize] = ColBand2::Low(1);
+        AfterOppKey {
+            mine_lo: 0,
+            opp_lo: 1u128 << bit(h_lo, open_c, 0),
+            mine_top: 0,
+            opp_top: 0,
+            shifted: 0,
+            loose: 0,
+            cols,
+        }
+    };
+
+    std::thread::scope(|sc| {
+        for tid in 0..4usize {
+            let tt_ref = &tt_and;
+            let nodes_ref = &total_nodes;
+            let disp_ref = &disproved;
+            let done_ref = &done_flags;
+            let res_ref = &results;
+            sc.spawn(move || {
+                let mut worker = SharedBandWorker {
+                    w, k, h_lo, t,
+                    win: false,
+                    allow_even_free: true,
+                    allow_loose_fr,
+                    tid,
+                    center_order,
+                    tt_and: tt_ref,
+                    tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
+                    total_nodes: nodes_ref,
+                    max_total_nodes,
+                    local_nodes: 0,
+                };
+                // Primary opening = tid % half, then help any remaining unsolved openings!
+                for pass in 0..half {
+                    let c_idx = (tid + pass) % half;
+                    if done_ref[c_idx].load(Ordering::Relaxed) || disp_ref.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let st0 = make_open_or(c_idx as u32);
+                    worker.mid_or(&st0, INF, INF);
+                    let (pn, dn) = worker.lookup_or(&st0);
+                    *res_ref[c_idx].lock().unwrap() = (pn, dn);
+                    if pn == 0 || dn == 0 {
+                        if !done_ref[c_idx].swap(true, Ordering::Relaxed) {
+                            let label = if pn == 0 { "PROVED!!" } else { "DISPROVED!" };
+                            println!(
+                                "  [t={:6.2}s | tid={}] opening col {}: {} (pn={}, dn={}, total_nodes={}, shared_and={})",
+                                t0.elapsed().as_secs_f64(),
+                                tid,
+                                c_idx,
+                                label,
+                                pn,
+                                dn,
+                                nodes_ref.load(Ordering::Relaxed),
+                                tt_ref.total_len()
+                            );
+                            if dn == 0 {
+                                disp_ref.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if worker.over_budget() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    let tn = total_nodes.load(Ordering::Relaxed);
+    let mut sum_pn: u64 = 0;
+    let mut min_dn: u32 = INF;
+    println!("--- Summary ({:.2}s, {} nodes, {:.0} nodes/s, {} unique AND states) ---", elapsed, tn, tn as f64 / elapsed.max(1e-6), tt_and.total_len());
+    for c_idx in 0..half {
+        let (pn, dn) = *results[c_idx].lock().unwrap();
+        let st = if pn == 0 { "PROVED!!" } else if dn == 0 { "DISPROVED" } else { "BUDGET" };
+        println!("  opening col {}: {:9} | pn={:<8} dn={:<8}", c_idx, st, pn, dn);
+        sum_pn = (sum_pn + pn as u64).min(INF as u64);
+        min_dn = min_dn.min(dn);
+    }
+    let overall = if sum_pn == 0 { "ALL PROVED!!" } else if min_dn == 0 { "DISPROVED" } else { "BUDGET" };
+    println!("OVERALL {}x({}+2m+{}): {} (root pn={}, dn={})", w, k, t, overall, sum_pn, min_dn);
+}
+
+/// Controlled comparison of bottom-only (`T = 0`) vs two-ended (`T = 2, 4`) on the
+/// 7-column full-center-column position (`col 3` completely filled alternating First/Second,
+/// First to move, goal: `FirstWins 7 (K + 2*m + T)` for all `m >= 2`).
+pub fn run_band_seven_full_experiment() {
+    println!("=== CONTROLLED EXPERIMENT: 7-col FULL CENTER COLUMN (FirstWins, bottom-only T=0 vs two-ended T>0) ===");
+    let configs: &[(u32, u32, bool, bool, u64)] = &[
+        // (K, T, allow_even_free, allow_loose_fr, budget)
+        (6, 0, false, false, 3_000_000),
+        (6, 0, true,  false, 3_000_000),
+        (8, 0, false, false, 3_000_000),
+        (8, 0, true,  false, 3_000_000),
+        (4, 2, false, false, 3_000_000),
+        (4, 2, true,  false, 3_000_000),
+        (4, 4, false, false, 3_000_000),
+        (4, 4, true,  false, 3_000_000),
+        (6, 2, false, false, 3_000_000),
+        (6, 2, true,  false, 3_000_000),
+        (6, 4, false, false, 3_000_000),
+        (6, 4, true,  false, 3_000_000),
+    ];
+
+    for &(k, t, ef, fr, budget) in configs {
+        let w = 7u32;
+        let t0 = Instant::now();
+        let mut s = BandDfpnSolver::new(w, k, t, true, ef, fr, budget);
+        let mut mine_lo = 0u128;
+        let mut opp_lo = 0u128;
+        for r in 0..k {
+            if r % 2 == 0 {
+                mine_lo |= 1u128 << bit(s.h_lo, 3, r);
+            } else {
+                opp_lo |= 1u128 << bit(s.h_lo, 3, r);
+            }
+        }
+        let mut mine_top = 0u128;
+        let mut opp_top = 0u128;
+        for r in 0..t {
+            if r % 2 == 0 {
+                mine_top |= 1u128 << bit(t + 3, 3, 3 + r);
+            } else {
+                opp_top |= 1u128 << bit(t + 3, 3, 3 + r);
+            }
+        }
+        let mut cols = [ColBand2::Top(0); 8];
+        for c in 0..w as usize {
+            cols[c] = ColBand2::Low(0);
+        }
+        cols[3] = ColBand2::Top(t as u8);
+        let st0 = AfterOppKey {
+            mine_lo,
+            opp_lo,
+            mine_top,
+            opp_top,
+            shifted: 0,
+            loose: 0,
+            cols,
+        };
+        s.mid_or(&st0, INF, INF);
+        let (pn, dn) = s.lookup_or(&st0);
+        let status = if pn == 0 {
+            "PROVED!!"
+        } else if dn == 0 {
+            "DISPROVED"
+        } else {
+            "BUDGET"
+        };
+        println!(
+            "  7x({}+2m+{}) exact_rows={:<2} EF={:<5} FR={:<5} | {:9} | {:6.2}s | nodes={:<8} | and={:<7} | pn={:<8} dn={:<8}",
+            k, t, k + t, ef, fr, status, t0.elapsed().as_secs_f64(), s.nodes, s.tt_and.len(), pn, dn
+        );
+    }
+}
+
+/// Controlled bottom-only (`T = 0`) vs two-ended (`T = 2`) ablation with matched exact rows (`K + T`)
+/// and identical solver rules (`Band.lean` base: `EF = false, FR = false`) & node budget (`2M` nodes).
+pub fn run_band_ablation() {
+    println!("=== CONTROLLED ABLATION: Bottom-Only (T=0) vs Two-Ended (T=2) [Band.lean base rules, budget=2M] ===");
+    let cases: &[(&str, u32, u32, u32, bool)] = &[
+        // (label, w, k, t, win)
+        ("4-col odd  ~FirstWins (K=3,T=0 vs K=3,T=2)", 4, 3, 0, false),
+        ("4-col odd  ~FirstWins (K=5,T=0, 5 exact)  ", 4, 5, 0, false),
+        ("4-col odd  ~FirstWins (K=3,T=2, 5 exact)  ", 4, 3, 2, false),
+        ("5-col even ~FirstWins (K=2,T=0, 2 exact)  ", 5, 2, 0, false),
+        ("5-col even ~FirstWins (K=4,T=0, 4 exact)  ", 5, 4, 0, false),
+        ("5-col even ~FirstWins (K=2,T=2, 4 exact)  ", 5, 2, 2, false),
+        ("6-col even ~FirstWins (K=2,T=0, 2 exact)  ", 6, 2, 0, false),
+        ("6-col even ~FirstWins (K=4,T=0, 4 exact)  ", 6, 4, 0, false),
+        ("6-col even ~FirstWins (K=2,T=2, 4 exact)  ", 6, 2, 2, false),
+        ("6-col even SecondWins (K=6,T=0, 6 exact)  ", 6, 6, 0, true),
+        ("6-col even SecondWins (K=4,T=2, 6 exact)  ", 6, 4, 2, true),
+        ("6-col even SecondWins (K=2,T=4, 6 exact)  ", 6, 2, 4, true),
+    ];
+    for &(lbl, w, k, t, win) in cases {
+        let t0 = Instant::now();
+        let mut s = BandDfpnSolver::new(w, k, t, win, false, false, 2_000_000);
+        let (pn, dn) = s.solve_second();
+        let status = if pn == 0 {
+            "PROVED!!"
+        } else if dn == 0 {
+            "DISPROVED"
+        } else {
+            "BUDGET"
+        };
+        let extracted = if pn == 0 && !win {
+            format!("lean_states={}", s.extract_lean_table().len())
+        } else {
+            format!("pn={} dn={}", pn, dn)
+        };
+        println!(
+            "  {} | {:9} | {:6.2}s | nodes={:<7} | and={:<7} | {}",
+            lbl, status, t0.elapsed().as_secs_f64(), s.nodes, s.tt_and.len(), extracted
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h_lo_k_plus_4_catches_fr1_loose_diagonal_reaching_k_plus_3() {
+        // Regression test for the FR=1 (MidLoose) soundness bug:
+        // With K = 2, Opponent `q` has a disc at row K-1 = 1 in columns 0, 1, 2, 3.
+        // Column 0 is `loose` (`FR=1`), so `(0, 2)` (= row K) is an UNSUPPORTED `q` cell (`loose_k` in `v`).
+        // In columns 1, 2, 3, `q` can reach rows `K+1 = 3`, `K+2 = 4`, `K+3 = 5`, completing the
+        // diagonal `(0, 2) -> (1, 3) -> (2, 4) -> (3, 5)`!
+        // With `h_lo = K + 4 = 6`, row 5 is represented and `quiet_lo2` MUST return `false`.
+        let w = 4u32;
+        let k = 2u32;
+        let h_lo = k + 4; // 6
+        let mut opp_lo = 0u128;
+        for c in 0..4 {
+            opp_lo |= 1u128 << bit(h_lo, c, k - 1);
+        }
+        let loose = 1u16 << 0; // col 0 has unsupported cell at row K=2
+        assert!(
+            !quiet_lo2(w, h_lo, k, 0, opp_lo, 0, loose),
+            "H_lo = K + 4 must detect diagonal (0,K)-(1,K+1)-(2,K+2)-(3,K+3) through loose_k!"
+        );
+    }
+
+    #[test]
+    fn mirror_key_is_involution() {
+        let w = 7u32;
+        let k = 3u32;
+        let h_lo = k + 4;
+        let t = 2u32;
+        let key = BandKey2 {
+            mine_lo: (1u128 << bit(h_lo, 0, 1)) | (1u128 << bit(h_lo, 2, 0)),
+            opp_lo: (1u128 << bit(h_lo, 1, 2)) | (1u128 << bit(h_lo, 5, 0)),
+            mine_top: 1u128 << bit(t + 3, 2, 3),
+            opp_top: 1u128 << bit(t + 3, 6, 4),
+            shifted: 0b0010101,
+            loose: 0b0001000,
+            cols: [
+                ColBand2::Low(2),
+                ColBand2::MidOdd,
+                ColBand2::MidEvenShifted,
+                ColBand2::MidLoose,
+                ColBand2::Top(1),
+                ColBand2::MidUsed,
+                ColBand2::Low(0),
+                ColBand2::Top(0),
+            ],
+        };
+        let m1 = mirror_key(w, h_lo, t, &key);
+        let m2 = mirror_key(w, h_lo, t, &m1);
+        assert_eq!(key.mine_lo, m2.mine_lo);
+        assert_eq!(key.opp_lo, m2.opp_lo);
+        assert_eq!(key.mine_top, m2.mine_top);
+        assert_eq!(key.opp_top, m2.opp_top);
+        assert_eq!(key.shifted, m2.shifted);
+        assert_eq!(key.loose, m2.loose);
+        for c in 0..w as usize {
+            assert_eq!(key.cols[c], m2.cols[c]);
+        }
+    }
+
+    #[test]
+    fn band_valid_certificates_and_invalid_rejections() {
+        // 1. Solve and verify valid even-height 4x(2+2m+2) and odd-height 4x(3+2m+2) certificates
+        for &(w, k, t, m) in &[(4u32, 2u32, 2u32, 2u32), (4u32, 3u32, 2u32, 2u32)] {
+            let mut s = BandDfpnSolver::new(w, k, t, false, false, false, 1_000_000);
+            let (pn, _dn) = s.solve_second();
+            assert_eq!(pn, 0, "expected {}x({}+2m+{}) to prove", w, k, t);
+            let tbl = s.extract_lean_table();
+            verify_lean_band_table(w, k, t, false, &tbl)
+                .expect("valid extracted Band table must pass verification");
+            verify_band2_concrete(&s, m, false)
+                .expect("valid Band strategy must pass exhaustive concrete replay");
+
+            // Negative test A: drop an opponent reply branch from root -> MUST REJECT
+            let mut bad_missing = tbl.clone();
+            bad_missing[0].replies.pop();
+            assert!(
+                verify_lean_band_table(w, k, t, false, &bad_missing).is_err(),
+                "Band verifier must reject table with missing opponent move"
+            );
+
+            // Negative test B: corrupt a reply target index to out-of-bounds -> MUST REJECT
+            let mut bad_oob = tbl.clone();
+            bad_oob[0].replies[0].1 = crate::band::BandReply::PlayLow(0, tbl.len() + 99);
+            assert!(
+                verify_lean_band_table(w, k, t, false, &bad_oob).is_err(),
+                "Band verifier must reject out-of-bounds target state index"
+            );
+
+            // Negative test C: claim DrawEnd on non-full initial state -> MUST REJECT
+            let mut bad_draw = tbl.clone();
+            bad_draw[0].replies[0].1 = crate::band::BandReply::DrawEnd;
+            assert!(
+                verify_lean_band_table(w, k, t, false, &bad_draw).is_err(),
+                "Band verifier must reject DrawEnd on non-full board"
+            );
+        }
+    }
 }
