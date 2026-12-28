@@ -2518,13 +2518,57 @@ pub fn run_band_verify_fr1() {
 }
 
 // ============================================================================
-// 4-Core Root-Split + Shared 64-Shard TT Cooperative BandDfpnSolver
+// N-Core Root-Split + Shared 256-Shard Packed TT Cooperative BandDfpnSolver
 // ============================================================================
 
 const SHARDS: usize = 256;
 
+/// 56-byte, 8-byte-aligned lossless key for `SharedBandTT` (`56 + 8 = 64` bytes = 1 CPU cache line!).
+/// Supports all `w <= 8`, `k <= 15`, `t <= 4` (`w * (t + 4) <= 64`, `lo` up to full 128 bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PackedBandKey {
+    mine_lo: [u64; 2],
+    opp_lo: [u64; 2],
+    mine_top: u64,
+    opp_top: u64,
+    meta: u64,
+}
+
+impl PackedBandKey {
+    #[inline]
+    pub fn pack(k: &BandKey2) -> Self {
+        debug_assert!((k.mine_top >> 64) == 0 && (k.opp_top >> 64) == 0);
+        let mut meta = ((k.shifted as u64 & 0xff) << 40) | ((k.loose as u64 & 0xff) << 48);
+        for c in 0..8usize {
+            let code: u64 = match k.cols[c] {
+                ColBand2::Low(r) => {
+                    debug_assert!(r < 16);
+                    r as u64
+                }
+                ColBand2::Top(tt) => {
+                    debug_assert!(tt < 8);
+                    16 + tt as u64
+                }
+                ColBand2::MidLoose => 24,
+                ColBand2::MidEven => 25,
+                ColBand2::MidEvenShifted => 26,
+                ColBand2::MidOdd => 27,
+                ColBand2::MidUsed => 28,
+            };
+            meta |= code << (c * 5);
+        }
+        Self {
+            mine_lo: [k.mine_lo as u64, (k.mine_lo >> 64) as u64],
+            opp_lo: [k.opp_lo as u64, (k.opp_lo >> 64) as u64],
+            mine_top: k.mine_top as u64,
+            opp_top: k.opp_top as u64,
+            meta,
+        }
+    }
+}
+
 pub struct SharedBandTT {
-    shards: Vec<std::sync::Mutex<FxHashMap<BandKey2, (u32, u32)>>>,
+    shards: Vec<std::sync::Mutex<FxHashMap<PackedBandKey, (u32, u32)>>>,
 }
 
 impl SharedBandTT {
@@ -2540,7 +2584,7 @@ impl SharedBandTT {
     }
 
     #[inline]
-    fn shard_idx(key: &BandKey2) -> usize {
+    fn shard_idx(key: &PackedBandKey) -> usize {
         use std::hash::{Hash, Hasher};
         let mut h = FxHasher::default();
         key.hash(&mut h);
@@ -2549,22 +2593,24 @@ impl SharedBandTT {
 
     #[inline]
     pub fn get(&self, ck: &BandKey2) -> (u32, u32) {
-        let idx = Self::shard_idx(ck);
+        let pk = PackedBandKey::pack(ck);
+        let idx = Self::shard_idx(&pk);
         let guard = self.shards[idx].lock().unwrap();
-        *guard.get(ck).unwrap_or(&(1, 1))
+        *guard.get(&pk).unwrap_or(&(1, 1))
     }
 
     #[inline]
     pub fn insert(&self, ck: BandKey2, val: (u32, u32)) {
-        let idx = Self::shard_idx(&ck);
+        let pk = PackedBandKey::pack(&ck);
+        let idx = Self::shard_idx(&pk);
         let mut guard = self.shards[idx].lock().unwrap();
         // Sticky solved entries: never overwrite a proved/disproved entry with an unsolved bound
-        if let Some(&old) = guard.get(&ck) {
+        if let Some(&old) = guard.get(&pk) {
             if (old.0 == 0 || old.1 == 0) && val.0 != 0 && val.1 != 0 {
                 return;
             }
         }
-        guard.insert(ck, val);
+        guard.insert(pk, val);
     }
 
     pub fn total_len(&self) -> usize {
@@ -3162,6 +3208,36 @@ impl<'a> SharedBandWorker<'a> {
         }
         self.tt_or.insert(st, val);
     }
+
+    /// Recompute exact `(pn, dn)` of an OR node directly from `tt_and` (immune to `tt_or` eviction).
+    fn eval_or_from_tt(&self, st: &AfterOppKey) -> (u32, u32) {
+        if let Some(v) = self.eval_or_terminal(st) {
+            return v;
+        }
+        let dummy = BandKey2 {
+            mine_lo: 0, opp_lo: 0, mine_top: 0, opp_top: 0, shifted: 0, loose: 0,
+            cols: [ColBand2::Top(0); 8],
+        };
+        let mut raw_replies: [(BandKey2, Option<BandKey2>); 16] = std::array::from_fn(|_| (dummy.clone(), None));
+        let n_raw = self.gen_def_replies(st, &mut raw_replies);
+        let mut min_pn = INF;
+        let mut sum_dn: u64 = 0;
+        for i in 0..n_raw {
+            let (ref k1, ref k2_opt) = raw_replies[i];
+            let (dn1, pn1) = self.lookup_and(k1);
+            let (cpn, cdn) = if let Some(ref k2) = k2_opt {
+                let (dn2, pn2) = self.lookup_and(k2);
+                ((pn1 as u64 + pn2 as u64).min(INF as u64) as u32, dn1.min(dn2))
+            } else {
+                (pn1, dn1)
+            };
+            sum_dn = (sum_dn + cdn as u64).min(INF as u64);
+            if cpn < min_pn {
+                min_pn = cpn;
+            }
+        }
+        (min_pn, sum_dn as u32)
+    }
 }
 
 fn read_rss_mb() -> f64 {
@@ -3233,8 +3309,26 @@ pub fn run_band8_attack(
         }
     };
 
+    let eval_opening_live = |tt_ref: &SharedBandTT, nodes_ref: &AtomicU64, open_c: u32| -> (u32, u32) {
+        let probe = SharedBandWorker {
+            w, k, h_lo, t,
+            win: false,
+            allow_even_free: true,
+            allow_loose_fr,
+            tid: 0,
+            center_order,
+            tt_and: tt_ref,
+            tt_or: FxHashMap::default(),
+            total_nodes: nodes_ref,
+            max_total_nodes,
+            local_nodes: 0,
+        };
+        let st0 = make_open_or(open_c);
+        probe.eval_or_from_tt(&st0)
+    };
+
     std::thread::scope(|sc| {
-        // Periodic telemetry monitor thread (every 30s)
+        // Periodic telemetry monitor thread (every 30s) with live per-opening (pn, dn) directly from SharedBandTT
         let tt_mon = &tt_and;
         let nodes_mon = &total_nodes;
         let fin_mon = &finished;
@@ -3247,9 +3341,14 @@ pub fn run_band8_attack(
                     let tn = nodes_mon.load(Ordering::Relaxed);
                     let st = tt_mon.total_len();
                     let rss = read_rss_mb();
+                    let mut pndn = String::new();
+                    for c in 0..half {
+                        let (p, d) = eval_opening_live(tt_mon, nodes_mon, c as u32);
+                        pndn.push_str(&format!(" c{}:{}/{}", c, p, d));
+                    }
                     println!(
-                        "  [heartbeat t={:6.1}s] nodes={:.2}M ({:.0} n/s) | unique_and={} | RSS={:.0} MB",
-                        el, tn as f64 / 1e6, tn as f64 / el.max(1e-6), st, rss
+                        "  [heartbeat t={:6.1}s] nodes={:.2}M ({:.0} n/s) | unique_and={} | RSS={:.0} MB |{}",
+                        el, tn as f64 / 1e6, tn as f64 / el.max(1e-6), st, rss, pndn
                     );
                     next_tick += 30.0;
                 }
@@ -3285,7 +3384,7 @@ pub fn run_band8_attack(
                         }
                         let st0 = make_open_or(c_idx as u32);
                         worker.mid_or(&st0, INF, INF);
-                        let (pn, dn) = worker.lookup_or(&st0);
+                        let (pn, dn) = worker.eval_or_from_tt(&st0);
                         {
                             let mut g = res_ref[c_idx].lock().unwrap();
                             if pn == 0 || dn == 0 || (g.0 != 0 && g.1 != 0 && (dn > g.1 || pn < g.0)) {
@@ -3339,7 +3438,13 @@ pub fn run_band8_attack(
         if uniq > 0 { (rss * 1024.0 * 1024.0) / uniq as f64 } else { 0.0 }
     );
     for c_idx in 0..half {
-        let (pn, dn) = *results[c_idx].lock().unwrap();
+        let (pn_live, dn_live) = eval_opening_live(&tt_and, &total_nodes, c_idx as u32);
+        let (pn_rec, dn_rec) = *results[c_idx].lock().unwrap();
+        let (pn, dn) = if pn_rec == 0 || dn_rec == 0 {
+            (pn_rec, dn_rec)
+        } else {
+            (pn_live, dn_live)
+        };
         let st = if pn == 0 { "PROVED!!" } else if dn == 0 { "DISPROVED" } else { "BUDGET" };
         println!("  opening col {}: {:9} | pn={:<8} dn={:<8}", c_idx, st, pn, dn);
         sum_pn = (sum_pn + pn as u64).min(INF as u64);
@@ -3593,5 +3698,32 @@ mod tests {
                 "Band verifier must reject DrawEnd on non-full board"
             );
         }
+    }
+
+    #[test]
+    fn packed_band_key_cache_line_size() {
+        assert_eq!(std::mem::size_of::<PackedBandKey>(), 56);
+        assert_eq!(std::mem::size_of::<(PackedBandKey, (u32, u32))>(), 64);
+        let k1 = BandKey2 {
+            mine_lo: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+            opp_lo: 0x1111_2222_3333_4444_5555_6666_7777_8888,
+            mine_top: 0x0000_0000_0000_ffff_1234_5678,
+            opp_top: 0x0000_0000_0000_abcd_0001_0002,
+            shifted: 0b1010_0101,
+            loose: 0b0101_1010,
+            cols: [
+                ColBand2::Low(0),
+                ColBand2::Low(5),
+                ColBand2::MidLoose,
+                ColBand2::MidEven,
+                ColBand2::MidEvenShifted,
+                ColBand2::MidOdd,
+                ColBand2::MidUsed,
+                ColBand2::Top(2),
+            ],
+        };
+        let mut k2 = k1.clone();
+        k2.cols[7] = ColBand2::Top(3);
+        assert_ne!(PackedBandKey::pack(&k1), PackedBandKey::pack(&k2));
     }
 }

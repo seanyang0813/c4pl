@@ -46,6 +46,7 @@ The experimental Rust solver extends `Band` with even-row free moves (`MidEven -
 - **`8×(2+2m+2)`** (`FR=1`): `DISPROVED` on center `col 3` in 106.3s (`17M` nodes).
 - **`8×(4+2m+2)`** (all even $H \ge 10$): `FR=0` (`pn=39,160, dn=4,775`, 5.80M states) vs `FR=1` (`pn=33,233, dn=8,400`, 5.04M states, 148.7s) — alive across all 4 symmetric openings.
 - **`7×(5+2m+2)`** (all odd $H \ge 11$, open $\ge 15$): `FR=0` (`pn=35,767, dn=5,910`, 6.35M states) vs `FR=1` (`pn=32,762, dn=10,762`, 5.26M states, 121.2s) — alive across all 4 symmetric openings.
+- **16-Core Cloud Spot Pareto Run ([`PARETO_REPORT.md`](PARETO_REPORT.md)):** On a Google Cloud `c3d-standard-16` Spot VM (16 AMD Genoa vCPUs, 62 GiB RAM, `~$0.03` total for 800M nodes), `band-pareto` reached **2.70M nodes/s** (~35–45B nodes/\$1), confirmed `FR=1` strictly Pareto-dominates `FR=0` at `50M` nodes on both open targets (~2× `dn`, -39% to -45% `pn`), and kept `7×(5+2m+2)` alive through **500M nodes / 135.6M unique states** in `3m 38s` (`27.6 GB` RAM pre-pack; subsequently packed to 64-byte cache-line entries via `PackedBandKey`).
 
 ## Repository Layout
 
@@ -53,10 +54,10 @@ The experimental Rust solver extends `Band` with even-row free moves (`MidEven -
 - `crates/c4pl-oracle/` — Local `Duel` solver, compositional `Frame`/`Handoff`/`Exchange` synthesizer, exact solver
 - `crates/c4pl-miner/` — Strategy DAG compressor and rule miner (`GATE3_REPORT.md`)
 - `crates/c4pl-export/` — Sharded Lean 4 proof emitter
-- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `band-discover`, `band-export-opt`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-8-attack`, `dfpn-probe`, `window-probe`)
+- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `band-discover`, `band-export-opt`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-8-attack`, `band-pareto`, `dfpn-probe`, `window-probe`)
 - `lean/Connect4/Rules.lean` — Unchanged TCB rules (MIT, upstream `vjeux/slean-connect4`)
 - `lean/LeanC4PL/` — Formal `C4Lang` typechecker, soundness proof, two-ended `Band` calculus, differential tests, certified exports, and `AuditAll.lean`
-- `RECON.md`, `GATE3_REPORT.md`, `LICENSE` — Recon notes, Gate 3 report, MIT license & upstream attribution
+- `RECON.md`, `GATE3_REPORT.md`, `PARETO_REPORT.md`, `LICENSE` — Recon notes, Gate 3 report, 800M-node Spot Pareto report, MIT license & upstream attribution
 
 ## Verification
 
