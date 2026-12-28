@@ -621,6 +621,349 @@ pub(crate) fn fast_c4lang_mu_oracle_h4(
     threats_safe_late_fast(h, def_m, low2, rem_h, rem_u, rem_d)
 }
 
+/// Unified single-pass `h >= 4` `C4Lang` PL leaf oracle returning `(def_wins_mu, def_draws_nu)`
+/// using ONE `on_top_fast` pass instead of two. If `check_nu == false`, skips draw-only checks.
+#[inline]
+pub(crate) fn fast_c4lang_mu_nu_oracle_h4(
+    h: u32,
+    full: Mask,
+    top_row: Mask,
+    go_mask: Mask,
+    col_masks: &[Mask; 32],
+    def_m: Mask,
+    att_m: Mask,
+    next: Mask,
+    def_win: Mask,
+    check_nu: bool,
+) -> (bool, bool) {
+    if check_nu && !four(h, full ^ def_m) {
+        // Attacker literally cannot make 4-in-a-row anywhere -> at least draw!
+        // Still check if Defender already wins via `ClaimEven`? Only if Defender has >= 2 pieces.
+        if def_m.count_ones() < 2 {
+            return (false, true);
+        }
+        let start = next & full;
+        let low = on_top_fast(go_mask, h, def_win, start);
+        if (low & top_row) == 0 && four(h, def_m | (low << 1)) {
+            return (true, true);
+        }
+        return (false, true);
+    }
+    let start = next & full;
+    let low = on_top_fast(go_mask, h, def_win, start);
+    let odd_top = low & top_row;
+    if odd_top == 0 {
+        let ours = def_m | (low << 1);
+        let ours_win = four(h, ours);
+        if !ours_win && !check_nu {
+            return (false, false);
+        }
+        let theirs = att_m | low;
+        if !four(h, theirs) {
+            return (ours_win, true);
+        }
+        if ours_win
+            && lines_in(1, theirs) == 0
+            && threats_safe_late_fast(
+                h,
+                def_m,
+                low,
+                lines_in(h + 1, theirs),
+                lines_in(h + 2, theirs),
+                lines_in(h, theirs),
+            )
+        {
+            return (true, true);
+        }
+        return fast_equal_col_pair_oracle_h4(
+            h, full, top_row, go_mask, col_masks, def_m, att_m, next, def_win, check_nu,
+        );
+    }
+    let k = odd_top.count_ones() as usize;
+    if (k & 1) != 0 {
+        return (false, false);
+    }
+    if k > 6 {
+        return fast_equal_col_pair_oracle_h4(
+            h, full, top_row, go_mask, col_masks, def_m, att_m, next, def_win, check_nu,
+        );
+    }
+    let mut odd_lands = [0u128; 8];
+    let mut pcells = 0u128;
+    let mut idx = 0usize;
+    let mut m = odd_top;
+    let stride = h + 1;
+    while m != 0 {
+        let bit_i = m.trailing_zeros();
+        let c = (bit_i / stride) as usize;
+        let land = start & col_masks[c];
+        odd_lands[idx] = land;
+        pcells |= land;
+        idx += 1;
+        m &= m - 1;
+    }
+    let start2 = after(start, pcells) & full;
+    let low2 = on_top_fast(go_mask, h, def_win, start2);
+    if (low2 & top_row) != 0 {
+        return (false, false);
+    }
+    let ours2 = def_m | (low2 << 1);
+    let ours2_base = four(h, ours2);
+    let win_ok = ours2_base
+        || (k == 2 && four(h, ours2 | odd_lands[0]) && four(h, ours2 | odd_lands[1]));
+    if !win_ok && !check_nu {
+        return (false, false);
+    }
+    let theirs2 = att_m | low2 | pcells;
+    if lines_in(1, theirs2) != 0 {
+        return (false, false);
+    }
+    if !four(h, theirs2) {
+        return (win_ok, true);
+    }
+    let mut rem_h = lines_in(h + 1, theirs2);
+    let mut rem_u = lines_in(h + 2, theirs2);
+    let mut rem_d = lines_in(h, theirs2);
+    strip_odd_pairs_h4(h, &odd_lands, k, &mut rem_h, &mut rem_u, &mut rem_d);
+    if (rem_h | rem_u | rem_d) == 0 {
+        return (win_ok, true);
+    }
+    if win_ok && threats_safe_late_fast(h, def_m, low2, rem_h, rem_u, rem_d) {
+        return (true, true);
+    }
+    fast_equal_col_pair_oracle_h4(h, full, top_row, go_mask, col_masks, def_m, att_m, next, def_win, check_nu)
+}
+
+/// Sound `EqualColPair + ClaimEven` PL leaf oracle for ANY height `h >= 4` on Attacker's turn (`!def_turn`).
+///
+/// Strategy:
+/// - Pair disjoint columns `(a, b)` with IDENTICAL remaining height (`rem_a == rem_b`):
+///   whenever Attacker plays `a`, Defender plays `b` at the exact same row (and vice versa).
+///   This blocks EVERY horizontal 4-in-a-row touching both `above_a` and `above_b` across ALL rows `r >= height[a]`.
+/// - All remaining non-full columns (each having EVEN remaining height or stopping early in `on_top`)
+///   play `ClaimEven` (`low_ce << 1` guaranteed to Defender, `low_ce` upper bound for Attacker).
+/// - All unpaired odd columns MUST be paired with an equal-height odd partner.
+/// - Even columns can optionally be moved from `ClaimEven` into an `EqualColPair` to kill horizontal Attacker threats.
+#[inline]
+fn fast_equal_col_pair_oracle_h4(
+    h: u32,
+    full: Mask,
+    top_row: Mask,
+    go_mask: Mask,
+    col_masks: &[Mask; 32],
+    def_m: Mask,
+    att_m: Mask,
+    next: Mask,
+    def_win: Mask,
+    check_nu: bool,
+) -> (bool, bool) {
+    let empty = full ^ (def_m | att_m);
+    let start = next & full;
+    let low_all = on_top_fast(go_mask, h, def_win, start);
+    let odd_top = low_all & top_row;
+
+    // Collect all non-full columns with their remaining empty masks & counts
+    let mut act_cols = [0usize; 32];
+    let mut act_above = [0u128; 32];
+    let mut act_rem = [0u32; 32];
+    let mut act_odd = [false; 32];
+    let mut n_act = 0usize;
+    let mut n_odd = 0usize;
+    let stride = h + 1;
+
+    let mut s_iter = start;
+    while s_iter != 0 {
+        let bi = s_iter.trailing_zeros();
+        let c = (bi / stride) as usize;
+        let ab = empty & col_masks[c];
+        let is_o = (odd_top & col_masks[c]) != 0;
+        act_cols[n_act] = c;
+        act_above[n_act] = ab;
+        act_rem[n_act] = ab.count_ones();
+        act_odd[n_act] = is_o;
+        if is_o {
+            n_odd += 1;
+        }
+        n_act += 1;
+        s_iter &= s_iter - 1;
+    }
+
+    if (n_odd & 1) != 0 {
+        return (false, false);
+    }
+
+    // Quick parity check: every odd remaining height must have an even count of columns with that exact height
+    if n_odd > 0 {
+        let mut odd_parity_by_rem = 0u32;
+        for i in 0..n_act {
+            if act_odd[i] {
+                odd_parity_by_rem ^= 1u32 << (act_rem[i].min(31));
+            }
+        }
+        if odd_parity_by_rem != 0 {
+            return (false, false);
+        }
+    }
+
+    // Build initial `paired` bitmask (all odd cols paired) and `low_ce` (all even cols in ClaimEven)
+    let mut paired = 0u32;
+    let mut pair_mask_cells = 0u128;
+    let mut ce_cols_mask = 0u128;
+    for i in 0..n_act {
+        if act_odd[i] {
+            paired |= 1u32 << i;
+            pair_mask_cells |= act_above[i];
+        } else {
+            ce_cols_mask |= col_masks[act_cols[i]];
+        }
+    }
+
+    let mut low_ce = low_all & ce_cols_mask;
+    let mut theirs = att_m | low_ce | pair_mask_cells;
+    if lines_in(1, theirs) != 0 {
+        return (false, false);
+    }
+
+    let mut rem_h = lines_in(h + 1, theirs);
+    let mut rem_u = lines_in(h + 2, theirs);
+    let mut rem_d = lines_in(h, theirs);
+
+    // Pair all mandatory odd columns greedily among equal-height odd columns to maximize killed `rem_h`
+    if n_odd > 0 {
+        let mut odd_matched = 0u32;
+        for _ in 0..(n_odd / 2) {
+            let mut best_i = usize::MAX;
+            let mut best_j = usize::MAX;
+            let mut best_gain = 0u32;
+            let mut fallback_i = usize::MAX;
+            let mut fallback_j = usize::MAX;
+            for i in 0..n_act {
+                if !act_odd[i] || ((odd_matched >> i) & 1) != 0 {
+                    continue;
+                }
+                let ha = rem_h & lines_at(h + 1, act_above[i]);
+                for j in (i + 1)..n_act {
+                    if !act_odd[j] || ((odd_matched >> j) & 1) != 0 || act_rem[j] != act_rem[i] {
+                        continue;
+                    }
+                    if fallback_i == usize::MAX {
+                        fallback_i = i;
+                        fallback_j = j;
+                    }
+                    let gain = (ha & lines_at(h + 1, act_above[j])).count_ones();
+                    if gain > best_gain {
+                        best_gain = gain;
+                        best_i = i;
+                        best_j = j;
+                    }
+                }
+            }
+            let (pi, pj) = if best_i != usize::MAX {
+                (best_i, best_j)
+            } else if fallback_i != usize::MAX {
+                (fallback_i, fallback_j)
+            } else {
+                return (false, false);
+            };
+            odd_matched |= (1u32 << pi) | (1u32 << pj);
+            rem_h &= !(lines_at(h + 1, act_above[pi]) & lines_at(h + 1, act_above[pj]));
+        }
+    }
+
+    // Check if already solved with just odd EqualColPairs + even ClaimEven
+    let mut ours_win = four(h, def_m | (low_ce << 1));
+    if (rem_h | rem_u | rem_d) == 0 {
+        if ours_win || check_nu {
+            return (ours_win, true);
+        }
+    } else if ours_win && threats_safe_late_fast(h, def_m, low_ce, rem_h, rem_u, rem_d) {
+        return (true, true);
+    }
+
+    // Now greedily promote equal-height EVEN columns from ClaimEven into EqualColPairs
+    // to eliminate remaining horizontal threats `rem_h`!
+    // (Skip if diagonals already exist and we can't beat them with `late`.)
+    let mut killed_h_pairs = 0u128;
+    // Track lines killed by odd pairs above so recomputed `rem_h` preserves them
+    killed_h_pairs |= lines_in(h + 1, theirs) ^ rem_h;
+
+    while rem_h != 0 {
+        let mut best_i = usize::MAX;
+        let mut best_j = usize::MAX;
+        let mut best_gain = 0u32;
+        let mut best_next_theirs = 0u128;
+        let mut best_next_low_ce = 0u128;
+        let mut best_next_killed = 0u128;
+
+        for i in 0..n_act {
+            if ((paired >> i) & 1) != 0 {
+                continue;
+            }
+            let hi_lines = rem_h & lines_at(h + 1, act_above[i]);
+            if hi_lines == 0 {
+                continue;
+            }
+            for j in (i + 1)..n_act {
+                if ((paired >> j) & 1) != 0 || act_rem[j] != act_rem[i] {
+                    continue;
+                }
+                let kill = hi_lines & lines_at(h + 1, act_above[j]);
+                let gain = kill.count_ones();
+                if gain <= best_gain {
+                    continue;
+                }
+                let ab_ij = act_above[i] | act_above[j];
+                let next_low_ce = low_ce & !(col_masks[act_cols[i]] | col_masks[act_cols[j]]);
+                if !check_nu && !four(h, def_m | (next_low_ce << 1)) {
+                    continue;
+                }
+                let next_theirs = theirs | ab_ij;
+                if lines_in(1, next_theirs) != 0 {
+                    continue;
+                }
+                // Check that adding `ab_ij` didn't introduce fatal un-late diagonals
+                let nu_diag = lines_in(h + 2, next_theirs);
+                let nd_diag = lines_in(h, next_theirs);
+                if (nu_diag | nd_diag) != 0 {
+                    let next_win = four(h, def_m | (next_low_ce << 1));
+                    if !next_win
+                        || !all_lines_late(h, def_m, next_low_ce, h + 2, nu_diag)
+                        || !all_lines_late(h, def_m, next_low_ce, h, nd_diag)
+                    {
+                        continue;
+                    }
+                }
+                let next_killed = killed_h_pairs | (lines_at(h + 1, act_above[i]) & lines_at(h + 1, act_above[j]));
+                best_gain = gain;
+                best_i = i;
+                best_j = j;
+                best_next_theirs = next_theirs;
+                best_next_low_ce = next_low_ce;
+                best_next_killed = next_killed;
+            }
+        }
+        if best_i == usize::MAX {
+            break;
+        }
+        paired |= (1u32 << best_i) | (1u32 << best_j);
+        low_ce = best_next_low_ce;
+        theirs = best_next_theirs;
+        killed_h_pairs = best_next_killed;
+        rem_h = lines_in(h + 1, theirs) & !killed_h_pairs;
+        rem_u = lines_in(h + 2, theirs);
+        rem_d = lines_in(h, theirs);
+        ours_win = four(h, def_m | (low_ce << 1));
+        if (rem_h | rem_u | rem_d) == 0 {
+            return (ours_win, true);
+        }
+        if ours_win && threats_safe_late_fast(h, def_m, low_ce, rem_h, rem_u, rem_d) {
+            return (true, true);
+        }
+    }
+
+    (false, false)
+}
+
 /// Sound `C4Lang` `TooLate` + `PairClaimEven` win oracle (`Mu`) when it is Attacker's turn (`!def_turn`).
 #[inline]
 fn fast_c4lang_mu_oracle(w: u32, h: u32, full: Mask, def_m: Mask, att_m: Mask, next: Mask) -> bool {
@@ -2039,12 +2382,17 @@ mod tests {
                     continue;
                 }
                 let def_win = winning(h, def_m) & full;
-                let mu = fast_c4lang_mu_oracle_h4(
+                let mu1 = fast_c4lang_mu_oracle_h4(
                     h, full, top_row, go_mask, &col_masks, def_m, att_m, nx, def_win,
                 );
-                let nu = fast_c4lang_nu_oracle_h4(
+                let nu1 = fast_c4lang_nu_oracle_h4(
                     w, h, full, top_row, go_mask, &col_masks, def_m, att_m, nx, def_win,
                 );
+                let (mu2, nu2) = fast_c4lang_mu_nu_oracle_h4(
+                    h, full, top_row, go_mask, &col_masks, def_m, att_m, nx, def_win, true,
+                );
+                let mu = mu1 || mu2;
+                let nu = nu1 || nu2;
                 if mu || nu {
                     let mut exact = ExactSolver::new(w, h, 2_000_000);
                     if let Some(val) = exact.solve(att_m, def_m, nx) {
@@ -2053,16 +2401,16 @@ mod tests {
                             mu_hits += 1;
                             assert_eq!(
                                 val, -1,
-                                "UNSOUND Mu oracle on {}x{}! def={:#x} att={:#x} nx={:#x} exact_att_val={}",
-                                w, h, def_m, att_m, nx, val
+                                "UNSOUND Mu oracle on {}x{}! def={:#x} att={:#x} nx={:#x} exact_att_val={} (mu1={} mu2={})",
+                                w, h, def_m, att_m, nx, val, mu1, mu2
                             );
                         }
                         if nu {
                             nu_hits += 1;
                             assert!(
                                 val <= 0,
-                                "UNSOUND Nu oracle on {}x{}! def={:#x} att={:#x} nx={:#x} exact_att_val={}",
-                                w, h, def_m, att_m, nx, val
+                                "UNSOUND Nu oracle on {}x{}! def={:#x} att={:#x} nx={:#x} exact_att_val={} (nu1={} nu2={})",
+                                w, h, def_m, att_m, nx, val, nu1, nu2
                             );
                         }
                     }

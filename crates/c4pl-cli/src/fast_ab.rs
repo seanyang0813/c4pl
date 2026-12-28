@@ -10,7 +10,7 @@
 //!   pruning 10–25 plies early on EVERY ply of zero-window search!
 //! - Direct `C4Lang` `DagTree` extraction & Lean 4 proof emission against unchanged `Connect4/Rules.lean`!
 
-use crate::dfpn::{fast_c4lang_mu_oracle_h4, fast_c4lang_nu_oracle_h4};
+use crate::dfpn::fast_c4lang_mu_nu_oracle_h4;
 use c4pl_core::bits::*;
 use c4pl_core::syntax::*;
 use c4pl_core::typecheck::typecheck;
@@ -144,14 +144,12 @@ impl ABTT {
             }
             let (st, sb, _sv, _sbc, srem) = decode_ab_slot(v);
             if st == tag {
-                // Keep EXACT over non-EXACT unless new is also EXACT
                 if sb == BOUND_EXACT && bound != BOUND_EXACT {
                     return;
                 }
                 self.slots[base + i].store(new_slot, Ordering::Relaxed);
                 return;
             }
-            // Prefer keeping shallow-ply (high `rem`) and EXACT entries
             let prio = (srem << 1) | if sb == BOUND_EXACT { 1 } else { 0 };
             if prio < min_prio {
                 min_prio = prio;
@@ -171,6 +169,7 @@ pub struct FastABWorker {
     odd_rows_mask: Mask,
     even_rows_mask: Mask,
     col_masks: [Mask; 32],
+    mir_bit: [Mask; 128],
     center_order: [u32; 32],
     use_pl_oracles: bool,
     tt: Arc<ABTT>,
@@ -204,6 +203,18 @@ impl FastABWorker {
         for c in 0..w {
             col_masks[c as usize] = column(h, h, c);
         }
+        let stride = h + 1;
+        let mut mir_bit = [0u128; 128];
+        for c in 0..w {
+            let mc = w - 1 - c;
+            for r in 0..stride {
+                let bi = (c * stride + r) as usize;
+                let mbi = mc * stride + r;
+                if bi < 128 && mbi < 128 {
+                    mir_bit[bi] = 1u128 << mbi;
+                }
+            }
+        }
         let r0 = rows(h, 1, w);
         let mut odd_rows_mask = 0u128;
         let mut even_rows_mask = 0u128;
@@ -230,6 +241,7 @@ impl FastABWorker {
             odd_rows_mask,
             even_rows_mask,
             col_masks,
+            mir_bit,
             center_order,
             use_pl_oracles,
             tt,
@@ -243,14 +255,38 @@ impl FastABWorker {
         }
     }
 
-    /// Negamax with alpha-beta pruning, 8-byte `ABTT`, killer + history ordering, symmetry dedup,
-    /// immediate double-threat win cutoff, and sound `C4Lang` PL leaf oracles.
-    /// Returns exact/bounded value from `cur`'s perspective: `+1` (cur wins), `0` (draw), `-1` (opp wins).
+    /// Entry helper computing initial mirrored masks once.
+    #[inline]
+    pub fn negamax_entry(
+        &mut self,
+        cur: Mask,
+        opp: Mask,
+        next: Mask,
+        rem: u32,
+        alpha: i8,
+        beta: i8,
+    ) -> i8 {
+        let cur_m = mirror_mask(self.h, self.w, cur);
+        let opp_m = mirror_mask(self.h, self.w, opp);
+        let next_m = mirror_mask(self.h, self.w, next);
+        self.negamax(cur, opp, next, cur_m, opp_m, next_m, rem, alpha, beta)
+    }
+
+    /// Ultra-fast Negamax with:
+    /// - O(1) incremental mirror masks (ZERO `mirror_mask` loops!)
+    /// - Exact `rem <= 2` and `rem == 3` cutoffs
+    /// - Single `non_losing` forced-move rollout
+    /// - TT-best-move tried BEFORE scoring remaining moves (skips `W-1` `winning()` calls on cut-nodes!)
+    /// - Unified single-pass `h >= 4` `C4Lang` PL leaf oracles (`TooLate` + `PairClaimEven`)
+    #[allow(clippy::too_many_arguments)]
     pub fn negamax(
         &mut self,
         cur: Mask,
         opp: Mask,
         next: Mask,
+        cur_m: Mask,
+        opp_m: Mask,
+        next_m: Mask,
         rem: u32,
         mut alpha: i8,
         mut beta: i8,
@@ -290,8 +326,22 @@ impl FastABWorker {
             if (forced & (forced - 1)) != 0 {
                 return -1; // double immediate threat -> `cur` loses!
             }
-            let nx2 = after(next, forced);
-            return -self.negamax(opp, cur | forced, nx2, rem - 1, -beta, -alpha);
+            if rem == 2 {
+                // `cur` must play `forced`; `opp` wins on the last move iff `(forced << 1)` is in `opp_win`!
+                return if ((forced << 1) & opp_win) != 0 { -1 } else { 0 };
+            }
+            let mb = self.mir_bit[forced.trailing_zeros() as usize];
+            return -self.negamax(
+                opp,
+                cur | forced,
+                after(next, forced),
+                opp_m,
+                cur_m | mb,
+                after(next_m, mb),
+                rem - 1,
+                -beta,
+                -alpha,
+            );
         }
 
         // 3. Filter out suicidal moves (directly below an `opp` winning cell)
@@ -299,14 +349,39 @@ impl FastABWorker {
         if non_losing == 0 {
             return -1; // every move hands `opp` an immediate win
         }
+        if rem == 2 {
+            // `forced == 0` and `cur` has at least one non-losing move -> `opp` cannot win on rem==1!
+            return 0;
+        }
+        // Single non-losing survival move: play directly without TT or move scoring!
+        if (non_losing & (non_losing - 1)) == 0 {
+            let mb = self.mir_bit[non_losing.trailing_zeros() as usize];
+            return -self.negamax(
+                opp,
+                cur | non_losing,
+                after(next, non_losing),
+                opp_m,
+                cur_m | mb,
+                after(next_m, mb),
+                rem - 1,
+                -beta,
+                -alpha,
+            );
+        }
 
-        // 4. Transposition Table lookup (single-pass mirror canonicalization!)
+        // 4. Cheap 6-cycle non-winnable cutoffs
+        if alpha >= 0 && !four(self.h, self.full ^ opp) {
+            return 0; // `cur` cannot possibly form 4-in-a-row -> score <= 0 <= alpha
+        }
+        if beta <= 0 && !four(self.h, self.full ^ cur) {
+            return 0; // `opp` cannot possibly form 4-in-a-row -> score >= 0 >= beta
+        }
+
+        // 5. O(1) Transposition Table lookup using incremental mirrored masks!
         let orig_alpha = alpha;
         let orig_beta = beta;
         let k1 = cur.wrapping_add(next);
-        let mc = mirror_mask(self.h, self.w, cur);
-        let mn = mirror_mask(self.h, self.w, next);
-        let k2 = mc.wrapping_add(mn);
+        let k2 = cur_m.wrapping_add(next_m);
         let is_sym = k1 == k2;
         let mirrored = k2 < k1;
         let key = if mirrored { k2 } else { k1 };
@@ -341,9 +416,9 @@ impl FastABWorker {
             }
         }
 
-        // 5. Sound C4Lang PL Leaf Oracles (`opp` just moved = Defender; `cur` to move = Attacker!)
+        // 6. Unified single-pass sound C4Lang PL Leaf Oracles (`opp` = Defender, `cur` = Attacker!)
         if self.use_pl_oracles && self.h >= 4 && rem <= self.w * self.h - 4 {
-            if fast_c4lang_mu_oracle_h4(
+            let (mu_hit, nu_hit) = fast_c4lang_mu_nu_oracle_h4(
                 self.h,
                 self.full,
                 self.top_row,
@@ -353,32 +428,59 @@ impl FastABWorker {
                 cur,
                 next,
                 opp_win,
-            ) {
+                alpha >= 0,
+            );
+            if mu_hit {
                 self.mu_hits += 1;
                 self.tt.store(key, BOUND_EXACT, -1, 31, rem);
                 return -1;
             }
-            if alpha >= 0
-                && fast_c4lang_nu_oracle_h4(
-                    self.w,
-                    self.h,
-                    self.full,
-                    self.top_row,
-                    self.go_mask,
-                    &self.col_masks,
-                    opp,
-                    cur,
-                    next,
-                    opp_win,
-                )
-            {
+            if alpha >= 0 && nu_hit {
                 self.nu_hits += 1;
                 self.tt.store(key, BOUND_UPPER, 0, 31, rem);
                 return 0;
             }
         }
 
-        // 6. Move generation, immediate double-threat win cutoff, symmetry dedup, & live-threat parity ordering
+        let mut best_val: i8 = -1;
+        let mut best_c: u32 = 31;
+
+        // 7. Try `tt_best_col` FIRST before calling `winning()` on any other column!
+        let mut tried_tt = 31u32;
+        if tt_best_col < self.w {
+            let b = non_losing & self.col_masks[tt_best_col as usize];
+            if b != 0 {
+                tried_tt = tt_best_col;
+                best_c = tt_best_col;
+                let mb = self.mir_bit[b.trailing_zeros() as usize];
+                let sc = -self.negamax(
+                    opp,
+                    cur | b,
+                    after(next, b),
+                    opp_m,
+                    cur_m | mb,
+                    after(next_m, mb),
+                    rem - 1,
+                    -beta,
+                    -alpha,
+                );
+                if self.aborted {
+                    return 0;
+                }
+                best_val = sc;
+                if best_val > alpha {
+                    alpha = best_val;
+                }
+                if alpha >= beta {
+                    let store_bound = if best_val >= orig_beta { BOUND_LOWER } else { BOUND_EXACT };
+                    let store_col = if mirrored { self.w - 1 - best_c } else { best_c };
+                    self.tt.store(key, store_bound, best_val, store_col, rem);
+                    return best_val;
+                }
+            }
+        }
+
+        // 8. Score remaining moves + immediate double-threat win cutoff + exact `rem == 3` cutoff!
         let empty = self.full ^ (cur | opp);
         let pref_rows = if cur.count_ones() == opp.count_ones() {
             self.odd_rows_mask
@@ -390,7 +492,7 @@ impl FastABWorker {
         let mut nm = 0usize;
         for idx in 0..self.w as usize {
             let c = self.center_order[idx];
-            if is_sym && c >= half_w {
+            if c == tried_tt || (is_sym && c >= half_w) {
                 continue;
             }
             let b = non_losing & self.col_masks[c as usize];
@@ -404,22 +506,25 @@ impl FastABWorker {
                     self.tt.store(key, BOUND_EXACT, 1, store_col, rem);
                     return 1;
                 }
-                let score = if c == tt_best_col {
-                    -1_000_000
+                let total_th = nw.count_ones() as i32;
+                let parity_th = (nw & pref_rows).count_ones() as i32;
+                let jitter = if self.tid == 0 {
+                    0
                 } else {
-                    let total_th = nw.count_ones() as i32;
-                    let parity_th = (nw & pref_rows).count_ones() as i32;
-                    let jitter = if self.tid == 0 {
-                        0
-                    } else {
-                        ((((key as u32) ^ (c.wrapping_mul(2654435761)) ^ (self.tid << 5)) & 3) as i32) - 1
-                    };
-                    -(total_th + 2 * parity_th) + jitter
+                    ((((key as u32) ^ (c.wrapping_mul(2654435761)) ^ (self.tid << 5)) & 3) as i32) - 1
                 };
+                let score = -(total_th + 2 * parity_th) + jitter;
                 moves[nm] = (score, c, b);
                 nm += 1;
             }
         }
+
+        // Exact `rem == 3` cutoff: no move creates a double immediate threat, so `cur` CANNOT win (`score <= 0`)!
+        if rem == 3 && alpha >= 0 {
+            self.tt.store(key, BOUND_UPPER, 0, 31, rem);
+            return 0;
+        }
+
         // Small insertion sort (nm <= 16)
         for i in 1..nm {
             let cur_item = moves[i];
@@ -431,13 +536,45 @@ impl FastABWorker {
             moves[j] = cur_item;
         }
 
-        let mut best_val: i8 = -1;
-        let mut best_c: u32 = moves[0].1;
+        if best_c == 31 && nm > 0 {
+            best_c = moves[0].1;
+        }
 
-        for i in 0..nm {
+        // Cooperative multi-core fan-out at top plies (`ply <= 6`):
+        // Each thread starts on a distinct child move so threads never pile onto one slow branch,
+        // and re-checks the shared `ABTT` before each child to immediately abort if a sibling solved this node!
+        let ply = (self.w * self.h).saturating_sub(rem);
+        let rot = if self.tid == 0 || nm <= 1 || ply > 6 {
+            0usize
+        } else {
+            ((self.tid as usize).wrapping_add((ply as usize).wrapping_mul(3))) % nm
+        };
+
+        for step in 0..nm {
+            if ply <= 8 && step > 0 {
+                if let Some((bound, val, _)) = self.tt.get(key) {
+                    if bound == BOUND_EXACT
+                        || (bound == BOUND_LOWER && val >= beta)
+                        || (bound == BOUND_UPPER && val <= alpha)
+                    {
+                        return val;
+                    }
+                }
+            }
+            let i = (step + rot) % nm;
             let (_, c, b) = moves[i];
-            let nx2 = after(next, b);
-            let sc = -self.negamax(opp, cur | b, nx2, rem - 1, -beta, -alpha);
+            let mb = self.mir_bit[b.trailing_zeros() as usize];
+            let sc = -self.negamax(
+                opp,
+                cur | b,
+                after(next, b),
+                opp_m,
+                cur_m | mb,
+                after(next_m, mb),
+                rem - 1,
+                -beta,
+                -alpha,
+            );
             if self.aborted {
                 return 0;
             }
@@ -549,7 +686,7 @@ pub fn solve_ab_parallel(
                         tid,
                         max_nodes_per_thread,
                     );
-                    let v = worker.negamax(0, 0, next0, rem0, alpha0, beta0);
+                    let v = worker.negamax_entry(0, 0, next0, rem0, alpha0, beta0);
                     if !worker.aborted {
                         let enc = (v + 2) as u64; // 1, 2, 3
                         ans.compare_exchange(0, enc, Ordering::Relaxed, Ordering::Relaxed).ok();
@@ -666,7 +803,7 @@ pub fn extract_ab_dag(
         for c in order {
             let m = landing(h, next, c);
             let nx2 = after(next, m);
-            let sc = -wk.negamax(att_m, def_m | m, nx2, rem_cur - 1, -1, 0);
+            let sc = -wk.negamax_entry(att_m, def_m | m, nx2, rem_cur - 1, -1, 0);
             if sc == 1 {
                 return c;
             }

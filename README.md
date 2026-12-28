@@ -13,17 +13,17 @@ Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v
 | **Target** | Exact finite `W × H` boards (`W·(H+1) ≤ 127` bits, covering **14 / 20** open boards in `4–12 × 4–12`) | All heights $H(m) = K + 2m + T$ ($\forall m \ge 2$) simultaneously |
 | **Formal Calculus** | `C4Lang` (`ClaimEven`, `Pair`, `Switch`, `TooLate`, `SafePairs`, `Steady`, `Duel`, `Frame`, `Handoff`, `DagTree`, `Mirror`) | Two-ended symbolic `Band.lean` ($K$ bottom + $2m$ middle + $T$ top, `TopClaimEven`, `eqColsRev`) |
 | **Search & Memory** | Lock-free Lazy-SMP zero-window Alpha-Beta (`ABTT`) & cooperative `df-pn` (`PackedTT`) at **8 B/entry** (8B slots / 64 GB RAM) | 256-shard cooperative `df-pn` (`SharedBandTT`) with 64-byte cache-line `PackedBandKey` (**82.1 B/state**) |
-| **PL Pruning Mechanism** | Sound `h ≥ 4` `Mu`/`Nu` `TooLate` (`threats_safe_late`) + 2/4/6-odd-column `PairClaimEven` leaf oracles | `+EvenFree`, `FR=1` (`H_lo = K + 4`), `TopQuietAll`, middle-boundary `p_sure` + `INNER` |
+| **PL Pruning Mechanism** | Sound `h ≥ 4` `Mu`/`Nu` `TooLate` (`threats_safe_late`) + 2/4/6-odd `PairClaimEven` + `EqualColPair` + `rem ≤ 3` cutoffs | `+EvenFree`, `FR=1` (`H_lo = K + 4`), `TopQuietAll`, middle-boundary `p_sure` + `INNER` |
 | **Proof Export** | Direct `C4Lang`-typechecked `DagTree` → Lean 4 (`extract_ab_dag` / `extract_dag`) | Sharded $O(\log N)$ balanced tree → Lean 4 (`Band*Cert.lean`) |
 
 ## Verified Wins
 
 ### 1. Finite-Board PL Wins (`fast_ab.rs`, `GATE3_REPORT.md`, `B7x6CompactCert.lean`)
 
-- **Controlled `NoPL` vs `+C4PL` Alpha-Beta A/B (`ab-bench`, 4 threads, identical 8B `ABTT` & move ordering):**
-  - **`7×4` Exact Draw:** `49.5M → 11.0M` nodes (**4.49× fewer nodes**), `15.4M → 6.18M` TT entries (**2.49× less RAM**), `13.73s → 4.07s` (**3.37× faster**).
-  - **`6×5` Exact Draw:** `36.6M → 13.2M` nodes (**2.77× fewer nodes**), `14.0M → 6.60M` TT entries (**2.12× less RAM**), `8.78s → 4.06s` (**2.16× faster**).
-  - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL` **PROVED `SecondWins`** in **`10.01s`** (`25.8M` nodes, **`>6.2×` fewer nodes**, `1.94M` PL leaf hits) and extracted a `C4Lang`-typechecked `DagTree` proof end-to-end.
+- **Controlled `NoPL` vs `+C4PL` Alpha-Beta A/B (`ab-bench` / `ab-frontier`, 4 threads, identical 8B `ABTT`):**
+  - **`7×4` Exact Draw:** `49.5M → 3.24M` nodes (**15.3× fewer nodes**), `15.4M → 1.14M` TT entries (**13.4× less RAM**), `13.73s → 2.00s` (**6.9× faster**).
+  - **`6×5` Exact Draw:** `36.6M → 4.27M` nodes (**8.6× fewer nodes**), `14.0M → 1.43M` TT entries (**9.8× less RAM**), `8.78s → 2.00s` (**4.4× faster**).
+  - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL` **PROVED `SecondWins`** in **`8.01s`** (`27.3M` nodes, `3.40M n/s`, `1.26M` PL leaf hits) and extracted a `C4Lang`-typechecked `DagTree` proof end-to-end.
 - **Compact Certified `7×6` Proof (`LeanC4PL/Exports/B7x6CompactCert.lean`):** Compresses `FirstWins 7 6` from **2,562** raw DAG entries to **1,512** verified DAG entries (**−41.0%** smaller Lean proof).
 - **Automated Midgame Rule Discovery (`GATE3_REPORT.md`, `LeanC4PL/Exports/DiscoveredRules.lean`):** Across 600 sampled midgame positions from 6 corpora (`7x6`, `8x7`, `8x8`, `10x4`, `6x5`, `7x4`):
   - Reconstructed 3-col baseline (20k nodes, 300 states): **239 / 600** (39.8%) settled.
