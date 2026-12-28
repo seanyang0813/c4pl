@@ -187,21 +187,25 @@ fn quiet_top2(w: u32, h_lo: u32, k: u32, t: u32, mine_lo: u128, opp_lo: u128, op
         && !through(h, n, v)
 }
 
-/// Exact `MidOdd`-parity bottom-zone quietness (discovered via `band-gap-mine`!):
-/// When `q` played `K-1` (`mq`) and `p` answered `K` with NO free move (`!shifted`) and NO `loose`,
-/// `p` owns `K, K+2, K+4, ...` so `q` can ONLY reach `K+1` (`mq << 2`) and `K+3` (`mq << 4`), NOT `K+2` (`mq << 3`)!
-/// Only once `p` spends a free move (`shifted |= 1<<c`) or defers (`loose |= 1<<c`) does `q` gain `K+2` (`mf << 3`).
+/// Exact `MidOdd` + `MidLoose/MidUsed` bottom-zone quietness (discovered via `band-gap-mine`!):
+/// - Uninterrupted `MidOdd` (`mq`, `!shifted`, `!loose`): `p` owns `K, K+2, ...`, so `q` gets ONLY `K+1` (`<< 2`) and `K+3` (`<< 4`).
+/// - `MidLoose -> MidUsed` (`ml = mq & loose`): `q` takes `K` (`<< 1`), `p` IMMEDIATELY answers `K+1, K+3, ...`,
+///   so `q` gets ONLY `K` (`<< 1`) and `K+2` (`<< 3`) — NEVER `K+1` or `K+3`!
+/// - `MidOdd -> MidUsed` via free move (`mq_sh = (mq & !ml) & shifted`): `q` can reach `K+1, K+2, K+3`.
 fn quiet_lo2_exact(w: u32, h_lo: u32, k: u32, mine_lo: u128, opp_lo: u128, shifted: u16, loose: u16) -> bool {
     let rm = row_mask_lo(w, h_lo, k);
     let mp = mine_lo & rm;
     let mq = opp_lo & rm;
     let ms = mp & col_row_k1_lo(w, h_lo, k, shifted);
     let ml = mq & col_row_k1_lo(w, h_lo, k, loose);
-    let mf = mq & col_row_k1_lo(w, h_lo, k, shifted | loose);
+    let mq_non_loose = mq & !ml;
+    let mq_sh = mq_non_loose & col_row_k1_lo(w, h_lo, k, shifted);
     let loose_k = ml << 1;
-    let mut highs = (mp << 1) | (mp << 3) | (ms << 2) | loose_k | (mq << 2) | (mf << 3);
+    let mut highs = (mp << 1) | (mp << 3) | (ms << 2)
+        | loose_k | (ml << 3)
+        | (mq_non_loose << 2) | (mq_sh << 3);
     if h_lo >= k + 4 {
-        highs |= (ms << 4) | (mq << 4);
+        highs |= (ms << 4) | (mq_non_loose << 4);
     }
     let v = (opp_lo & ((opp_lo << 1) | rows_mask(h_lo, 1, w))) | loose_k;
     let n = opp_lo | highs;
@@ -211,9 +215,10 @@ fn quiet_lo2_exact(w: u32, h_lo: u32, k: u32, mine_lo: u128, opp_lo: u128, shift
         && !through(h_lo, n, v)
 }
 
-/// Exact `MidOdd`-parity top-zone quietness:
-/// Uninterrupted `MidOdd` columns (`fq` with `!shifted && !loose`) give `p` row `K+2m-2` (`bit 1`),
-/// so `q` ONLY gets `K+2m-3` (`fq`) and `K+2m-1` (`fq << 2`), NOT `fq << 1`!
+/// Exact `MidOdd` + `MidLoose/MidUsed` top-zone quietness:
+/// - Uninterrupted `MidOdd` (`fq_non_loose & !fq_sh`): `p` owns `K+2m-2` (`bit 1`), so `q` gets ONLY `bit 0` and `bit 2`.
+/// - `MidLoose -> MidUsed` (`fl = fq & loose`): `p` owns `K+2m-3` (`bit 0`) and `K+2m-1` (`bit 2`),
+///   so `q` gets ONLY `K+2m-2` (`fl << 1`), with NO vertical support into `T0`!
 fn quiet_top2_exact(
     w: u32,
     h_lo: u32,
@@ -229,9 +234,11 @@ fn quiet_top2_exact(
     let fp = project_row_k1(w, h_lo, k, t, mine_lo);
     let fq = project_row_k1(w, h_lo, k, t, opp_lo);
     let fs = fp & project_shifted_top(w, t, shifted);
-    let ff = fq & project_shifted_top(w, t, shifted | loose);
-    let f_odd_top = fq | fs;
-    let f_mid_even_q = fp | fs | ff;
+    let fl = fq & project_shifted_top(w, t, loose);
+    let fq_non_loose = fq & !fl;
+    let fq_sh = fq_non_loose & project_shifted_top(w, t, shifted);
+    let f_odd_top = fq_non_loose | fs;
+    let f_mid_even_q = fp | fs | fl | fq_sh;
     let lows_top = (f_mid_even_q << 1) | f_odd_top | (f_odd_top << 2);
     let v = opp_top & ((opp_top << 1) | (f_odd_top << 3));
     let n = opp_top | lows_top;
@@ -378,6 +385,9 @@ impl BandDfpnSolver {
                 ColBand2::MidOdd | ColBand2::MidUsed if has_q_k1 && !is_lo => {
                     plo |= 1u128 << bit(self.h_lo, c, self.k);
                 }
+                ColBand2::MidUsed if has_q_k1 && is_lo => {
+                    plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
+                }
                 ColBand2::Top(_) => {
                     if has_q_k1 && !is_lo {
                         plo |= 1u128 << bit(self.h_lo, c, self.k);
@@ -387,8 +397,9 @@ impl BandDfpnSolver {
                             ptop |= 1u128 << bit(self.t + 3, c, 1); // row K+2m-2
                             even_cols |= 1u16 << c;
                         }
-                    } else if has_p_k1 && !is_sh {
-                        // Uninterrupted MidEven -> Top(0): `p` owns EVERY odd middle row `K+1, K+3, ..., K+2m-1`!
+                    } else if (has_p_k1 && !is_sh) || (has_q_k1 && is_lo) {
+                        // Uninterrupted MidEven -> Top(0) OR MidLoose -> MidUsed -> Top(0):
+                        // `p` owns EVERY odd middle row `K+1, K+3, ..., K+2m-1`!
                         plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
                         if self.k + 3 < self.h_lo {
                             plo |= 1u128 << bit(self.h_lo, c, self.k + 3);
@@ -2932,6 +2943,9 @@ impl<'a> SharedBandWorker<'a> {
                 ColBand2::MidOdd | ColBand2::MidUsed if has_q_k1 && !is_lo => {
                     plo |= 1u128 << bit(self.h_lo, c, self.k);
                 }
+                ColBand2::MidUsed if has_q_k1 && is_lo => {
+                    plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
+                }
                 ColBand2::Top(_) => {
                     if has_q_k1 && !is_lo {
                         plo |= 1u128 << bit(self.h_lo, c, self.k);
@@ -2940,7 +2954,7 @@ impl<'a> SharedBandWorker<'a> {
                             ptop |= 1u128 << bit(self.t + 3, c, 1);
                             even_cols |= 1u16 << c;
                         }
-                    } else if has_p_k1 && !is_sh {
+                    } else if (has_p_k1 && !is_sh) || (has_q_k1 && is_lo) {
                         plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
                         if self.k + 3 < self.h_lo {
                             plo |= 1u128 << bit(self.h_lo, c, self.k + 3);
@@ -4010,6 +4024,10 @@ impl SevenFullSolver {
                     // `p` answered `(c, K)` before spending a free move higher up.
                     plo |= 1u128 << bit(self.h_lo, c, self.k);
                 }
+                ColBand2::MidUsed if has_q_k1 && is_lo => {
+                    // `MidLoose -> MidUsed`: `p` immediately answered `(c, K+1)`!
+                    plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
+                }
                 ColBand2::Top(_) => {
                     if has_q_k1 && !is_lo {
                         plo |= 1u128 << bit(self.h_lo, c, self.k);
@@ -4023,8 +4041,8 @@ impl SevenFullSolver {
                             // MidOdd -> MidUsed -> Top(0): `p` answered top of middle `K+2m-1`!
                             ptop |= 1u128 << bit(self.t + 3, c, 2);
                         }
-                    } else if has_p_k1 && !is_sh && !is_fu {
-                        // Uninterrupted MidEven -> Top(0):
+                    } else if (has_p_k1 && !is_sh && !is_fu) || (has_q_k1 && is_lo) {
+                        // Uninterrupted MidEven -> Top(0) OR MidLoose -> MidUsed -> Top(0):
                         // `p` has every odd middle row `K+1, K+3, ..., K+2m-1`!
                         plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
                         if self.k + 3 < self.h_lo {
@@ -4471,10 +4489,9 @@ pub fn run_band_ablation() {
 /// `MID_USED_BLOCKED`) and print the shallowest failing board in ASCII!
 pub fn run_band_gap_mine() {
     println!("=== CONCRETE-TO-INFINITE BAND GAP MINER ===");
-    let targets: &[(&str, u32, u32, u32, bool, bool, bool, u64)] = &[
-        ("6x(2+2m+4) SecondWins [concrete 6x10=Second]", 6, 2, 4, true, true, true, 1_500_000),
-        ("7x(3+2m+2) ~FirstWins [concrete 7x9=Draw]   ", 7, 3, 2, false, true, true, 5_000_000),
-        ("8x(2+2m+2) ~FirstWins [concrete 8x8=Second] ", 8, 2, 2, false, true, true, 6_000_000),
+    let targets: &[(&str, u32, u32, u32, bool, bool, bool, u64, Option<u32>)] = &[
+        ("6x(2+2m+4) SecondWins [open c2]", 6, 2, 4, true, true, true, 6_000_000, Some(2)),
+        ("8x(2+2m+2) ~FirstWins [open c3]", 8, 2, 2, false, true, true, 8_000_000, Some(3)),
     ];
 
     #[derive(Default)]
@@ -4706,32 +4723,57 @@ pub fn run_band_gap_mine() {
         }
     }
 
-    for &(lbl, w, k, t, win, ef, fr, budget) in targets {
+    for &(lbl, w, k, t, win, ef, fr, budget, open_opt) in targets {
         let t0 = Instant::now();
         let mut s = BandDfpnSolver::new(w, k, t, win, ef, fr, budget);
-        let (pn, dn) = s.solve_second();
-        let st_str = if pn == 0 { "PROVED!!" } else if dn == 0 { "DISPROVED" } else { "BUDGET" };
-        println!(
-            "\n--- {} | {} ({:.2}s, nodes={}, pn={}, dn={}) ---",
-            lbl, st_str, t0.elapsed().as_secs_f64(), s.nodes, pn, dn
-        );
-        if dn == 0 {
+        let (pn, dn, open_st) = if let Some(oc) = open_opt {
             let mut cols = [ColBand2::Top(0); 8];
             for c in 0..w as usize {
                 cols[c] = ColBand2::Low(0);
             }
-            let root = BandKey2 {
+            cols[oc as usize] = ColBand2::Low(1);
+            let st0 = AfterOppKey {
                 mine_lo: 0,
-                opp_lo: 0,
+                opp_lo: 1u128 << bit(s.h_lo, oc, 0),
                 mine_top: 0,
                 opp_top: 0,
                 shifted: 0,
                 loose: 0,
                 cols,
             };
+            s.mid_or(&st0, INF, INF);
+            let (p, d) = s.lookup_or(&st0);
+            (p, d, Some(st0))
+        } else {
+            let (p, d) = s.solve_second();
+            (p, d, None)
+        };
+        let st_str = if pn == 0 { "PROVED!!" } else if dn == 0 { "DISPROVED" } else { "BUDGET" };
+        println!(
+            "\n--- {} | {} ({:.2}s, nodes={}, pn={}, dn={}) ---",
+            lbl, st_str, t0.elapsed().as_secs_f64(), s.nodes, pn, dn
+        );
+        if dn == 0 {
             let mut stats = GapStats { shallowest_depth: usize::MAX, ..Default::default() };
             let mut seen = std::collections::HashSet::new();
-            walk_disproof_and(&s, &root, 0, &mut seen, &mut stats);
+            if let Some(st0) = open_st {
+                walk_disproof_or(&s, &st0, 0, &mut seen, &mut stats);
+            } else {
+                let mut cols = [ColBand2::Top(0); 8];
+                for c in 0..w as usize {
+                    cols[c] = ColBand2::Low(0);
+                }
+                let root = BandKey2 {
+                    mine_lo: 0,
+                    opp_lo: 0,
+                    mine_top: 0,
+                    opp_top: 0,
+                    shifted: 0,
+                    loose: 0,
+                    cols,
+                };
+                walk_disproof_and(&s, &root, 0, &mut seen, &mut stats);
+            }
             let n = stats.leaves.max(1) as f64;
             println!(
                 "  Disproof leaves={} | OVERAPPROX_LO={} ({:.0}%) | REAL_LO_4={} ({:.0}%) | OVERAPPROX_TOP={} ({:.0}%) | REAL_TOP_4={} ({:.0}%) | ALL_FULL_NO_WIN={} ({:.0}%)",

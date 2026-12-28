@@ -456,6 +456,12 @@ impl FastABWorker {
 
         // 6. Unified single-pass sound C4Lang PL Leaf Oracles (`opp` = Defender, `cur` = Attacker!)
         if self.use_pl_oracles && self.h >= 4 && rem <= self.scope_cells.saturating_sub(4) {
+            // 6.0. Zero Attacker potential 4-in-a-rows anywhere on the board (sound for BOTH odd & even rem!):
+            if alpha >= 0 && !four(self.h, self.full ^ opp) {
+                self.nu_hits += 1;
+                self.tt.store(key, BOUND_UPPER, 0, 31, rem);
+                return 0;
+            }
             let (mu_hit, nu_hit) = fast_c4lang_mu_nu_oracle_h4(
                 self.h,
                 self.full,
@@ -507,22 +513,36 @@ impl FastABWorker {
         }
 
         // 6b. Dynamic Compositional `Frame` Splitting (C4Lang `Frame` rule!):
-        // When `rem` is even (>= 10) and NO potential `cur` 4-in-a-row crosses cut `s`,
-        // decouple `L` (0..s) and `R` (s..w) with independent memoized sub-game solves!
-        if self.use_frame && (rem & 1) == 0 && rem >= 10 {
-            if let Some(fval) = self.try_frame_split(cur, opp, next, rem, alpha) {
+        // - Defender side (`rem` even >= 10): decouple when NO Attacker line crosses cut `s`.
+        // - Attacker side (`beta > 0`, `rem >= 10`, odd OR even!): decouple when NO Opponent line
+        //   crosses cut `s` and one half `E` has even remaining squares where `cur` holds as Second!
+        if self.use_frame && rem >= 10 {
+            if (rem & 1) == 0 {
+                if let Some(fval) = self.try_frame_split(cur, opp, next, rem, alpha) {
+                    if self.aborted {
+                        return 0;
+                    }
+                    self.frame_hits += 1;
+                    if fval == -1 {
+                        self.tt.store(key, BOUND_EXACT, -1, 31, rem);
+                        return -1;
+                    }
+                    if alpha >= 0 && fval == 0 {
+                        self.tt.store(key, BOUND_UPPER, 0, 31, rem);
+                        return 0;
+                    }
+                }
+                if self.aborted {
+                    return 0;
+                }
+            }
+            if beta > 0 && rem >= 14 && self.try_frame_split_win(cur, opp, next, rem) {
                 if self.aborted {
                     return 0;
                 }
                 self.frame_hits += 1;
-                if fval == -1 {
-                    self.tt.store(key, BOUND_EXACT, -1, 31, rem);
-                    return -1;
-                }
-                if alpha >= 0 && fval == 0 {
-                    self.tt.store(key, BOUND_UPPER, 0, 31, rem);
-                    return 0;
-                }
+                self.tt.store(key, BOUND_EXACT, 1, 31, rem);
+                return 1;
             }
             if self.aborted {
                 return 0;
@@ -845,6 +865,93 @@ impl FastABWorker {
             }
         }
         None
+    }
+
+    /// Sound Attacker-Side `Frame` Decomposition (`beta > 0`, works for BOTH odd and even `rem`!):
+    /// If NO potential 4-in-a-row of Opponent (`opp`) crosses cut `s`, and one half `E` has EVEN
+    /// remaining squares (`rem_e >= 2`) where `cur` draws/wins as Second (`eval_subgame(E, opp, cur) <= 0`),
+    /// AND `cur` wins the other half `W` as First (`eval_subgame(W, cur, opp) == +1`), then `cur` wins!
+    fn try_frame_split_win(
+        &mut self,
+        cur: Mask,
+        opp: Mask,
+        next: Mask,
+        rem: u32,
+    ) -> bool {
+        let empty = self.full ^ (cur | opp);
+        let opp_pot = self.full ^ cur;
+        let cross = lines_in(self.h + 1, opp_pot)
+            | lines_in(self.h + 2, opp_pot)
+            | lines_in(self.h, opp_pot);
+
+        let mut best_s = 0u32;
+        let mut best_max = u32::MAX;
+        let mut best_l_full = 0u128;
+        let mut best_l_sent = 0u128;
+        let mut best_rem_l = 0u32;
+
+        for s in 1..self.w {
+            if (cross & self.bridge_masks[s as usize]) != 0 {
+                continue;
+            }
+            let mask_l = self.full & self.prefix_masks[s as usize];
+            let mask_r = self.full ^ mask_l;
+            if mask_l == 0 || mask_r == 0 {
+                continue;
+            }
+            let rem_l = (empty & mask_l).count_ones();
+            let rem_r = rem - rem_l;
+            if rem_l < 2 || rem_r < 2 {
+                continue;
+            }
+            // At least one side must have EVEN remaining cells to serve as the Second-player parity absorber `E`!
+            if (rem_l & 1) != 0 && (rem_r & 1) != 0 {
+                continue;
+            }
+            let m = rem_l.max(rem_r);
+            if m < best_max {
+                best_max = m;
+                best_s = s;
+                best_l_full = mask_l;
+                best_l_sent = self.sent_mask & self.prefix_sentinel_masks[s as usize];
+                best_rem_l = rem_l;
+            }
+        }
+        if best_s == 0 {
+            return false;
+        }
+        let r_full = self.full ^ best_l_full;
+        let r_sent = self.sent_mask ^ best_l_sent;
+        let rem_r = rem - best_rem_l;
+
+        // Try `(E = L, W = R)` if `rem_l` is even
+        if (best_rem_l & 1) == 0 {
+            // Can `opp` win `L` moving first? If `<= 0`, `cur` absorbs `L` as Second!
+            let sc_e = self.eval_subgame(best_l_full, best_l_sent, opp, cur, next, best_rem_l, 0, 1);
+            if self.aborted {
+                return false;
+            }
+            if sc_e <= 0 {
+                let sc_w = self.eval_subgame(r_full, r_sent, cur, opp, next, rem_r, 0, 1);
+                if !self.aborted && sc_w == 1 {
+                    return true;
+                }
+            }
+        }
+        // Try `(E = R, W = L)` if `rem_r` is even
+        if (rem_r & 1) == 0 && !self.aborted {
+            let sc_e = self.eval_subgame(r_full, r_sent, opp, cur, next, rem_r, 0, 1);
+            if self.aborted {
+                return false;
+            }
+            if sc_e <= 0 {
+                let sc_w = self.eval_subgame(best_l_full, best_l_sent, cur, opp, next, best_rem_l, 0, 1);
+                if !self.aborted && sc_w == 1 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1308,6 +1415,238 @@ pub fn run_ab_frontier(
     }
 }
 
+/// Finite-Board PL Gap Miner (`ab-gap-mine w h samples budget_per_pos`):
+/// Generates realistic center-biased midgame positions (`rem in [10..20]`) on any board `(w, h)`
+/// (including open frontier boards like `10x4`, `14x4`, `10x8`, `12x6`, `7x6`), tests our current
+/// `C4Lang + Victor + Two-Sided Frame` PL stack, solves missed positions with `FastABWorker`,
+/// and ranks the EXACT missing finite PL abstractions by nodes burned!
+pub fn run_ab_gap_mine(w: u32, h: u32, n_samples: usize, per_pos_budget: u64) {
+    let t0 = Instant::now();
+    let full = rows(h, h, w);
+    let tt = Arc::new(ABTT::new(22));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut wk = FastABWorker::new(w, h, true, tt, stop, 0, per_pos_budget * (n_samples as u64 + 10));
+    let top_row = wk.top_row;
+    let go_mask = wk.go_mask;
+    let col_masks = wk.col_masks;
+    let bridge_masks = wk.bridge_masks;
+
+    let mut seed: u64 = 0xC491_F17E_6A90_0001 ^ ((w as u64) << 16) ^ (h as u64);
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let mut tested = 0usize;
+    let mut settled_pl_direct = 0usize;
+    let mut solved_exact = 0usize;
+    let mut budget_out = 0usize;
+
+    let mut def_holds_missed = 0usize;
+    let mut def_wins_missed = 0usize;
+    let mut att_wins_missed = 0usize;
+
+    let mut miss_odd_rem = 0usize;
+    let mut miss_odd_rem_nodes = 0u64;
+    let mut miss_even_k_odd_gt8 = 0usize;
+    let mut miss_even_surv_v = 0usize;
+    let mut miss_even_surv_1 = 0usize;
+    let mut miss_even_surv_2 = 0usize;
+    let mut miss_even_surv_3p = 0usize;
+    let mut miss_even_nodes = 0u64;
+    let mut miss_frame_near_1 = 0usize;
+    let mut miss_frame_near_1_nodes = 0u64;
+
+    let mut heaviest_nodes = 0u64;
+    let mut heaviest_desc = String::new();
+
+    let total_cells = w * h;
+    let target_rem_lo = 10u32.min(total_cells.saturating_sub(6));
+    let target_rem_hi = 18u32.min(total_cells.saturating_sub(4)).max(target_rem_lo);
+
+    let mut attempts = 0usize;
+    while tested < n_samples && attempts < n_samples * 25 {
+        attempts += 1;
+        let mut cur = 0u128;
+        let mut opp = 0u128;
+        let mut nx = bottom(h, w);
+        let rem_target = target_rem_lo + (next_u64() as u32 % (target_rem_hi - target_rem_lo + 1));
+        let plies = total_cells - rem_target;
+        let mut ok = true;
+        for _ in 0..plies {
+            let mut legal = [0u32; 32];
+            let mut weights = [0u32; 32];
+            let mut nl = 0usize;
+            let mut wsum = 0u32;
+            for c in 0..w {
+                let b = landing(h, nx, c);
+                if b != 0 && !four(h, cur | b) {
+                    let dist = (2 * c).abs_diff(w - 1);
+                    let wt = (w + 2).saturating_sub(dist).max(1);
+                    legal[nl] = c;
+                    weights[nl] = wt;
+                    wsum += wt;
+                    nl += 1;
+                }
+            }
+            if nl == 0 {
+                ok = false;
+                break;
+            }
+            let mut pick = (next_u64() as u32) % wsum;
+            let mut chosen = legal[0];
+            for i in 0..nl {
+                if pick < weights[i] {
+                    chosen = legal[i];
+                    break;
+                }
+                pick -= weights[i];
+            }
+            let m = landing(h, nx, chosen);
+            nx = after(nx, m);
+            let nc = cur | m;
+            cur = opp;
+            opp = nc;
+        }
+        if !ok {
+            continue;
+        }
+        // Skip trivial immediate win-in-1 for `cur`
+        if (winning(h, cur) & nx & full) != 0 {
+            continue;
+        }
+        tested += 1;
+        let rem = (full ^ (cur | opp)).count_ones();
+        let opp_win = winning(h, opp) & full;
+
+        // 1. Check direct PL leaf oracles (`mu`/`nu`/`victor`)
+        let (mu, nu) = fast_c4lang_mu_nu_oracle_h4(h, full, top_row, go_mask, &col_masks, opp, cur, nx, opp_win, true);
+        let (vmu, vnu) = if !mu && !nu && (rem & 1) == 0 {
+            crate::victor::fast_victor_set_cover_h4(h, full, top_row, go_mask, &col_masks, opp, cur, nx, opp_win, true)
+        } else {
+            (false, false)
+        };
+        if mu || nu || vmu || vnu {
+            settled_pl_direct += 1;
+            continue;
+        }
+
+        // 2. Solve with FastABWorker (bounded budget)
+        let n_before = wk.nodes;
+        wk.max_nodes = n_before + per_pos_budget;
+        wk.aborted = false;
+        let sc = wk.negamax_entry(cur, opp, nx, rem, -1, 1);
+        let cost = wk.nodes - n_before;
+        if wk.aborted {
+            budget_out += 1;
+            continue;
+        }
+        solved_exact += 1;
+        if sc > 0 {
+            att_wins_missed += 1;
+            continue;
+        }
+
+        // Missed Defender-holds (`sc <= 0`)!
+        def_holds_missed += 1;
+        if sc == -1 {
+            def_wins_missed += 1;
+        }
+
+        // Check Frame near-miss (how many crossing Attacker lines on best cut?)
+        let att_pot = full ^ opp;
+        let cross = lines_in(h + 1, att_pot) | lines_in(h + 2, att_pot) | lines_in(h, att_pot);
+        let mut min_cross = u32::MAX;
+        for s in 1..w as usize {
+            let c_cnt = (cross & bridge_masks[s]).count_ones();
+            if c_cnt < min_cross {
+                min_cross = c_cnt;
+            }
+        }
+        if min_cross == 1 {
+            miss_frame_near_1 += 1;
+            miss_frame_near_1_nodes += cost;
+        }
+
+        if (rem & 1) != 0 {
+            miss_odd_rem += 1;
+            miss_odd_rem_nodes += cost;
+        } else {
+            miss_even_nodes += cost;
+            // Inspect odd columns & ClaimEven surviving Attacker lines
+            let start = nx & full;
+            let mut low = start;
+            let mut ccur = start & go_mask;
+            while ccur != 0 {
+                ccur &= !(opp_win >> 1);
+                ccur <<= 2;
+                low |= ccur;
+                ccur &= go_mask;
+            }
+            let k_odd = (low & top_row).count_ones();
+            if k_odd > 8 {
+                miss_even_k_odd_gt8 += 1;
+            } else {
+                let att_ce = cur | low;
+                let sv = lines_in(1, att_ce).count_ones();
+                let sh = lines_in(h + 1, att_ce).count_ones();
+                let su = lines_in(h + 2, att_ce).count_ones();
+                let sd = lines_in(h, att_ce).count_ones();
+                let tot = sv + sh + su + sd;
+                if sv > 0 {
+                    miss_even_surv_v += 1;
+                } else if tot <= 1 {
+                    miss_even_surv_1 += 1;
+                } else if tot == 2 {
+                    miss_even_surv_2 += 1;
+                } else {
+                    miss_even_surv_3p += 1;
+                }
+            }
+        }
+
+        if cost > heaviest_nodes {
+            heaviest_nodes = cost;
+            let mut s = format!(
+                "rem={} sc={} cost={} nodes min_frame_cross={}\n",
+                rem, sc, cost, min_cross
+            );
+            for r in (0..h).rev() {
+                s.push_str(&format!("  r{}: ", r));
+                for c in 0..w {
+                    let b = 1u128 << (c * (h + 1) + r);
+                    let ch = if (cur & b) != 0 { 'A' } else if (opp & b) != 0 { 'D' } else { '.' };
+                    s.push(ch);
+                    s.push(' ');
+                }
+                s.push('\n');
+            }
+            heaviest_desc = s;
+        }
+    }
+
+    println!("=== FINITE PL GAP MINER: {}x{} ({} sampled, rem={}..{}, {:.2}s) ===",
+        w, h, tested, target_rem_lo, target_rem_hi, t0.elapsed().as_secs_f64());
+    println!("  Direct PL leaf hits (mu/nu/victor): {} ({:.1}%)",
+        settled_pl_direct, 100.0 * settled_pl_direct as f64 / tested.max(1) as f64);
+    println!("  Solved exact: {} | Budget-out: {} | AttackerWins(+1): {} | Missed DefHolds(<=0): {} (DefWins=-1: {})",
+        solved_exact, budget_out, att_wins_missed, def_holds_missed, def_wins_missed);
+    let dm = def_holds_missed.max(1) as f64;
+    println!("  Missed DefHolds breakdown:");
+    println!("    ODD_REM (Victor/Frame skipped): {} ({:.1}%) | nodes_burned={}",
+        miss_odd_rem, 100.0 * miss_odd_rem as f64 / dm, miss_odd_rem_nodes);
+    println!("    EVEN_REM total: {} ({:.1}%) | nodes_burned={} | k_odd>8={} surv_V={} surv_1={} surv_2={} surv_3+={}",
+        def_holds_missed - miss_odd_rem, 100.0 * (def_holds_missed - miss_odd_rem) as f64 / dm,
+        miss_even_nodes, miss_even_k_odd_gt8, miss_even_surv_v, miss_even_surv_1, miss_even_surv_2, miss_even_surv_3p);
+    println!("    FRAME_NEAR_MISS (only 1 crossing line): {} ({:.1}%) | nodes_burned={}",
+        miss_frame_near_1, 100.0 * miss_frame_near_1 as f64 / dm, miss_frame_near_1_nodes);
+    if !heaviest_desc.is_empty() {
+        println!("  Heaviest missed DefHolds witness (A=Attacker to move, D=Defender):\n{}", heaviest_desc);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1323,7 +1662,7 @@ mod tests {
             seed
         };
 
-        for &(w, h, n_pos) in &[(5u32, 4u32, 120usize), (6, 4, 120), (7, 4, 60), (5, 5, 60)] {
+        for &(w, h, n_pos) in &[(5u32, 4u32, 120usize), (6, 4, 120), (7, 4, 60), (8, 4, 40), (5, 5, 60), (6, 5, 40)] {
             let full = rows(h, h, w);
             let mut exact = ExactSolver::new(w, h, 2_000_000);
             let tt_nopl = Arc::new(ABTT::new(18));

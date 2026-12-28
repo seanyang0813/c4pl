@@ -92,6 +92,13 @@ fn main() {
             let out = args.get(8).map(|s| s.as_str());
             fast_ab::run_ab_frontier(w, h, mode, tt_bits, threads, budget, out);
         }
+        "ab-gap-mine" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let h = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let samples = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(500);
+            let budget = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(500_000);
+            fast_ab::run_ab_gap_mine(w, h, samples, budget);
+        }
         other => {
             eprintln!("Unknown command: {}", other);
             std::process::exit(1);

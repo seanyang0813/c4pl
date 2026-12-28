@@ -29,8 +29,9 @@ fn on_top_v(go_mask: Mask, def_win: Mask, start: Mask) -> Mask {
     low
 }
 
-/// Check if every remaining Attacker 4-in-a-row `(rem_h, rem_u, rem_d)` is strictly `TooLate`
-/// relative to at least one guaranteed Defender `ClaimEven` 4-in-a-row in `def_m | (low << 1)`.
+/// Check if every remaining Attacker 4-in-a-row `(rem_v, rem_h, rem_u, rem_d)` is strictly `TooLate`
+/// relative to at least one guaranteed Defender `ClaimEven` 4-in-a-row in `def_m | def_ce`
+/// (full Allis `Aftereven` over 1-, 2-, 3-, and 4-empty-cell Defender lines!).
 fn aftereven_kills_all(
     h: u32,
     def_m: Mask,
@@ -45,7 +46,17 @@ fn aftereven_kills_all(
     }
     let ours = def_m | def_ce;
     let stride = h + 1;
-    let mut all_above = 0u128;
+    let mut single_above = 0u128;
+
+    let col_above = |bi: u32| -> Mask {
+        let c = bi / stride;
+        let r = bi % stride;
+        let mut m = 0u128;
+        for rr in (r + 1)..h {
+            m |= 1u128 << (c * stride + rr);
+        }
+        m
+    };
 
     let dirs = [1u32, stride, stride + 1, h];
     for &d in &dirs {
@@ -54,30 +65,56 @@ fn aftereven_kills_all(
             let b = ls & ls.wrapping_neg();
             ls ^= b;
             let line = b | (b << d) | (b << (2 * d)) | (b << (3 * d));
-            let l_emp = line & def_ce;
+            let mut l_emp = line & def_ce;
             if l_emp == 0 {
                 return true;
             }
             if (l_emp & (l_emp - 1)) == 0 {
-                // Single empty Defender ClaimEven cell `(c, r)`:
-                // Any Attacker threat touching any square strictly above `(c, r)` in column `c` is `TooLate`!
-                let bi = l_emp.trailing_zeros();
-                let c = bi / stride;
-                let r = bi % stride;
-                for rr in (r + 1)..h {
-                    all_above |= 1u128 << (c * stride + rr);
+                single_above |= col_above(l_emp.trailing_zeros());
+            } else {
+                // Multi-cell Aftereven: any Attacker 4-in-a-row that touches at least one square
+                // strictly above EVERY empty Defender ClaimEven square in `line` is strictly `TooLate`!
+                let mut kh = !0u128;
+                let mut ku = !0u128;
+                let mut kd = !0u128;
+                let mut kv = !0u128;
+                let mut ok = true;
+                while l_emp != 0 {
+                    let eb = l_emp & l_emp.wrapping_neg();
+                    l_emp ^= eb;
+                    let ab = col_above(eb.trailing_zeros());
+                    if ab == 0 {
+                        ok = false;
+                        break;
+                    }
+                    kv &= lines_at(1, ab);
+                    kh &= lines_at(stride, ab);
+                    ku &= lines_at(stride + 1, ab);
+                    kd &= lines_at(h, ab);
+                    if (kv | kh | ku | kd) == 0 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    rem_v &= !kv;
+                    rem_h &= !kh;
+                    rem_u &= !ku;
+                    rem_d &= !kd;
+                    if (rem_v | rem_h | rem_u | rem_d) == 0 {
+                        return true;
+                    }
                 }
             }
         }
     }
 
-    if all_above == 0 {
-        return false;
+    if single_above != 0 {
+        rem_v &= !lines_at(1, single_above);
+        rem_h &= !lines_at(stride, single_above);
+        rem_u &= !lines_at(stride + 1, single_above);
+        rem_d &= !lines_at(h, single_above);
     }
-    rem_v &= !lines_at(1, all_above);
-    rem_h &= !lines_at(stride, all_above);
-    rem_u &= !lines_at(stride + 1, all_above);
-    rem_d &= !lines_at(h, all_above);
     (rem_v | rem_h | rem_u | rem_d) == 0
 }
 
