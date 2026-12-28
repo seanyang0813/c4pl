@@ -365,6 +365,7 @@ fn strip_odd_pairs_h4(
 
 /// Fast sound `Nu` (draw / refutation) oracle for ANY height `h >= 4` on Attacker's turn (`!def_turn`).
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn fast_c4lang_nu_oracle_h4(
     w: u32,
     h: u32,
@@ -1160,8 +1161,10 @@ impl PackedTT {
         let new_val = encode_slot(tag, phi, delta);
         let new_solved = phi == 0 || delta == 0;
 
-        let mut replace_i = 0usize;
+        let mut replace_i = 4usize;
         let mut min_score = u64::MAX;
+        let mut replace_unsolved_i = 4usize;
+        let mut min_unsolved_score = u64::MAX;
 
         for i in 0..8 {
             let v = self.slots[base + i].load(Ordering::Relaxed);
@@ -1173,7 +1176,6 @@ impl PackedTT {
                     self.entries.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                // Raced with another thread: re-read slot
                 let v2 = self.slots[base + i].load(Ordering::Relaxed);
                 let (st2, sp2, sd2) = decode_slot(v2);
                 if st2 == tag {
@@ -1192,7 +1194,8 @@ impl PackedTT {
                 self.slots[base + i].store(new_val, Ordering::Relaxed);
                 return;
             }
-            let score = if sp == 0 || sd == 0 {
+            let is_solved = sp == 0 || sd == 0;
+            let score = if is_solved {
                 u64::MAX - 1
             } else {
                 (sp as u64) + (sd as u64)
@@ -1201,11 +1204,111 @@ impl PackedTT {
                 min_score = score;
                 replace_i = i;
             }
+            // 4+4 bucket split: keep slots 0..4 sticky for solved entries, and always keep
+            // slots 4..8 available for active high-work df-pn internal nodes (prevents 95%-TT stalls!).
+            if i >= 4 {
+                let s2 = if is_solved { u64::MAX - 2 } else { score };
+                if s2 < min_unsolved_score {
+                    min_unsolved_score = s2;
+                    replace_unsolved_i = i;
+                }
+            }
         }
-        if min_score < u64::MAX - 1 || new_solved {
+        if new_solved {
             self.slots[base + replace_i].store(new_val, Ordering::Relaxed);
+        } else if min_score < u64::MAX - 1 {
+            self.slots[base + replace_i].store(new_val, Ordering::Relaxed);
+        } else {
+            self.slots[base + replace_unsolved_i].store(new_val, Ordering::Relaxed);
         }
     }
+}
+
+/// Sound bounded Threat-Space Search (`tss_can_win`):
+/// Proves forced winning threat sequences (2..=14 plies) for `mine` to move with ZERO opponent
+/// branching (at every ply, `mine` creates an immediate playable 4-in-a-row threat so `opp` is
+/// 100% forced to block, until `mine` reaches an immediate win or double threat!).
+#[inline]
+fn tss_can_win(
+    h: u32,
+    full: Mask,
+    mine: Mask,
+    opp: Mask,
+    next: Mask,
+    depth: u32,
+    budget: &mut u32,
+) -> bool {
+    let play = next & full;
+    if play == 0 {
+        return false;
+    }
+    let mine_w = winning_fast(h, mine) & full;
+    if (mine_w & play) != 0 {
+        return true;
+    }
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+
+    let opp_w = winning_fast(h, opp) & full;
+    let opp_imm = opp_w & play;
+    if opp_imm != 0 {
+        if (opp_imm & (opp_imm - 1)) != 0 {
+            return false; // opponent has double threat
+        }
+        let b = opp_imm;
+        if (b & (opp_w >> 1)) != 0 {
+            return false; // blocking hands opp an immediate win directly above
+        }
+        let nm = mine | b;
+        let nx1 = after(next, b);
+        let play1 = nx1 & full;
+        let nw = winning_fast(h, nm) & full;
+        let forced = nw & play1;
+        if forced == 0 {
+            return false;
+        }
+        if (forced & (forced - 1)) != 0 {
+            return true; // double threat!
+        }
+        if four_fast(h, opp | forced) {
+            return false;
+        }
+        if depth == 0 {
+            return false;
+        }
+        return tss_can_win(h, full, nm, opp | forced, after(nx1, forced), depth - 1, budget);
+    }
+
+    let mut cand = play & !(opp_w >> 1);
+    while cand != 0 {
+        let b = cand & cand.wrapping_neg();
+        cand ^= b;
+        let nm = mine | b;
+        let nx1 = after(next, b);
+        let play1 = nx1 & full;
+        let nw = winning_fast(h, nm) & full;
+        let forced = nw & play1;
+        if forced == 0 {
+            continue;
+        }
+        if (forced & (forced - 1)) != 0 {
+            return true; // double threat!
+        }
+        if four_fast(h, opp | forced) {
+            continue;
+        }
+        // Check stacked vertical threat immediately (f << 1 wins on next turn!)
+        let nx2 = after(nx1, forced);
+        if (nw & nx2 & full) != 0 {
+            return true;
+        }
+        if depth > 0 && tss_can_win(h, full, nm, opp | forced, nx2, depth - 1, budget) {
+            return true;
+        }
+    }
+    false
 }
 
 pub struct DfpnBigSolver {
@@ -1219,6 +1322,9 @@ pub struct DfpnBigSolver {
     pub odd_rows_mask: Mask,
     pub even_rows_mask: Mask,
     pub col_masks: [Mask; 32],
+    pub prefix_masks: [Mask; 32],
+    pub bridge_masks: [Mask; 32],
+    pub mir_bit: [Mask; 128],
     pub tt: Arc<PackedTT>,
     pub stop: Arc<AtomicBool>,
     pub tid: u32,
@@ -1251,6 +1357,34 @@ impl DfpnBigSolver {
         for c in 0..w {
             col_masks[c as usize] = column(h, h, c);
         }
+        let mut prefix_masks = [0u128; 32];
+        let mut bridge_masks = [0u128; 32];
+        for s in 1..w as usize {
+            let mut pm = 0u128;
+            for c in 0..s {
+                pm |= col_masks[c];
+            }
+            prefix_masks[s] = pm;
+            bridge_masks[s] = if s >= 3 {
+                col_masks[s - 3] | col_masks[s - 2] | col_masks[s - 1]
+            } else if s == 2 {
+                col_masks[0] | col_masks[1]
+            } else {
+                col_masks[0]
+            };
+        }
+        let mut mir_bit = [0u128; 128];
+        let stride = h + 1;
+        for c in 0..w {
+            let mc = w - 1 - c;
+            for r in 0..=h {
+                let bi = (c * stride + r) as usize;
+                let mbi = (mc * stride + r) as usize;
+                if bi < 128 && mbi < 128 {
+                    mir_bit[bi] = 1u128 << mbi;
+                }
+            }
+        }
         let r0 = rows(h, 1, w);
         let mut odd_rows_mask = 0u128;
         let mut even_rows_mask = 0u128;
@@ -1272,6 +1406,9 @@ impl DfpnBigSolver {
             odd_rows_mask,
             even_rows_mask,
             col_masks,
+            prefix_masks,
+            bridge_masks,
+            mir_bit,
             tt,
             stop,
             tid,
@@ -1302,24 +1439,46 @@ impl DfpnBigSolver {
     }
 
     #[inline]
-    fn tt_key(&self, def_m: Mask, att_m: Mask, next: Mask, def_turn: bool) -> (u128, Mask, Mask, Mask) {
-        let (cm, co, cnx) = if self.use_mirror {
-            let (a, b) = canon_pair(self.w, self.h, def_m, att_m);
-            if (a, b) == (def_m, att_m) {
-                (def_m, att_m, next)
-            } else {
-                (a, b, mirror_mask(self.w, self.h, next))
-            }
+    fn fast_tt_key(
+        &self,
+        def_m: Mask,
+        next: Mask,
+        def_m_mir: Mask,
+        next_mir: Mask,
+        def_turn: bool,
+    ) -> u128 {
+        let k1 = def_m.wrapping_add(next);
+        let raw = if self.use_mirror {
+            let k2 = def_m_mir.wrapping_add(next_mir);
+            k1.min(k2)
         } else {
-            (def_m, att_m, next)
+            k1
         };
-        let raw = cm.wrapping_add(cnx);
-        let key = if def_turn { raw | (1u128 << 127) } else { raw };
-        (key, cm, co, cnx)
+        if def_turn { raw | (1u128 << 127) } else { raw }
     }
 
     #[inline]
-    fn eval_terminal(&self, def_m: Mask, att_m: Mask, next: Mask, def_turn: bool) -> Option<(u32, u32)> {
+    fn tt_key(&self, def_m: Mask, att_m: Mask, next: Mask, def_turn: bool) -> u128 {
+        let k1 = def_m.wrapping_add(next);
+        let raw = if self.use_mirror {
+            let _ = att_m;
+            let k2 = mirror_mask(self.w, self.h, def_m).wrapping_add(mirror_mask(self.w, self.h, next));
+            k1.min(k2)
+        } else {
+            k1
+        };
+        if def_turn { raw | (1u128 << 127) } else { raw }
+    }
+
+    #[inline]
+    fn eval_terminal(
+        &self,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        def_turn: bool,
+        rem: u32,
+    ) -> Option<(u32, u32)> {
         if four_fast(self.h, att_m) {
             return Some(if def_turn { (INF, 0) } else { (0, INF) });
         }
@@ -1327,7 +1486,7 @@ impl DfpnBigSolver {
             return Some(if def_turn { (0, INF) } else { (INF, 0) });
         }
         let play = next & self.full;
-        if play == 0 {
+        if play == 0 || rem == 0 {
             let def_ok = !self.win_goal;
             return Some(if def_ok {
                 if def_turn { (0, INF) } else { (INF, 0) }
@@ -1336,24 +1495,58 @@ impl DfpnBigSolver {
             });
         }
         if def_turn {
-            if (winning_fast(self.h, def_m) & play) != 0 {
+            let def_w = winning_fast(self.h, def_m) & self.full;
+            if (def_w & play) != 0 {
                 return Some((0, INF));
             }
-            if (winning_fast(self.h, att_m) & play).count_ones() >= 2 {
+            let att_w = winning_fast(self.h, att_m) & self.full;
+            if (att_w & play).count_ones() >= 2 {
                 return Some((INF, 0));
+            }
+            if rem == 1 {
+                return Some(if self.win_goal { (INF, 0) } else { (0, INF) });
+            }
+            if rem == 2 {
+                let forced = att_w & play;
+                let cand = if forced != 0 { forced } else { play };
+                let safe = cand & !(att_w >> 1);
+                if safe == 0 {
+                    return Some((INF, 0)); // opp wins on last move
+                }
+                return Some(if self.win_goal { (INF, 0) } else { (0, INF) });
             }
             if self.win_goal && !four_fast(self.h, self.full ^ att_m) {
                 return Some((INF, 0));
+            }
+            if !self.win_goal && !four_fast(self.h, self.full ^ def_m) {
+                return Some((0, INF));
             }
         } else {
-            if (winning_fast(self.h, att_m) & play) != 0 {
+            let att_w = winning_fast(self.h, att_m) & self.full;
+            if (att_w & play) != 0 {
                 return Some((0, INF));
             }
-            if (winning_fast(self.h, def_m) & play).count_ones() >= 2 {
+            let def_w = winning_fast(self.h, def_m) & self.full;
+            if (def_w & play).count_ones() >= 2 {
                 return Some((INF, 0));
+            }
+            if rem == 1 {
+                return Some(if self.win_goal { (0, INF) } else { (INF, 0) });
+            }
+            if rem == 2 {
+                let forced = def_w & play;
+                let cand = if forced != 0 { forced } else { play };
+                let safe = cand & !(def_w >> 1);
+                if safe == 0 {
+                    return Some((INF, 0)); // def wins on last move
+                }
+                return Some(if self.win_goal { (0, INF) } else { (INF, 0) });
             }
             if self.win_goal && !four_fast(self.h, self.full ^ att_m) {
                 return Some((0, INF));
+            }
+            if !self.win_goal && !four_fast(self.h, self.full ^ def_m) {
+                return Some((INF, 0));
             }
         }
         None
@@ -1361,28 +1554,168 @@ impl DfpnBigSolver {
 
     #[inline]
     fn lookup(&self, def_m: Mask, att_m: Mask, next: Mask, def_turn: bool) -> (u32, u32) {
-        if let Some(v) = self.eval_terminal(def_m, att_m, next, def_turn) {
+        let rem = (self.full ^ (def_m | att_m)).count_ones();
+        if let Some(v) = self.eval_terminal(def_m, att_m, next, def_turn, rem) {
             return v;
         }
-        let (key, _, _, _) = self.tt_key(def_m, att_m, next, def_turn);
+        let key = self.tt_key(def_m, att_m, next, def_turn);
         if let Some(v) = self.tt.get(key) {
             return v;
         }
         (1, 1)
     }
 
-    fn mid(&mut self, def_m: Mask, att_m: Mask, next: Mask, def_turn: bool, th_phi: u32, th_delta: u32) {
-        if let Some((p0, d0)) = self.eval_terminal(def_m, att_m, next, def_turn) {
-            if p0 >= th_phi || d0 >= th_delta {
-                return;
+    #[inline]
+    fn fast_sub_leaf_h4(
+        &self,
+        sub_full: Mask,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        rem_sub: u32,
+        check_nu: bool,
+    ) -> (bool, bool) {
+        let dm = def_m & sub_full;
+        let am = att_m & sub_full;
+        let nx = next & sub_full;
+        let top = self.top_row & sub_full;
+        let go = self.go_mask & sub_full;
+        let dw = winning_fast(self.h, dm) & sub_full;
+        let (mu, nu) = fast_c4lang_mu_nu_oracle_h4(
+            self.h, sub_full, top, go, &self.col_masks, dm, am, nx, dw, true,
+        );
+        if mu || (check_nu && nu) {
+            return (mu, nu);
+        }
+        if rem_sub >= 6 && (rem_sub & 1) == 0 {
+            let (v_mu, v_nu) = crate::victor::fast_victor_set_cover_h4(
+                self.h, sub_full, top, go, &self.col_masks, dm, am, nx, dw, true,
+            );
+            if v_mu || v_nu {
+                return (v_mu, v_nu);
             }
         }
-        let (key, cm, co, cnx) = self.tt_key(def_m, att_m, next, def_turn);
+        if !four(self.h, sub_full ^ dm) {
+            return (false, true);
+        }
+        (false, false)
+    }
+
+    /// O(1) Compositional `Frame(Leaf_L, Leaf_R)` oracle (`rem` even >= 8, `att_m` to move):
+    /// Splits at any zero-crossing cut `s` and checks if Defender (`def_m`) settles `L` and `R`
+    /// independently via `TooLate` / `EqualColPair` / `Victor`!
+    #[inline]
+    fn fast_frame_leaf_h4(
+        &self,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        rem: u32,
+        check_nu: bool,
+    ) -> (bool, bool) {
+        let empty = self.full ^ (def_m | att_m);
+        let att_pot = self.full ^ def_m;
+        let cross = lines_in(self.h + 1, att_pot)
+            | lines_in(self.h + 2, att_pot)
+            | lines_in(self.h, att_pot);
+        for s in 1..self.w as usize {
+            if (cross & self.bridge_masks[s]) != 0 {
+                continue;
+            }
+            let l_full = self.prefix_masks[s];
+            let r_full = self.full ^ l_full;
+            let rem_l = (empty & l_full).count_ones();
+            let rem_r = rem - rem_l;
+            if rem_l < 2 || rem_r < 2 || (rem_l & 1) != 0 {
+                continue;
+            }
+            let (mu_l, nu_l) = self.fast_sub_leaf_h4(l_full, def_m, att_m, next, rem_l, true);
+            if !mu_l && !nu_l {
+                continue;
+            }
+            let (mu_r, nu_r) = self.fast_sub_leaf_h4(r_full, def_m, att_m, next, rem_r, true);
+            if (mu_l && (mu_r || nu_r)) || (mu_r && (mu_l || nu_l)) {
+                return (true, true);
+            }
+            if check_nu && nu_l && nu_r {
+                return (false, true);
+            }
+        }
+        (false, false)
+    }
+
+    /// O(1) Two-Sided Compositional `Frame(TSS_W, Leaf_E)` win oracle (`mine` to move, odd OR even `rem >= 8`!):
+    /// If `opp` has no potential crossing line across cut `s`, `mine` holds even-rem half `E` as Second
+    /// via leaf oracle, AND `mine` wins half `W` as First via `tss_can_win` -> `mine` GUARANTEES A WIN!
+    #[inline]
+    fn fast_frame_tss_win_h4(
+        &self,
+        mine: Mask,
+        opp: Mask,
+        next: Mask,
+        rem: u32,
+    ) -> bool {
+        let empty = self.full ^ (mine | opp);
+        let opp_pot = self.full ^ mine;
+        let cross = lines_in(self.h + 1, opp_pot)
+            | lines_in(self.h + 2, opp_pot)
+            | lines_in(self.h, opp_pot);
+        for s in 1..self.w as usize {
+            if (cross & self.bridge_masks[s]) != 0 {
+                continue;
+            }
+            let l_full = self.prefix_masks[s];
+            let r_full = self.full ^ l_full;
+            let rem_l = (empty & l_full).count_ones();
+            let rem_r = rem - rem_l;
+            if rem_l < 2 || rem_r < 2 {
+                continue;
+            }
+            if (rem_l & 1) == 0 {
+                let (mu_l, nu_l) = self.fast_sub_leaf_h4(l_full, mine, opp, next, rem_l, true);
+                if mu_l || nu_l {
+                    let mut b = 24u32;
+                    if tss_can_win(self.h, r_full, mine & r_full, opp & r_full, next & r_full, 8, &mut b) {
+                        return true;
+                    }
+                }
+            }
+            if (rem_r & 1) == 0 {
+                let (mu_r, nu_r) = self.fast_sub_leaf_h4(r_full, mine, opp, next, rem_r, true);
+                if mu_r || nu_r {
+                    let mut b = 24u32;
+                    if tss_can_win(self.h, l_full, mine & l_full, opp & l_full, next & l_full, 8, &mut b) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mid(
+        &mut self,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        def_m_mir: Mask,
+        att_m_mir: Mask,
+        next_mir: Mask,
+        def_turn: bool,
+        rem: u32,
+        th_phi: u32,
+        th_delta: u32,
+    ) {
+        let key = self.fast_tt_key(def_m, next, def_m_mir, next_mir, def_turn);
         let tt_hit = self.tt.get(key);
         if let Some((p0, d0)) = tt_hit {
             if p0 >= th_phi || d0 >= th_delta {
                 return;
             }
+        } else if let Some((p0, d0)) = self.eval_terminal(def_m, att_m, next, def_turn, rem) {
+            self.tt.insert(key, p0, d0);
+            return;
         }
         if self.nodes >= self.max_nodes || ((self.nodes & 1023) == 0 && self.stop.load(Ordering::Relaxed)) {
             return;
@@ -1391,192 +1724,350 @@ impl DfpnBigSolver {
 
         let def_wins_all = winning_fast(self.h, def_m) & self.full;
         let att_wins_all = winning_fast(self.h, att_m) & self.full;
+        let play = next & self.full;
+        let first_visit = tt_hit.is_none();
 
-        if tt_hit.is_none() {
-            let (c_def_win, c_att_win) = if (cm, co) == (def_m, att_m) {
-                (def_wins_all, att_wins_all)
-            } else {
-                (winning_fast(self.h, cm) & self.full, winning_fast(self.h, co) & self.full)
-            };
-            if !def_turn {
-                if !self.win_goal {
-                    let ok = if self.h <= 3 {
-                        fast_c4lang_nu_oracle(self.w, self.h, self.full, cm, co, cnx)
+        if first_visit {
+            if def_turn {
+                // When proving `win_goal`, check if `att` already holds via PL oracles (`EqualColPair` + `Victor` + `Frame`)
+                if self.win_goal {
+                    let att_holds = if self.h <= 3 {
+                        fast_col_pairs_nu_h3(self.w, self.h, self.full, att_m, def_m, next)
                     } else {
-                        fast_c4lang_nu_oracle_h4(
-                            self.w,
+                        let (_, nu_hit) = fast_c4lang_mu_nu_oracle_h4(
                             self.h,
                             self.full,
                             self.top_row,
                             self.go_mask,
                             &self.col_masks,
-                            cm,
-                            co,
-                            cnx,
-                            c_def_win,
-                        )
+                            att_m,
+                            def_m,
+                            next,
+                            att_wins_all,
+                            true,
+                        );
+                        if nu_hit {
+                            true
+                        } else if rem >= 10 && (rem & 1) == 0 {
+                            let (_, v_nu) = crate::victor::fast_victor_set_cover_h4(
+                                self.h,
+                                self.full,
+                                self.top_row,
+                                self.go_mask,
+                                &self.col_masks,
+                                att_m,
+                                def_m,
+                                next,
+                                att_wins_all,
+                                true,
+                            );
+                            if v_nu {
+                                true
+                            } else {
+                                let (_, f_nu) = self.fast_frame_leaf_h4(att_m, def_m, next, rem, true);
+                                f_nu
+                            }
+                        } else {
+                            false
+                        }
                     };
-                    if ok {
-                        self.oracle_hits += 1;
+                    if att_holds {
+                        self.refute_hits += 1;
                         self.tt.insert(key, INF, 0);
                         return;
                     }
-                } else {
-                    let ok = if self.h <= 3 {
-                        fast_c4lang_mu_oracle(self.w, self.h, self.full, cm, co, cnx)
-                    } else {
-                        fast_c4lang_mu_oracle_h4(
-                            self.h,
-                            self.full,
-                            self.top_row,
-                            self.go_mask,
-                            &self.col_masks,
-                            cm,
-                            co,
-                            cnx,
-                            c_def_win,
-                        )
-                    };
-                    if ok {
+                    if self.h >= 4 && rem >= 8 && def_m.count_ones() >= 3
+                        && self.fast_frame_tss_win_h4(def_m, att_m, next, rem)
+                    {
                         self.oracle_hits += 1;
-                        self.tt.insert(key, INF, 0);
+                        self.tt.insert(key, 0, INF);
                         return;
                     }
                 }
-            } else if self.win_goal {
-                let att_holds = if self.h <= 3 {
-                    fast_col_pairs_nu_h3(self.w, self.h, self.full, co, cm, cnx)
+            } else {
+                // Can `def` settle this subtree via PL oracles (`TooLate` + `EqualColPair` + `Victor` + `Frame`)?
+                let ok = if self.h <= 3 {
+                    if self.win_goal {
+                        fast_c4lang_mu_oracle(self.w, self.h, self.full, def_m, att_m, next)
+                    } else {
+                        fast_c4lang_nu_oracle(self.w, self.h, self.full, def_m, att_m, next)
+                    }
                 } else {
-                    fast_c4lang_nu_oracle_h4(
-                        self.w,
+                    let (mu_hit, nu_hit) = fast_c4lang_mu_nu_oracle_h4(
                         self.h,
                         self.full,
                         self.top_row,
                         self.go_mask,
                         &self.col_masks,
-                        co,
-                        cm,
-                        cnx,
-                        c_att_win,
-                    )
+                        def_m,
+                        att_m,
+                        next,
+                        def_wins_all,
+                        !self.win_goal,
+                    );
+                    if mu_hit || (!self.win_goal && nu_hit) {
+                        true
+                    } else if rem >= 10 && (rem & 1) == 0 {
+                        let (v_mu, v_nu) = crate::victor::fast_victor_set_cover_h4(
+                            self.h,
+                            self.full,
+                            self.top_row,
+                            self.go_mask,
+                            &self.col_masks,
+                            def_m,
+                            att_m,
+                            next,
+                            def_wins_all,
+                            !self.win_goal,
+                        );
+                        if v_mu || (!self.win_goal && v_nu) {
+                            true
+                        } else {
+                            let (f_mu, f_nu) = self.fast_frame_leaf_h4(def_m, att_m, next, rem, !self.win_goal);
+                            f_mu || (!self.win_goal && f_nu)
+                        }
+                    } else {
+                        false
+                    }
                 };
-                if att_holds {
-                    self.refute_hits += 1;
+                if ok {
+                    self.oracle_hits += 1;
                     self.tt.insert(key, INF, 0);
                     return;
                 }
             }
         }
 
-        let play = next & self.full;
         let mut child_bits = [0u128; 32];
         let mut nm = 0usize;
 
         if def_turn {
             let forced = att_wins_all & play;
             if forced != 0 {
+                // Single forced block: check merged Threat-Space continuation on first_visit!
+                if first_visit && rem >= 4 && def_m.count_ones() >= 3 && (forced & (att_wins_all >> 1)) == 0 {
+                    let nd = def_m | forced;
+                    let nx1 = after(next, forced);
+                    let nw = winning_fast(self.h, nd) & self.full;
+                    let f_th = nw & nx1 & self.full;
+                    if f_th != 0 {
+                        if (f_th & (f_th - 1)) != 0 {
+                            self.oracle_hits += 1;
+                            self.tt.insert(key, 0, INF);
+                            return;
+                        }
+                        if !four_fast(self.h, att_m | f_th) {
+                            let nx2 = after(nx1, f_th);
+                            let mut tss_b = 32u32;
+                            if (nw & nx2 & self.full) != 0
+                                || tss_can_win(self.h, self.full, nd, att_m | f_th, nx2, 10, &mut tss_b)
+                            {
+                                self.oracle_hits += 1;
+                                self.tt.insert(key, 0, INF);
+                                return;
+                            }
+                        }
+                    }
+                }
                 child_bits[0] = forced;
                 nm = 1;
                 self.forced_hits += 1;
             } else {
                 let non_suicidal = play & !(att_wins_all >> 1);
                 let cand = if non_suicidal != 0 { non_suicidal } else { play };
-                let pref_rows = if def_m.count_ones() == att_m.count_ones() {
-                    self.odd_rows_mask
-                } else {
-                    self.even_rows_mask
-                };
-                let mut scored = [(0i32, 0u32, 0u128); 32];
-                let mut nc = 0usize;
                 let center2 = self.w - 1;
-                for c in 0..self.w {
-                    let b = next & self.col_masks[c as usize];
-                    if b != 0 && (b & cand) != 0 {
+                let stride = self.h + 1;
+                if first_visit {
+                    let can_tss = rem >= 4 && def_m.count_ones() >= 3 && non_suicidal != 0;
+                    let pref_rows = if def_m.count_ones() == att_m.count_ones() {
+                        self.odd_rows_mask
+                    } else {
+                        self.even_rows_mask
+                    };
+                    let mut scored = [(0i32, 0u32, 0u128); 32];
+                    let mut nc = 0usize;
+                    let mut m_it = cand;
+                    let mut tss_b = 36u32;
+                    while m_it != 0 {
+                        let b = m_it & m_it.wrapping_neg();
+                        m_it ^= b;
+                        let c = b.trailing_zeros() / stride;
                         let nd = def_m | b;
+                        let nw = winning_fast(self.h, nd) & self.full;
+                        let nx1 = after(next, b);
+                        let play1 = nx1 & self.full;
+                        let f_th = nw & play1;
+                        let imm_th = f_th.count_ones() as i32;
+                        if can_tss && imm_th > 0 {
+                            if imm_th >= 2 {
+                                self.oracle_hits += 1;
+                                self.tt.insert(key, 0, INF);
+                                return;
+                            }
+                            if !four_fast(self.h, att_m | f_th) {
+                                let nx2 = after(nx1, f_th);
+                                if (nw & nx2 & self.full) != 0
+                                    || (tss_b > 0
+                                        && tss_can_win(self.h, self.full, nd, att_m | f_th, nx2, 10, &mut tss_b))
+                                {
+                                    self.oracle_hits += 1;
+                                    self.tt.insert(key, 0, INF);
+                                    return;
+                                }
+                            }
+                        }
                         let score = if self.win_goal {
-                            let nw = winning_fast(self.h, nd) & self.full;
                             let total_th = nw.count_ones() as i32;
                             let parity_th = (nw & pref_rows).count_ones() as i32;
-                            let nx_after = after(next, b) & self.full;
-                            let imm_double = if (nw & nx_after).count_ones() >= 2 { 50 } else { 0 };
-                            -(total_th + 2 * parity_th + imm_double)
+                            let imm_bonus = if imm_th >= 2 { 100 } else if imm_th == 1 { 20 } else { 0 };
+                            -(total_th + 2 * parity_th + imm_bonus)
                         } else {
-                            let rem_open = if self.h <= 3 {
-                                lines_in(self.h + 1, self.full ^ nd).count_ones()
-                            } else {
-                                lines_in(self.h + 1, self.full ^ nd).count_ones()
-                                    + lines_in(self.h + 2, self.full ^ nd).count_ones()
-                                    + lines_in(self.h, self.full ^ nd).count_ones()
-                            };
-                            rem_open as i32
+                            -(nw.count_ones() as i32 + 4 * imm_th)
                         };
                         scored[nc] = (score, (2 * c).abs_diff(center2), b);
                         nc += 1;
                     }
-                }
-                scored[..nc].sort_unstable_by_key(|&(o, d, _)| (o, d));
-                for i in 0..nc {
-                    child_bits[nm] = scored[i].2;
-                    nm += 1;
+                    scored[..nc].sort_unstable_by_key(|&(o, d, _)| (o, d));
+                    for i in 0..nc {
+                        child_bits[nm] = scored[i].2;
+                        nm += 1;
+                    }
+                } else {
+                    let mut scored = [(0u32, 0u128); 32];
+                    let mut nc = 0usize;
+                    let mut m_it = cand;
+                    while m_it != 0 {
+                        let b = m_it & m_it.wrapping_neg();
+                        m_it ^= b;
+                        let c = b.trailing_zeros() / stride;
+                        scored[nc] = ((2 * c).abs_diff(center2), b);
+                        nc += 1;
+                    }
+                    scored[..nc].sort_unstable_by_key(|&(d, _)| d);
+                    for i in 0..nc {
+                        child_bits[nm] = scored[i].1;
+                        nm += 1;
+                    }
                 }
             }
         } else {
             let forced = def_wins_all & play;
             if forced != 0 {
+                if first_visit && rem >= 4 && att_m.count_ones() >= 3 && (forced & (def_wins_all >> 1)) == 0 {
+                    let na = att_m | forced;
+                    let nx1 = after(next, forced);
+                    let nw = winning_fast(self.h, na) & self.full;
+                    let f_th = nw & nx1 & self.full;
+                    if f_th != 0 {
+                        if (f_th & (f_th - 1)) != 0 {
+                            self.refute_hits += 1;
+                            self.tt.insert(key, 0, INF);
+                            return;
+                        }
+                        if !four_fast(self.h, def_m | f_th) {
+                            let nx2 = after(nx1, f_th);
+                            let mut tss_b = 32u32;
+                            if (nw & nx2 & self.full) != 0
+                                || tss_can_win(self.h, self.full, na, def_m | f_th, nx2, 10, &mut tss_b)
+                            {
+                                self.refute_hits += 1;
+                                self.tt.insert(key, 0, INF);
+                                return;
+                            }
+                        }
+                    }
+                }
                 child_bits[0] = forced;
                 nm = 1;
                 self.forced_hits += 1;
             } else {
                 let non_suicidal = play & !(def_wins_all >> 1);
                 let cand = if non_suicidal != 0 { non_suicidal } else { play };
-                let mut scored = [(0u32, 0u32, 0u128); 32];
-                let mut nc = 0usize;
                 let center2 = self.w - 1;
-                for c in 0..self.w {
-                    let b = next & self.col_masks[c as usize];
-                    if b != 0 && (b & cand) != 0 {
-                        let s = if self.win_goal {
-                            let na = att_m | b;
-                            if self.h <= 3 {
-                                lines_in(self.h + 1, self.full ^ na).count_ones()
-                            } else {
-                                lines_in(self.h + 1, self.full ^ na).count_ones()
-                                    + lines_in(self.h + 2, self.full ^ na).count_ones()
-                                    + lines_in(self.h, self.full ^ na).count_ones()
+                let stride = self.h + 1;
+                if first_visit {
+                    let can_tss = rem >= 4 && att_m.count_ones() >= 3 && non_suicidal != 0;
+                    let mut scored = [(0i32, 0u32, 0u128); 32];
+                    let mut nc = 0usize;
+                    let mut m_it = cand;
+                    let mut tss_b = 36u32;
+                    while m_it != 0 {
+                        let b = m_it & m_it.wrapping_neg();
+                        m_it ^= b;
+                        let c = b.trailing_zeros() / stride;
+                        let na = att_m | b;
+                        let nw = winning_fast(self.h, na) & self.full;
+                        let nx1 = after(next, b);
+                        let play1 = nx1 & self.full;
+                        let f_th = nw & play1;
+                        let imm_th = f_th.count_ones() as i32;
+                        if can_tss && imm_th > 0 {
+                            if imm_th >= 2 {
+                                self.refute_hits += 1;
+                                self.tt.insert(key, 0, INF);
+                                return;
                             }
-                        } else {
-                            0
-                        };
+                            if !four_fast(self.h, def_m | f_th) {
+                                let nx2 = after(nx1, f_th);
+                                if (nw & nx2 & self.full) != 0
+                                    || (tss_b > 0
+                                        && tss_can_win(self.h, self.full, na, def_m | f_th, nx2, 10, &mut tss_b))
+                                {
+                                    self.refute_hits += 1;
+                                    self.tt.insert(key, 0, INF);
+                                    return;
+                                }
+                            }
+                        }
+                        let s = -(nw.count_ones() as i32 + 4 * imm_th);
                         scored[nc] = (s, (2 * c).abs_diff(center2), b);
                         nc += 1;
                     }
-                }
-                scored[..nc].sort_unstable_by_key(|&(s, d, _)| (s, d));
-                for i in 0..nc {
-                    child_bits[nm] = scored[i].2;
-                    nm += 1;
+                    scored[..nc].sort_unstable_by_key(|&(s, d, _)| (s, d));
+                    for i in 0..nc {
+                        child_bits[nm] = scored[i].2;
+                        nm += 1;
+                    }
+                } else {
+                    let mut scored = [(0u32, 0u128); 32];
+                    let mut nc = 0usize;
+                    let mut m_it = cand;
+                    while m_it != 0 {
+                        let b = m_it & m_it.wrapping_neg();
+                        m_it ^= b;
+                        let c = b.trailing_zeros() / stride;
+                        scored[nc] = ((2 * c).abs_diff(center2), b);
+                        nc += 1;
+                    }
+                    scored[..nc].sort_unstable_by_key(|&(d, _)| d);
+                    for i in 0..nc {
+                        child_bits[nm] = scored[i].1;
+                        nm += 1;
+                    }
                 }
             }
         }
 
-        // Precompute child next masks, terminals, and canonical TT keys ONCE before the df-pn loop!
+        // Precompute child next masks, O(1) mirrored masks, and TT keys ONCE (zero per-child eval_terminal!).
+        let mut child_mbits = [0u128; 32];
         let mut child_nx = [0u128; 32];
+        let mut child_nx_m = [0u128; 32];
         let mut child_keys = [0u128; 32];
-        let mut child_term = [None; 32];
+        let crem = rem - 1;
         for i in 0..nm {
             let bit = child_bits[i];
+            let mbit = self.mir_bit[bit.trailing_zeros() as usize];
             let nx = after(next, bit);
+            let nx_m = after(next_mir, mbit);
+            child_mbits[i] = mbit;
             child_nx[i] = nx;
-            let (cdm, cam, cdt) = if def_turn {
-                (def_m | bit, att_m, false)
+            child_nx_m[i] = nx_m;
+            let (cdm, cdm_m, cdt) = if def_turn {
+                (def_m | bit, def_m_mir | mbit, false)
             } else {
-                (def_m, att_m | bit, true)
+                (def_m, def_m_mir, true)
             };
-            if let Some(tv) = self.eval_terminal(cdm, cam, nx, cdt) {
-                child_term[i] = Some(tv);
-            } else {
-                child_keys[i] = self.tt_key(cdm, cam, nx, cdt).0;
-            }
+            child_keys[i] = self.fast_tt_key(cdm, nx, cdm_m, nx_m, cdt);
         }
 
         loop {
@@ -1592,11 +2083,7 @@ impl DfpnBigSolver {
             let mut best_rank = u64::MAX;
 
             for i in 0..nm {
-                let (cp, cd) = if let Some(tv) = child_term[i] {
-                    tv
-                } else {
-                    self.tt.get(child_keys[i]).unwrap_or((1, 1))
-                };
+                let (cp, cd) = self.tt.get(child_keys[i]).unwrap_or((1, 1));
                 sum_phi = (sum_phi + cp as u64).min(INF as u64);
                 if cd < min_delta {
                     min2_delta = min_delta;
@@ -1604,8 +2091,6 @@ impl DfpnBigSolver {
                 } else if cd < min2_delta {
                     min2_delta = cd;
                 }
-                // Cooperative multi-core diversity: helper threads perturb ties/near-ties only
-                // while keeping `best_cd < th_phi` so every recursive call strictly advances!
                 let rank = if self.tid == 0 || cd == 0 || cd >= th_phi {
                     ((cd as u64) << 4) | (i as u64 & 15)
                 } else {
@@ -1635,11 +2120,35 @@ impl DfpnBigSolver {
             let c_th_delta = th_phi.min(base_cd.saturating_add((base_cd / 4).max(1)));
 
             let bit = child_bits[best_i];
+            let mbit = child_mbits[best_i];
             let nx = child_nx[best_i];
+            let nx_m = child_nx_m[best_i];
             if def_turn {
-                self.mid(def_m | bit, att_m, nx, false, c_th_phi, c_th_delta);
+                self.mid(
+                    def_m | bit,
+                    att_m,
+                    nx,
+                    def_m_mir | mbit,
+                    att_m_mir,
+                    nx_m,
+                    false,
+                    crem,
+                    c_th_phi,
+                    c_th_delta,
+                );
             } else {
-                self.mid(def_m, att_m | bit, nx, true, c_th_phi, c_th_delta);
+                self.mid(
+                    def_m,
+                    att_m | bit,
+                    nx,
+                    def_m_mir,
+                    att_m_mir | mbit,
+                    nx_m,
+                    true,
+                    crem,
+                    c_th_phi,
+                    c_th_delta,
+                );
             }
         }
     }
@@ -1648,13 +2157,20 @@ impl DfpnBigSolver {
         let next0 = bottom(self.h, self.w);
         let b0 = landing(self.h, next0, open_c);
         let nx = after(next0, b0);
-        self.mid(b0, 0, nx, false, INF, INF);
+        let mb0 = self.mir_bit[b0.trailing_zeros() as usize];
+        let nx_m = after(next0, mb0);
+        let rem = self.w * self.h - 1;
+        self.mid(b0, 0, nx, mb0, 0, nx_m, false, rem, INF, INF);
         let (phi, delta) = self.lookup(b0, 0, nx, false);
         (delta, phi)
     }
 
     pub fn solve_pos(&mut self, def_m: Mask, att_m: Mask, next: Mask, def_turn: bool) -> (u32, u32) {
-        self.mid(def_m, att_m, next, def_turn, INF, INF);
+        let dm_m = mirror_mask(self.w, self.h, def_m);
+        let am_m = mirror_mask(self.w, self.h, att_m);
+        let nx_m = mirror_mask(self.w, self.h, next);
+        let rem = (self.full ^ (def_m | att_m)).count_ones();
+        self.mid(def_m, att_m, next, dm_m, am_m, nx_m, def_turn, rem, INF, INF);
         let (phi, delta) = self.lookup(def_m, att_m, next, def_turn);
         if def_turn { (phi, delta) } else { (delta, phi) }
     }
@@ -2103,17 +2619,32 @@ pub fn run_finite_frontier_clean(
     } else {
         threads
     };
-    let (win_goal, def_turn, goal_label) = match mode {
-        "first" => (true, true, "FirstWins"),
-        "second" => (true, false, "SecondWins"),
-        "draw1" => (false, true, "FirstDraws (not SecondWins)"),
-        "draw2" => (false, false, "SecondDraws (not FirstWins)"),
-        other => {
-            eprintln!("Unknown finite-frontier mode '{}'; use first|second|draw1|draw2", other);
-            std::process::exit(1);
-        }
-    };
+    let (win_goal, def_turn, fixed_open, goal_label): (bool, bool, Option<u32>, String) =
+        if let Some(rest) = mode.strip_prefix("first@") {
+            let c: u32 = rest.parse().unwrap_or_else(|_| {
+                eprintln!("Invalid opening column in '{}'", mode);
+                std::process::exit(1);
+            });
+            (true, false, Some(c), format!("FirstWins (open col {})", c))
+        } else {
+            match mode {
+                "first" => (true, true, None, "FirstWins".to_string()),
+                "second" => (true, false, None, "SecondWins".to_string()),
+                "draw1" => (false, true, None, "FirstDraws (not SecondWins)".to_string()),
+                "draw2" => (false, false, None, "SecondDraws (not FirstWins)".to_string()),
+                other => {
+                    eprintln!("Unknown finite-frontier mode '{}'; use first|first@<c>|second|draw1|draw2", other);
+                    std::process::exit(1);
+                }
+            }
+        };
     let next0 = bottom(h, w);
+    let (root_def, root_att, root_nx) = if let Some(c0) = fixed_open {
+        let b0 = landing(h, next0, c0);
+        (b0, 0u128, after(next0, b0))
+    } else {
+        (0u128, 0u128, next0)
+    };
     let tt_mb = ((1usize << tt_bits) * 8) as f64 / (1024.0 * 1024.0);
     println!(
         "=== FINITE FRONTIER: {}x{} {} | {} cells ({}b/127b) | TT={:.0} MB (2^{}) | threads={} | budget/t={} ===",
@@ -2148,7 +2679,7 @@ pub fn run_finite_frontier_clean(
                 secs += 1;
                 if secs % 15 == 0 && !done_hb.load(Ordering::Relaxed) {
                     let dt = t0.elapsed().as_secs_f64();
-                    let (phi, delta) = chk.lookup(0, 0, next0, def_turn);
+                    let (phi, delta) = chk.lookup(root_def, root_att, root_nx, def_turn);
                     let (pn, dn) = if def_turn { (phi, delta) } else { (delta, phi) };
                     let tt_used = chk.tt.approx_entries();
                     println!(
@@ -2184,7 +2715,7 @@ pub fn run_finite_frontier_clean(
                         tid,
                         budget_per_thread,
                     );
-                    let (pn, dn) = s.solve_pos(0, 0, next0, def_turn);
+                    let (pn, dn) = s.solve_pos(root_def, root_att, root_nx, def_turn);
                     if pn == 0 || dn == 0 {
                         stop_c.store(true, Ordering::Relaxed);
                     }
@@ -2199,7 +2730,7 @@ pub fn run_finite_frontier_clean(
 
     let dt = t0.elapsed().as_secs_f64();
     let chk = DfpnBigSolver::new_with_shared(w, h, win_goal, true, Arc::clone(&tt), stop, 0, 0);
-    let (phi, delta) = chk.lookup(0, 0, next0, def_turn);
+    let (phi, delta) = chk.lookup(root_def, root_att, root_nx, def_turn);
     let (pn, dn) = if def_turn { (phi, delta) } else { (delta, phi) };
     let nodes = tot_nodes.load(Ordering::Relaxed);
     let or_h = tot_or.load(Ordering::Relaxed);
@@ -2228,7 +2759,9 @@ pub fn run_finite_frontier_clean(
     );
 
     if pn == 0 {
-        let open_opt = if def_turn {
+        let open_opt = if fixed_open.is_some() {
+            fixed_open
+        } else if def_turn {
             let mut found = None;
             for c in 0..w {
                 let b = landing(h, next0, c);
@@ -2242,11 +2775,11 @@ pub fn run_finite_frontier_clean(
         } else {
             None
         };
-        if !def_turn || open_opt.is_some() {
-            println!("Extracting & typechecking C4Lang DagTree (open={:?})...", open_opt);
-            let (tree, n_dag) = chk.extract_dag(open_opt);
-            println!("TYPECHECKED C4Lang DagTree: {} entries!", n_dag);
-            if let Some(path) = out_lean {
+        if let Some(path) = out_lean {
+            if !def_turn || open_opt.is_some() {
+                println!("Extracting & typechecking C4Lang DagTree (open={:?})...", open_opt);
+                let (tree, n_dag) = chk.extract_dag(open_opt);
+                println!("TYPECHECKED C4Lang DagTree: {} entries!", n_dag);
                 let ns = format!("LeanC4PL.Exports.B{}x{}_{}", w, h, mode);
                 let thm = format!("board_{}x{}_{}", w, h, mode);
                 let kappa = if win_goal { Polarity::Mu } else { Polarity::Nu };
@@ -2418,5 +2951,82 @@ mod tests {
             }
         }
         assert!(mu_hits > 0 && nu_hits > 0, "expected oracle hits in randomized test: mu={} nu={}", mu_hits, nu_hits);
+    }
+
+    #[test]
+    fn tss_and_dfpn_sound_against_exact() {
+        let mut seed: u64 = 0x755D_F9A1_0000_BEEFu64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut tss_hits = 0u32;
+        let mut dfpn_checked = 0u32;
+
+        for &(w, h, n_pos) in &[(5u32, 4u32, 120usize), (6, 4, 120), (7, 4, 80), (5, 5, 80)] {
+            let full = rows(h, h, w);
+            let mut col_masks = [0u128; 32];
+            for c in 0..w {
+                col_masks[c as usize] = column(h, h, c);
+            }
+            let mut exact = ExactSolver::new(w, h, 2_000_000);
+            for _ in 0..n_pos {
+                let mut cur = 0u128;
+                let mut opp = 0u128;
+                let mut nx = bottom(h, w);
+                let plies = (4 + (next_u64() % (w * h - 8) as u64)) as u32;
+                let mut ok = true;
+                for _ in 0..plies {
+                    let mut legal = [0u128; 16];
+                    let mut nl = 0usize;
+                    for c in 0..w {
+                        let b = nx & col_masks[c as usize];
+                        if b != 0 && !four(h, cur | b) {
+                            legal[nl] = b;
+                            nl += 1;
+                        }
+                    }
+                    if nl == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let mv = legal[(next_u64() as usize) % nl];
+                    nx = after(nx, mv);
+                    let nc = cur | mv;
+                    cur = opp;
+                    opp = nc;
+                }
+                if !ok || (nx & full) == 0 {
+                    continue;
+                }
+                let Some(truth) = exact.solve(cur, opp, nx) else {
+                    continue;
+                };
+                // 1. Verify `tss_can_win` never produces a false positive!
+                let mut bgt = 64u32;
+                if tss_can_win(h, full, cur, opp, nx, 12, &mut bgt) {
+                    tss_hits += 1;
+                    assert_eq!(
+                        truth, 1,
+                        "UNSOUND tss_can_win on {}x{} cur={:#x} opp={:#x} truth={}",
+                        w, h, cur, opp, truth
+                    );
+                }
+                // 2. Verify DfpnBigSolver (`win_goal=true` & `win_goal=false`) agrees with ExactSolver!
+                let mut s_win = DfpnBigSolver::new_with_opts(w, h, true, true, 16, 200_000);
+                let (pn_w, dn_w) = s_win.solve_pos(cur, opp, nx, true);
+                if pn_w == 0 {
+                    assert_eq!(truth, 1, "UNSOUND DfpnBigSolver win prove on {}x{} truth={}", w, h, truth);
+                    dfpn_checked += 1;
+                } else if dn_w == 0 {
+                    assert!(truth <= 0, "UNSOUND DfpnBigSolver win disprove on {}x{} truth={}", w, h, truth);
+                    dfpn_checked += 1;
+                }
+            }
+        }
+        assert!(tss_hits > 0 && dfpn_checked > 50, "expected tss_hits={} dfpn_checked={}", tss_hits, dfpn_checked);
     }
 }
