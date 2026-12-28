@@ -26,15 +26,20 @@ Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v
   - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL +Frame +Victor` **PROVED `SecondWins`** in **`6.02s`** (`21.1M` nodes, `3.50M n/s`, `32 MB` TT — **4.67× fewer nodes** than Wave 1 Genoa) and compressed extracted Lean `DagTree` proofs by **−61.4%** (`299.9k → 115.9k` entries).
   - **`9×4` `SecondWins` (Dynamic `Frame` Decomposition + Allis `Victor` Set-Cover Oracle):** dropped from `1.056B` nodes / `417.5M` TT slots (`be06fab` Wave 1) to **`199.7M` nodes / `16.78M` TT slots (`128 MB`)** (**5.29× fewer nodes, 24.9× less TT RAM**, `426.4k` `Frame` hits + `112.6k` `Victor` hits, solved in **`56.04s`** on 4 devbox cores; `188.7M` nodes at `rem ≥ 6`). Verified sound across 541 randomized `ExactSolver` positions (`victor_set_cover_sound_against_exact`) and 360 search positions (`fast_ab_sound_against_exact`).
 - **Parallel `df-pn` + Merged `TSS` + Allis `Victor` (`ClaimOdd` + `Aftereven`) + O(1) `Frame` (`dfpn.rs`, `victor.rs` — 4+4 cache-line 8B `PackedTT`):**
+  - **Wave 4 16-Core AMD Genoa Spot (`0c04d23`, `+ClaimOdd +Aftereven +1-ply +50% ε`, `c3d-highmem-16`, 30m, ~\$0.145, cumulative ~\$1.00 / \$10.00):**
+    - **`7×6` PROVED `FirstWins` (`open col 3`) in `3.00s`** (`15.72M` nodes @ `5.24M n/s` — **11.7× faster / 55.2× fewer nodes** than Wave 2 Alpha-Beta's `35.0s / 867.3M`, and **−40.4% nodes** vs Wave 3).
+    - **`8×7` PROVED `FirstWins` (`open col 3`, 56 cells — largest finite board proved by `c4pl`!) in `212.02s` (3.5m)** (`916.7M` nodes @ `4.32M n/s`, `650.5M` TT, `99.8M` direct oracle/refute hits).
+    - **`9×8` (`72` cells):** Wave 4 `first@4` (`4.00B` nodes, `pn=229.6k > dn=69.2k`) exposed that center col `4` is non-winning; confirmed **`9×8` wins from off-center `first@3`** (`pn=7.6k < dn=8.1k`, −34% lower `pn` than `first@4` in 37s locally).
+    - **OPEN `10×8` (`open col 4`, 80 cells):** `ClaimOdd` cut `pn` by **−27% to −36%** at matched TT (`77.4k` at `654M` TT vs Wave 3's `105.9k` at `606M` TT).
+  - **Wave 3 16-Core AMD Genoa Spot (`ae39d38`, pre-`ClaimOdd`, `c3d-highmem-16`, 29.3m, ~\$0.145):**
+    - **`7×6` PROVED `FirstWins` (`open col 3`) in `4.00s`** (`26.36M` nodes @ `6.59M n/s`).
+    - **`10×4` PROVED `SecondWins` in `63.01s`** (`309.1M` nodes @ `4.91M n/s`, `194.2M` TT — **4.16× faster / 23.4× fewer nodes** than Wave 2 Alpha-Beta's `262.0s / 7.22B`).
+    - **OPEN `10×8` (`open col 4`, 80 cells):** probed `3.20B` nodes (`2.33B` TT in `64 GB`, `pn=215k < dn=247k`, `973s`).
   - **Local 4-Core `ClaimOdd + Aftereven + 1-ply + 50% ε` Wins (14/14 soundness tests vs `ExactSolver`):**
     - **`7×6` `FirstWins` (`open col 3`):** **PROVED in `12.56M` nodes / `22.01s`** (`8.75M` TT, `128 MB`) — **69.1× fewer nodes** than Wave 2 Alpha-Beta (`867.3M`)!
     - **`9×4` `SecondWins`:** **PROVED in `19.48M` nodes / `43.02s`** (`12.94M` TT, `128 MB`) — **10.3× fewer nodes** than `fast_ab.rs` (`199.7M`) and **54.2× fewer** than Wave 1 Genoa (`1.056B`)!
     - **`8×4` `SecondWins`:** **PROVED in `5.45M` nodes / `8.02s`** — **3.9× fewer** than `fast_ab.rs` (`21.1M`) and **18.1× fewer** than Wave 1 Genoa (`98.6M`)!
-    - **`8×7` `FirstWins` (`open col 3`, 56 cells):** `ClaimOdd` cut `100M`-node `pn` by **−33%** (`19,264 → 12,912`), nearly matching pre-`ClaimOdd` Wave 3's `640M`-node `pn = 12,288`.
-  - **Wave 3 16-Core AMD Genoa Spot (`ae39d38`, pre-`ClaimOdd`, `c3d-highmem-16`, 29.3m, ~\$0.145, cumulative ~\$0.86 / \$10.00):**
-    - **`7×6` PROVED `FirstWins` (`open col 3`) in `4.00s`** (`26.36M` nodes @ `6.59M n/s` — **8.75× faster / 32.9× fewer nodes** than Wave 2 Alpha-Beta's `35.0s / 867.3M`).
-    - **`10×4` PROVED `SecondWins` in `63.01s`** (`309.1M` nodes @ `4.91M n/s`, `194.2M` TT — **4.16× faster / 23.4× fewer nodes** than Wave 2 Alpha-Beta's `262.0s / 7.22B`).
-    - **`8×7` (`open col 3`), `9×8` (`open col 4`), and OPEN `10×8` (`open col 4`, 80 cells):** probed `640M` (`pn=12.3k, dn=90.5k` in `109s`), `2.40B` (`tt=1.67B`, `554s`), and **`3.20B` nodes on OPEN `10×8`** (`tt=2.33B` in `64 GB`, `pn=215k < dn=247k`, `973s`, `359.5M` oracle/refute hits).
+    - Exact `Frame` stone-count gating (`count_ones >= h`) + `k_odd == 0` vertical fast-exit boosted wide-board `12×6` throughput **+33%** (`0.18M → 0.24M n/s` locally).
 - **16-Core AMD Genoa Cloud Spot Alpha-Beta Wave 1 & Wave 2 (`PARETO_REPORT.md`, ~104B+ finite nodes on 64 GB `ABTT`, ~\$0.53 finite):**
   - **Wave 2 (`06a6f56`, `+Victor +Multi-Cell Aftereven +Two-Sided Frame`, ~\$0.12, 24.5m):**
     - **`9×4` PROVED `SecondWins` in `16.00s`** (`405.7M` nodes, `25.35M n/s`, `1.23M` `Frame` hits — **2.06× faster** and **2.60× fewer nodes** than Wave 1's `33.0s / 1.056B`).

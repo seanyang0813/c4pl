@@ -1616,6 +1616,9 @@ impl DfpnBigSolver {
         rem: u32,
         check_nu: bool,
     ) -> (bool, bool) {
+        if def_m.count_ones() < self.h {
+            return (false, false);
+        }
         let empty = self.full ^ (def_m | att_m);
         let att_pot = self.full ^ def_m;
         let cross = lines_in(self.h + 1, att_pot)
@@ -1660,6 +1663,9 @@ impl DfpnBigSolver {
         next: Mask,
         rem: u32,
     ) -> bool {
+        if mine.count_ones() < self.h {
+            return false;
+        }
         let empty = self.full ^ (mine | opp);
         let opp_pot = self.full ^ mine;
         let cross = lines_in(self.h + 1, opp_pot)

@@ -166,4 +166,22 @@ Following Wave 1, we paused cloud spend (~\$0.59 / \$10.00 spent total; 0 active
   - **`9×4` `SecondWins`:** `33.01M (50.0s)` → **`19.48M` nodes (`43.02s`, `12.94M` TT)** — **−41.0% nodes** (**54.2× fewer** than Wave 1 Genoa's `1.056B`!).
   - **`8×7` `FirstWins` (`open col 3`, `100M` nodes):** `pn` dropped **−33.0%** (`19,264 → 12,912`, nearly matching pre-`ClaimOdd` Wave 3's `640M`-node `pn = 12,288` at **6.4× fewer nodes**!).
 
+---
+
+## 10. Wave 4 Genoa Spot `ClaimOdd` Milestone: `8×7` PROVED (`0c04d23`, ~\$0.145 / 30 min)
+
+**Hardware:** Single `c3d-highmem-16` Spot VM (`us-central1-a`, 16 AMD Genoa vCPUs + 128 GiB RAM, `29m 57s` wall time, **~\$0.145**, cumulative spend **~\$1.00 / \$10.00**, clean auto-delete).
+
+| Target | Mode | TT Size | Nodes | Wall Time | Throughput | TT Used | `or` / `ref` Hits | Verdict & Highlights |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`7×6`** | `FirstWins` (`open col 3`) | 512 MB (`2^26`) | **15.72M** | **3.00s** | 5.24M n/s | 10.62M | 810k / 746k | **PROVED!!** (**11.7× faster / 55.2× fewer nodes** vs Wave 2 AB; **−40.4%** vs Wave 3) |
+| **`8×7`** | `FirstWins` (`open col 3`) | 16 GB (`2^31`) | **916.7M** | **212.02s (3.5m)** | 4.32M n/s | 650.5M | **50.9M / 48.9M** | **PROVED FirstWins!!** (56 cells — largest finite board proved by `c4pl`!) |
+| **`9×8`** | `FirstWins` (`open col 4`) | 64 GB (`2^33`) | 4.000B | 1185.11s | 3.38M n/s | 2.987B | 244.1M / 220.1M | `BUDGET` (`pn=229.6k > dn=69.2k` — exposed `col 4` as non-winning; `9×8` wins from **`first@3`**!) |
+| **`10×8`** (OPEN) | `FirstWins` (`open col 4`) | 64 GB (`2^33`) | ~1.0B (345s) | 345s (cap) | ~3.0M n/s | 654.2M | — | **`pn=77.4k < dn=90.9k`** (**−27% to −36% lower `pn`** than Wave 3 at matched TT!) |
+
+### Key Takeaways & Post-Wave-4 Local Tuning
+- **Opening-Move Verification (`9×8`):** `df-pn` root polarity (`pn=229.6k` vs `dn=69.2k` on `first@4`) diagnosed a non-winning center opening; checking `strategies/9x8-first-wins.txt` confirmed `9×8` wins from off-center **`first@3`**, and a 37s local A/B immediately showed `first@3` (`pn=7,577 < dn=8,093`) beats `first@4` (`pn=11,440 > dn=8,992`) by **−34% `pn`**. Always run open boards (`10×8`, `11×7`, `12×6`) in full `first` mode (all symmetric openings) rather than hardcoding center.
+- **Exact Fast-Exit Gates:** Adding the mathematically necessary `count_ones >= h` stone-count gate on `Frame` oracles (`dfpn.rs`) and `k_odd == 0 && lines_in(1, att_m | low_all) != 0` early-exit (`victor.rs`) lifted wide-board `12×6` local throughput **+33%** (`0.18M → 0.24M n/s`) with 14/14 soundness tests passing.
+
+
 

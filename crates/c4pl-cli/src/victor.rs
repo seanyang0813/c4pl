@@ -213,8 +213,10 @@ pub fn fast_victor_set_cover_h4(
     if (k_odd & 1) != 0 && def_win == 0 {
         return (false, false);
     }
-
     let stride = h + 1;
+    if k_odd == 0 && lines_in(1, att_m | low_all) != 0 {
+        return (false, false);
+    }
     let mut cols = [ColInfo {
         c: 0,
         land: 0,
