@@ -37,7 +37,7 @@ All runs use identical `Band.lean` base rules (`EF = false, FR = false`) and a m
 | `6-col even` (`SecondWins`) | $K=6, T=0$ / $K=4, T=2$ | 6 | `BUDGET` | ~16s | 2,000,000 | — |
 | `6-col even` (`SecondWins`) | $K=2, T=4$ | 6 | `DISPROVED` | 0.26s | 36,201 | — |
 
-Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ also prove (773 / 1,318 states), while on 7-col full-center-column `FirstWins` (`band-seven-full`) all $T \in \{0, 2, 4\}$ hit the 3M budget (`pn≈1400–1650, dn≈19k–23k`), isolating that middle-row winning lines (`INNER`) are required for `FirstWins` on 7-col full-center-column.
+Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ also prove (773 / 1,318 states). On 7-col full-center-column `FirstWins` (`band-seven-full`), extending the solver with exact middle-boundary wins, `pf1` (`MidEvenShifted → K+2m-2`), and `INNER` horizontal middle wins reaches `pn=5,301, dn=71,446` at `25M` nodes on `7×(6+2m+4)`, isolating turn-taking `TEMPO` and `stuck` threat-blocking as the remaining rules needed to close it.
 
 ## Experimental `+EvenFree + FR=1` (`H_lo = K + 4`) Open-Conjecture Probes (`band-8-attack`)
 
@@ -46,7 +46,9 @@ The experimental Rust solver extends `Band` with even-row free moves (`MidEven -
 - **`8×(2+2m+2)`** (`FR=1`): `DISPROVED` on center `col 3` in 106.3s (`17M` nodes).
 - **`8×(4+2m+2)`** (all even $H \ge 10$): `FR=0` (`pn=39,160, dn=4,775`, 5.80M states) vs `FR=1` (`pn=33,233, dn=8,400`, 5.04M states, 148.7s) — alive across all 4 symmetric openings.
 - **`7×(5+2m+2)`** (all odd $H \ge 11$, open $\ge 15$): `FR=0` (`pn=35,767, dn=5,910`, 6.35M states) vs `FR=1` (`pn=32,762, dn=10,762`, 5.26M states, 121.2s) — alive across all 4 symmetric openings.
-- **16-Core Cloud Spot Pareto Run ([`PARETO_REPORT.md`](PARETO_REPORT.md)):** On a Google Cloud `c3d-standard-16` Spot VM (16 AMD Genoa vCPUs, 62 GiB RAM, `~$0.03` total for 800M nodes), `band-pareto` reached **2.70M nodes/s** (~35–45B nodes/\$1), confirmed `FR=1` strictly Pareto-dominates `FR=0` at `50M` nodes on both open targets (~2× `dn`, -39% to -45% `pn`), and kept `7×(5+2m+2)` alive through **500M nodes / 135.6M unique states** in `3m 38s` (`27.6 GB` RAM pre-pack; subsequently packed to 64-byte cache-line entries via `PackedBandKey`).
+- **Multi-Region Cloud Spot Frontier & Pareto Runs ([`PARETO_REPORT.md`](PARETO_REPORT.md)):**
+  - `c3d-standard-16` (`800M` nodes, `~$0.03`): reached **2.70M nodes/s** (~35–45B nodes/\$1) and confirmed `FR=1` strictly Pareto-dominates `FR=0` (~2× `dn`, -39% to -45% `pn`).
+  - Two parallel `c3d-highmem-16` VMs (`us-central1-a` + `us-east1-b`, `4.18B` nodes in ~15 min, `~$0.15` total) with 64-byte cache-line `PackedBandKey` (cutting RAM 2.5× down to **`82.1 B/state`**): **`7×(3+2m+2)`** definitively **DISPROVED** on all 4 openings in `77.5s` (`183.2M` nodes); **`7×(5+2m+2)`** (open odd $H \ge 15$) and **`8×(4+2m+2)`** (open 8-col even $H \ge 10$) both survived **2.00B nodes each** with zero disproofs (`513M` / `425M` unique states, `66.6 GB` / `33.3 GB` RSS).
 
 ## Repository Layout
 
@@ -57,7 +59,7 @@ The experimental Rust solver extends `Band` with even-row free moves (`MidEven -
 - `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `band-discover`, `band-export-opt`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-8-attack`, `band-pareto`, `dfpn-probe`, `window-probe`)
 - `lean/Connect4/Rules.lean` — Unchanged TCB rules (MIT, upstream `vjeux/slean-connect4`)
 - `lean/LeanC4PL/` — Formal `C4Lang` typechecker, soundness proof, two-ended `Band` calculus, differential tests, certified exports, and `AuditAll.lean`
-- `RECON.md`, `GATE3_REPORT.md`, `PARETO_REPORT.md`, `LICENSE` — Recon notes, Gate 3 report, 800M-node Spot Pareto report, MIT license & upstream attribution
+- `RECON.md`, `GATE3_REPORT.md`, `PARETO_REPORT.md`, `LICENSE` — Recon notes, Gate 3 report, 4.98B-node Spot Pareto & frontier report, MIT license & upstream attribution
 
 ## Verification
 

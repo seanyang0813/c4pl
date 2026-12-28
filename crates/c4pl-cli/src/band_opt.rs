@@ -3485,29 +3485,464 @@ pub fn run_band_pareto(max_threads_arg: usize, sweep_budget: u64, deep_budget: u
 
 /// Controlled comparison of bottom-only (`T = 0`) vs two-ended (`T = 2, 4`) on the
 /// 7-column full-center-column position (`col 3` completely filled alternating First/Second,
-/// First to move, goal: `FirstWins 7 (K + 2*m + T)` for all `m >= 2`).
+/// First to move, goal: `FirstWins 7 (K + 2*m + T)` for all `m >= 2`), WITH exact middle-boundary
+/// `p` disc tracking (`p_sure_lo` at rows `K, K+1, K+2` and `p_sure_top` at `K+2m-3, K+2m-2, K+2m-1`)
+/// plus `INNER` horizontal middle wins!
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct WinBandKey {
+    mine_lo: u128,
+    opp_lo: u128,
+    mine_top: u128,
+    opp_top: u128,
+    shifted: u16,
+    loose: u16,
+    free_used: u16, // columns where `p` spent a middle free move (parity inside middle switched)
+    cols: [ColBand2; 8],
+}
+
+fn mirror_win_key(w: u32, h_lo: u32, t: u32, key: &WinBandKey) -> WinBandKey {
+    let mut cols = [ColBand2::Top(0); 8];
+    let mut sh = 0u16;
+    let mut lo = 0u16;
+    let mut fu = 0u16;
+    for c in 0..w as usize {
+        let mc = (w as usize) - 1 - c;
+        cols[mc] = key.cols[c];
+        if ((key.shifted >> c) & 1) != 0 { sh |= 1u16 << mc; }
+        if ((key.loose >> c) & 1) != 0 { lo |= 1u16 << mc; }
+        if ((key.free_used >> c) & 1) != 0 { fu |= 1u16 << mc; }
+    }
+    WinBandKey {
+        mine_lo: mirror_bits(w, h_lo, key.mine_lo),
+        opp_lo: mirror_bits(w, h_lo, key.opp_lo),
+        mine_top: mirror_bits(w, t + 3, key.mine_top),
+        opp_top: mirror_bits(w, t + 3, key.opp_top),
+        shifted: sh,
+        loose: lo,
+        free_used: fu,
+        cols,
+    }
+}
+
+fn canon_win_key(w: u32, h_lo: u32, t: u32, key: &WinBandKey) -> WinBandKey {
+    let m = mirror_win_key(w, h_lo, t, key);
+    if &m < key { m } else { key.clone() }
+}
+
+struct SevenFullSolver {
+    w: u32,
+    k: u32,
+    h_lo: u32,
+    t: u32,
+    allow_even_free: bool,
+    allow_loose_fr: bool,
+    use_inner: bool,
+    max_nodes: u64,
+    nodes: u64,
+    center_order: [u32; 8],
+    tt_and: FxHashMap<WinBandKey, (u32, u32)>,
+    tt_or: FxHashMap<WinBandKey, (u32, u32)>,
+}
+
+impl SevenFullSolver {
+    fn new(w: u32, k: u32, t: u32, allow_even_free: bool, allow_loose_fr: bool, use_inner: bool, max_nodes: u64) -> Self {
+        let h_lo = if allow_loose_fr { k + 4 } else { k + 3 };
+        let mut ord: Vec<u32> = (0..w).collect();
+        let center2 = w - 1;
+        ord.sort_by_key(|&c| (2 * c).abs_diff(center2));
+        let mut center_order = [0u32; 8];
+        for (i, &c) in ord.iter().enumerate() { center_order[i] = c; }
+        Self {
+            w, k, h_lo, t, allow_even_free, allow_loose_fr, use_inner, max_nodes, nodes: 0, center_order,
+            tt_and: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
+            tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
+        }
+    }
+
+    /// Exact guaranteed `p` discs in bottom view (`0..h_lo-1`), top view (`0..t+2`),
+    /// plus `even_mid_cols` (guaranteed `p` on all even middle rows `K, K+2, ...`) and
+    /// `odd_mid_cols` (guaranteed `p` on all odd middle rows `K+1, K+3, ...`).
+    fn p_sure(&self, st: &WinBandKey) -> (u128, u128, u16, u16) {
+        let mut plo = st.mine_lo;
+        let mut ptop = st.mine_top;
+        let mut even_cols = 0u16;
+        let mut odd_cols = 0u16;
+        if !self.use_inner {
+            return (plo, ptop, 0, 0);
+        }
+        for c in 0..self.w {
+            let ci = c as usize;
+            let has_p_k1 = ((st.mine_lo >> bit(self.h_lo, c, self.k - 1)) & 1) != 0;
+            let has_q_k1 = ((st.opp_lo >> bit(self.h_lo, c, self.k - 1)) & 1) != 0;
+            let is_sh = ((st.shifted >> c) & 1) != 0;
+            let is_lo = ((st.loose >> c) & 1) != 0;
+            let is_fu = ((st.free_used >> c) & 1) != 0;
+            match st.cols[ci] {
+                ColBand2::MidOdd if has_q_k1 && !is_lo => {
+                    // `p` already answered `(c, K)`!
+                    plo |= 1u128 << bit(self.h_lo, c, self.k);
+                }
+                ColBand2::MidUsed if has_q_k1 && !is_lo => {
+                    // `p` answered `(c, K)` before spending a free move higher up.
+                    plo |= 1u128 << bit(self.h_lo, c, self.k);
+                }
+                ColBand2::Top(_) => {
+                    if has_q_k1 && !is_lo {
+                        plo |= 1u128 << bit(self.h_lo, c, self.k);
+                        if !is_fu {
+                            // Uninterrupted MidOdd -> Top(0) (including full center col!):
+                            // `p` has every even middle row `K, K+2, ..., K+2m-2`!
+                            plo |= 1u128 << bit(self.h_lo, c, self.k + 2);
+                            ptop |= 1u128 << bit(self.t + 3, c, 1); // row K+2m-2
+                            even_cols |= 1u16 << c;
+                        } else {
+                            // MidOdd -> MidUsed -> Top(0): `p` answered top of middle `K+2m-1`!
+                            ptop |= 1u128 << bit(self.t + 3, c, 2);
+                        }
+                    } else if has_p_k1 && !is_sh && !is_fu {
+                        // Uninterrupted MidEven -> Top(0):
+                        // `p` has every odd middle row `K+1, K+3, ..., K+2m-1`!
+                        plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
+                        ptop |= 1u128 << bit(self.t + 3, c, 0); // row K+2m-3
+                        ptop |= 1u128 << bit(self.t + 3, c, 2); // row K+2m-1
+                        odd_cols |= 1u16 << c;
+                    } else if has_p_k1 && is_sh && !is_fu {
+                        // MidEvenShifted -> Top(0): `p` spent an even free move and did NOT spend a second free move,
+                        // so `p` owns `K+2m-2` (bit 1 of top view)!
+                        ptop |= 1u128 << bit(self.t + 3, c, 1); // row K+2m-2
+                    } else if has_p_k1 && is_sh && is_fu {
+                        // MidEvenShifted -> MidUsed -> Top(0): `p` answered `K+2m-1`!
+                        ptop |= 1u128 << bit(self.t + 3, c, 2);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (plo, ptop, even_cols, odd_cols)
+    }
+
+    fn all_full(&self, cols: &[ColBand2; 8]) -> bool {
+        (0..self.w as usize).all(|c| cols[c] == ColBand2::Top(self.t as u8))
+    }
+
+    fn eval_and_terminal(&self, key: &WinBandKey) -> Option<(u32, u32)> {
+        let (plo, ptop, _, _) = self.p_sure(key);
+        if four(self.h_lo, plo) || four(self.t + 3, ptop) {
+            return Some((INF, 0)); // `p` already won!
+        }
+        if !quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, key.shifted, key.loose)
+            || !quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
+        {
+            return Some((0, INF)); // `q` threatens win -> disproved
+        }
+        if self.all_full(&key.cols) {
+            return Some((0, INF)); // full board without `p` win -> disproved (win=true)
+        }
+        None
+    }
+
+    fn lookup_and(&self, key: &WinBandKey) -> (u32, u32) {
+        if let Some(v) = self.eval_and_terminal(key) {
+            return v;
+        }
+        let ck = canon_win_key(self.w, self.h_lo, self.t, key);
+        *self.tt_and.get(&ck).unwrap_or(&(1, 1))
+    }
+
+    fn eval_or_terminal(&self, st: &WinBandKey) -> Option<(u32, u32)> {
+        // First check if `p` already won BEFORE `q`'s move (impossible here unless just entered Top/MidOdd)
+        let (plo, ptop, even_cols, odd_cols) = self.p_sure(st);
+        if four(self.h_lo, plo) || four(self.t + 3, ptop) {
+            return Some((0, INF));
+        }
+        if !quiet_lo2(self.w, self.h_lo, self.k, st.mine_lo, st.opp_lo, st.shifted, st.loose)
+            || !quiet_top2(self.w, self.h_lo, self.k, self.t, st.mine_lo, st.opp_lo, st.opp_top, st.shifted)
+        {
+            return Some((INF, 0)); // `q` already broke quietness -> disproved
+        }
+        for d in 0..self.w {
+            let di = d as usize;
+            match st.cols[di] {
+                ColBand2::Low(r) if (r as u32) < self.k => {
+                    if four(self.h_lo, plo | (1u128 << bit(self.h_lo, d, r as u32))) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::Top(tt) if (tt as u32) < self.t => {
+                    if four(self.t + 3, ptop | (1u128 << bit(self.t + 3, d, 3 + tt as u32))) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::MidLoose => {
+                    if self.use_inner && four(self.h_lo, plo | (1u128 << bit(self.h_lo, d, self.k))) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::MidEven if self.allow_even_free && self.use_inner => {
+                    if hit(1, (even_cols | (1u16 << d)) as u128) {
+                        return Some((0, INF)); // INNER horizontal win on even middle row!
+                    }
+                }
+                ColBand2::MidOdd if self.use_inner => {
+                    if hit(1, (odd_cols | (1u16 << d)) as u128) {
+                        return Some((0, INF)); // INNER horizontal win on odd middle row!
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.all_full(&st.cols) {
+            return Some((INF, 0));
+        }
+        None
+    }
+
+    fn lookup_or(&self, st: &WinBandKey) -> (u32, u32) {
+        if let Some(v) = self.eval_or_terminal(st) {
+            return v;
+        }
+        *self.tt_or.get(st).unwrap_or(&(1, 1))
+    }
+
+    fn gen_def_replies(&self, st: &WinBandKey) -> Vec<(WinBandKey, Option<WinBandKey>)> {
+        let mut out = Vec::with_capacity(self.w as usize + 4);
+        let mut all_loose_cols = st.loose;
+        for c in 0..self.w {
+            if st.cols[c as usize] == ColBand2::MidLoose {
+                all_loose_cols |= 1u16 << c;
+            }
+        }
+        let mut ef_out = Vec::new();
+        for &d in &self.center_order[..self.w as usize] {
+            let di = d as usize;
+            match st.cols[di] {
+                ColBand2::Low(r) if (r as u32) < self.k => {
+                    let ml = st.mine_lo | (1u128 << bit(self.h_lo, d, r as u32));
+                    let mut cols2 = st.cols;
+                    cols2[di] = if (r as u32) + 1 < self.k { ColBand2::Low(r + 1) } else { ColBand2::MidEven };
+                    out.push((WinBandKey { mine_lo: ml, loose: all_loose_cols, cols: cols2, ..st.clone() }, None));
+                }
+                ColBand2::Top(tt) if (tt as u32) < self.t => {
+                    let mt = st.mine_top | (1u128 << bit(self.t + 3, d, 3 + tt as u32));
+                    let mut cols2 = st.cols;
+                    cols2[di] = ColBand2::Top(tt + 1);
+                    out.push((WinBandKey { mine_top: mt, loose: all_loose_cols, cols: cols2, ..st.clone() }, None));
+                }
+                ColBand2::MidLoose => {
+                    let mut cols2 = st.cols;
+                    cols2[di] = ColBand2::MidOdd;
+                    let loose2 = all_loose_cols & !(1u16 << d);
+                    out.push((WinBandKey { loose: loose2, cols: cols2, ..st.clone() }, None));
+                }
+                ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                    let mut cols_stay = st.cols;
+                    cols_stay[di] = ColBand2::MidUsed;
+                    let mut cols_exit = st.cols;
+                    cols_exit[di] = ColBand2::Top(0);
+                    let fu2 = st.free_used | (1u16 << d);
+                    out.push((
+                        WinBandKey { loose: all_loose_cols, free_used: fu2, cols: cols_exit, ..st.clone() },
+                        Some(WinBandKey { loose: all_loose_cols, free_used: fu2, cols: cols_stay, ..st.clone() }),
+                    ));
+                }
+                ColBand2::MidEven if self.allow_even_free => {
+                    let mut cols2 = st.cols;
+                    cols2[di] = ColBand2::MidEvenShifted;
+                    ef_out.push((
+                        WinBandKey {
+                            shifted: st.shifted | (1u16 << d),
+                            loose: all_loose_cols,
+                            cols: cols2,
+                            ..st.clone()
+                        },
+                        None,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        out.extend(ef_out);
+        out
+    }
+
+    fn mid_or(&mut self, st: &WinBandKey, th_phi: u32, th_delta: u32) {
+        let (p0, d0) = self.lookup_or(st);
+        if p0 >= th_phi || d0 >= th_delta || self.nodes >= self.max_nodes { return; }
+        self.nodes += 1;
+        let raw = self.gen_def_replies(st);
+        let mut replies: Vec<(WinBandKey, Option<WinBandKey>)> = Vec::with_capacity(raw.len());
+        for (k1, k2_opt) in raw {
+            let t1 = self.eval_and_terminal(&k1);
+            if t1 == Some((0, INF)) { continue; }
+            if let Some(k2) = k2_opt {
+                let t2 = self.eval_and_terminal(&k2);
+                if t2 == Some((0, INF)) { continue; }
+                match (t1, t2) {
+                    (Some((INF, 0)), Some((INF, 0))) => { self.tt_or.insert(st.clone(), (0, INF)); return; }
+                    (Some((INF, 0)), None) => replies.push((canon_win_key(self.w, self.h_lo, self.t, &k2), None)),
+                    (None, Some((INF, 0))) => replies.push((canon_win_key(self.w, self.h_lo, self.t, &k1), None)),
+                    (None, None) => replies.push((canon_win_key(self.w, self.h_lo, self.t, &k1), Some(canon_win_key(self.w, self.h_lo, self.t, &k2)))),
+                    _ => unreachable!(),
+                }
+            } else {
+                if t1 == Some((INF, 0)) { self.tt_or.insert(st.clone(), (0, INF)); return; }
+                replies.push((canon_win_key(self.w, self.h_lo, self.t, &k1), None));
+            }
+        }
+        if replies.is_empty() {
+            self.tt_or.insert(st.clone(), (INF, 0));
+            return;
+        }
+        loop {
+            if self.nodes >= self.max_nodes { return; }
+            let mut min_pn = INF;
+            let mut min2_pn = INF;
+            let mut sum_dn: u64 = 0;
+            let mut best_i = 0usize;
+            let mut best_dn = 0u32;
+            for (i, (ck1, ck2_opt)) in replies.iter().enumerate() {
+                let (dn1, pn1) = *self.tt_and.get(ck1).unwrap_or(&(1, 1));
+                let (cpn, cdn) = if let Some(ck2) = ck2_opt {
+                    let (dn2, pn2) = *self.tt_and.get(ck2).unwrap_or(&(1, 1));
+                    ((pn1 as u64 + pn2 as u64).min(INF as u64) as u32, dn1.min(dn2))
+                } else { (pn1, dn1) };
+                sum_dn = (sum_dn + cdn as u64).min(INF as u64);
+                if cpn < min_pn { min2_pn = min_pn; min_pn = cpn; best_i = i; best_dn = cdn; }
+                else if cpn < min2_pn { min2_pn = cpn; }
+            }
+            let cur_phi = min_pn;
+            let cur_delta = sum_dn as u32;
+            self.tt_or.insert(st.clone(), (cur_phi, cur_delta));
+            if cur_phi >= th_phi || cur_delta >= th_delta { return; }
+            let c_th_dn = (th_delta as u64 + best_dn as u64 - sum_dn).min(INF as u64) as u32;
+            let base_pn = min2_pn.max(cur_phi);
+            let c_th_pn = th_phi.min(base_pn.saturating_add((base_pn / 4).max(1)));
+            let (ck1, ck2_opt) = replies[best_i].clone();
+            if let Some(ck2) = ck2_opt {
+                let (dn1, pn1) = *self.tt_and.get(&ck1).unwrap_or(&(1, 1));
+                let (dn2, pn2) = *self.tt_and.get(&ck2).unwrap_or(&(1, 1));
+                let pick1 = if pn1 == 0 { false } else if pn2 == 0 { true } else { dn1 <= dn2 };
+                if pick1 {
+                    self.mid_and(&ck1, c_th_dn.max(dn1.saturating_add(1)).min(INF), c_th_pn.saturating_sub(pn2).max(pn1.saturating_add(1)).min(INF));
+                } else {
+                    self.mid_and(&ck2, c_th_dn.max(dn2.saturating_add(1)).min(INF), c_th_pn.saturating_sub(pn1).max(pn2.saturating_add(1)).min(INF));
+                }
+            } else {
+                self.mid_and(&ck1, c_th_dn, c_th_pn);
+            }
+        }
+    }
+
+    fn mid_and(&mut self, key: &WinBandKey, th_phi: u32, th_delta: u32) {
+        let (p0, d0) = self.lookup_and(key);
+        if p0 >= th_phi || d0 >= th_delta || self.nodes >= self.max_nodes { return; }
+        self.nodes += 1;
+        let ck = canon_win_key(self.w, self.h_lo, self.t, key);
+        enum Br { Or(WinBandKey), And(WinBandKey) }
+        let mut branches = Vec::with_capacity(self.w as usize);
+        for c in 0..self.w {
+            let ci = c as usize;
+            let cand = match ck.cols[ci] {
+                ColBand2::Top(tt) if (tt as u32) < self.t => {
+                    let ot = ck.opp_top | (1u128 << bit(self.t + 3, c, 3 + tt as u32));
+                    let mut cols1 = ck.cols; cols1[ci] = ColBand2::Top(tt + 1);
+                    Some(Br::Or(WinBandKey { opp_top: ot, cols: cols1, ..ck.clone() }))
+                }
+                ColBand2::Low(r) if (r as u32) + 1 < self.k => {
+                    let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
+                    let mut cols1 = ck.cols; cols1[ci] = ColBand2::Low(r + 1);
+                    Some(Br::Or(WinBandKey { opp_lo: ol, cols: cols1, ..ck.clone() }))
+                }
+                ColBand2::Low(r) if (r as u32) + 1 == self.k => {
+                    let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
+                    let mut cols1 = ck.cols;
+                    if self.allow_loose_fr {
+                        cols1[ci] = ColBand2::MidLoose;
+                        Some(Br::Or(WinBandKey { opp_lo: ol, cols: cols1, ..ck.clone() }))
+                    } else {
+                        cols1[ci] = ColBand2::MidOdd;
+                        Some(Br::And(WinBandKey { opp_lo: ol, cols: cols1, ..ck.clone() }))
+                    }
+                }
+                ColBand2::MidLoose => {
+                    let mut cols1 = ck.cols; cols1[ci] = ColBand2::MidUsed;
+                    Some(Br::And(WinBandKey { cols: cols1, ..ck.clone() }))
+                }
+                ColBand2::MidEven | ColBand2::MidUsed => {
+                    let mut cols1 = ck.cols; cols1[ci] = ColBand2::Top(0);
+                    Some(Br::And(WinBandKey { cols: cols1, ..ck.clone() }))
+                }
+                ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                    let mut cols1 = ck.cols; cols1[ci] = ColBand2::Top(0);
+                    Some(Br::Or(WinBandKey { cols: cols1, ..ck.clone() }))
+                }
+                _ => None,
+            };
+            if let Some(br) = cand {
+                match br {
+                    Br::Or(st) => match self.eval_or_terminal(&st) {
+                        Some((INF, 0)) => { self.tt_and.insert(ck, (0, INF)); return; }
+                        Some((0, INF)) => {}
+                        None => branches.push(Br::Or(st)),
+                        _ => unreachable!(),
+                    },
+                    Br::And(k2) => match self.eval_and_terminal(&k2) {
+                        Some((0, INF)) => { self.tt_and.insert(ck, (0, INF)); return; }
+                        Some((INF, 0)) => {}
+                        None => branches.push(Br::And(canon_win_key(self.w, self.h_lo, self.t, &k2))),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+        }
+        if branches.is_empty() {
+            self.tt_and.insert(ck, (INF, 0));
+            return;
+        }
+        loop {
+            if self.nodes >= self.max_nodes { return; }
+            let mut min_dn = INF;
+            let mut min2_dn = INF;
+            let mut sum_pn: u64 = 0;
+            let mut best_i = 0usize;
+            let mut best_pn = 0u32;
+            for (i, br) in branches.iter().enumerate() {
+                let (cpn, cdn) = match br {
+                    Br::Or(st) => *self.tt_or.get(st).unwrap_or(&(1, 1)),
+                    Br::And(ck2) => { let (dn, pn) = *self.tt_and.get(ck2).unwrap_or(&(1, 1)); (pn, dn) }
+                };
+                sum_pn = (sum_pn + cpn as u64).min(INF as u64);
+                if cdn < min_dn { min2_dn = min_dn; min_dn = cdn; best_i = i; best_pn = cpn; }
+                else if cdn < min2_dn { min2_dn = cdn; }
+            }
+            let cur_phi = min_dn;
+            let cur_delta = sum_pn as u32;
+            self.tt_and.insert(ck.clone(), (cur_phi, cur_delta));
+            if cur_phi >= th_phi || cur_delta >= th_delta { return; }
+            let c_th_pn = (th_delta as u64 + best_pn as u64 - sum_pn).min(INF as u64) as u32;
+            let base_dn = min2_dn.max(cur_phi);
+            let c_th_dn = th_phi.min(base_dn.saturating_add((base_dn / 4).max(1)));
+            match &branches[best_i] {
+                Br::Or(st) => { let s2 = st.clone(); self.mid_or(&s2, c_th_pn, c_th_dn); }
+                Br::And(ck2) => { let k2 = ck2.clone(); self.mid_and(&k2, c_th_dn, c_th_pn); }
+            }
+        }
+    }
+}
+
 pub fn run_band_seven_full_experiment() {
-    println!("=== CONTROLLED EXPERIMENT: 7-col FULL CENTER COLUMN (FirstWins, bottom-only T=0 vs two-ended T>0) ===");
-    let configs: &[(u32, u32, bool, bool, u64)] = &[
-        // (K, T, allow_even_free, allow_loose_fr, budget)
-        (6, 0, false, false, 3_000_000),
-        (6, 0, true,  false, 3_000_000),
-        (8, 0, false, false, 3_000_000),
-        (8, 0, true,  false, 3_000_000),
-        (4, 2, false, false, 3_000_000),
-        (4, 2, true,  false, 3_000_000),
-        (4, 4, false, false, 3_000_000),
-        (4, 4, true,  false, 3_000_000),
-        (6, 2, false, false, 3_000_000),
-        (6, 2, true,  false, 3_000_000),
-        (6, 4, false, false, 3_000_000),
-        (6, 4, true,  false, 3_000_000),
+    println!("=== CONTROLLED EXPERIMENT: 7-col FULL CENTER COLUMN (FirstWins, +BoundaryWins +INNER) ===");
+    let configs: &[(u32, u32, bool, bool, bool, u64)] = &[
+        // (K, T, ef, fr, use_inner, budget)
+        (6, 0, true,  true,  true,  15_000_000),
+        (6, 2, true,  true,  true,  15_000_000),
+        (6, 4, true,  true,  true,  25_000_000),
     ];
 
-    for &(k, t, ef, fr, budget) in configs {
+    for &(k, t, ef, fr, inner, budget) in configs {
         let w = 7u32;
         let t0 = Instant::now();
-        let mut s = BandDfpnSolver::new(w, k, t, true, ef, fr, budget);
+        let mut s = SevenFullSolver::new(w, k, t, ef, fr, inner, budget);
         let mut mine_lo = 0u128;
         let mut opp_lo = 0u128;
         for r in 0..k {
@@ -3531,13 +3966,14 @@ pub fn run_band_seven_full_experiment() {
             cols[c] = ColBand2::Low(0);
         }
         cols[3] = ColBand2::Top(t as u8);
-        let st0 = AfterOppKey {
+        let st0 = WinBandKey {
             mine_lo,
             opp_lo,
             mine_top,
             opp_top,
             shifted: 0,
             loose: 0,
+            free_used: 0,
             cols,
         };
         s.mid_or(&st0, INF, INF);
@@ -3550,8 +3986,8 @@ pub fn run_band_seven_full_experiment() {
             "BUDGET"
         };
         println!(
-            "  7x({}+2m+{}) exact_rows={:<2} EF={:<5} FR={:<5} | {:9} | {:6.2}s | nodes={:<8} | and={:<7} | pn={:<8} dn={:<8}",
-            k, t, k + t, ef, fr, status, t0.elapsed().as_secs_f64(), s.nodes, s.tt_and.len(), pn, dn
+            "  7x({}+2m+{}) exact={:<2} EF={:<5} FR={:<5} INNER={:<5} | {:9} | {:6.2}s | nodes={:<7} | and={:<7} | pn={:<8} dn={:<8}",
+            k, t, k + t, ef, fr, inner, status, t0.elapsed().as_secs_f64(), s.nodes, s.tt_and.len(), pn, dn
         );
     }
 }
