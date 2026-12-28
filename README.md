@@ -23,10 +23,11 @@ Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v
 - **Controlled `NoPL` vs `+C4PL` Alpha-Beta A/B (`ab-bench` / `ab-frontier`, 4 threads, identical 8B `ABTT`):**
   - **`7×4` Exact Draw:** `49.5M → 3.24M` nodes (**15.3× fewer nodes**), `15.4M → 1.14M` TT entries (**13.4× less RAM**), `13.73s → 2.00s` (**6.9× faster**).
   - **`6×5` Exact Draw:** `36.6M → 4.27M` nodes (**8.6× fewer nodes**), `14.0M → 1.43M` TT entries (**9.8× less RAM**), `8.78s → 2.00s` (**4.4× faster**).
-  - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL` **PROVED `SecondWins`** in **`8.01s`** (`27.3M` nodes, `3.40M n/s`, `1.26M` PL leaf hits) and extracted a `C4Lang`-typechecked `DagTree` proof end-to-end.
+  - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL +Frame` **PROVED `SecondWins`** in **`6.01s`** (`21.9M` nodes, `3.65M n/s`, `40.1k` `Frame` hits) and compressed extracted Lean `DagTree` proofs by **−61.4%** (`299.9k → 115.9k` entries).
+  - **`9×4` `SecondWins` (Dynamic `Frame` Decomposition + Cross-Subgame TT Transfer):** dropped from `1.056B` nodes / `417.5M` TT slots (`be06fab` Wave 1) to **`218.8M` nodes / `33.5M` TT slots** (**4.83× fewer nodes, 12.4× less RAM**, `620.3k` `Frame` hits, solved in `55.0s` on 4 devbox cores).
 - **16-Core AMD Genoa Cloud Spot Wave 1 (`PARETO_REPORT.md`, 72B+ nodes on 64 GB `ABTT`, ~\$0.41 combined):**
   - Sustained **`29.3M–35.6M` nodes/sec** (~400B nodes/\$1 on Spot), proving **`8×4` `SecondWins` in `4.00s`** (`98.6M` nodes) and **`9×4` `SecondWins` in `33.00s`** (`1.056B` nodes, `32.0M n/s`, `44.4M` PL hits).
-  - Pushed two open finite frontier boards through **72.0 BILLION nodes** (`14×4`: `32B` nodes / `8.29B` TT slots / `1.30B` PL hits in `18.2m`; `10×8`: `40B` nodes / `8.15B` TT slots / `1.82B` PL hits in `21.4m`), directly surfacing the AND-node-only Lazy-SMP & `rem == 3` zugzwang fixes.
+  - Pushed two open finite frontier boards through **72.0 BILLION nodes** (`14×4`: `32B` nodes / `8.29B` TT slots / `1.30B` PL hits in `18.2m`; `10×8`: `40B` nodes / `8.15B` TT slots / `1.82B` PL hits in `21.4m`), directly surfacing the AND-node-only Lazy-SMP, `rem == 3` zugzwang, and Dynamic `Frame` decomposition upgrades.
 - **Compact Certified `7×6` Proof (`LeanC4PL/Exports/B7x6CompactCert.lean`):** Compresses `FirstWins 7 6` from **2,562** raw DAG entries to **1,512** verified DAG entries (**−41.0%** smaller Lean proof).
 - **Automated Midgame Rule Discovery (`GATE3_REPORT.md`, `LeanC4PL/Exports/DiscoveredRules.lean`):** Across 600 sampled midgame positions from 6 corpora (`7x6`, `8x7`, `8x8`, `10x4`, `6x5`, `7x4`):
   - Reconstructed 3-col baseline (20k nodes, 300 states): **239 / 600** (39.8%) settled.
@@ -63,11 +64,11 @@ Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ al
 
 ## Experimental `+EvenFree + FR=1` (`H_lo = K + 4`) Open-Conjecture Probes (`band-8-attack`)
 
-The experimental Rust solver extends `Band` with even-row free moves (`MidEven -> MidEvenShifted`), `FR=1` (`MidLoose`, fixed with `H_lo = K + 4` to catch diagonals reaching row $K+3$), and universal parity-free `TopQuietAll`, verified by exhaustive concrete-board adversary replay on `4x8`, `4x10`, `4x9`, `4x11`, `5x8`, `5x10`, and `6x8` (`band-verify-fr1`, 14/14 checks passed). On 4 cores (`20M` nodes):
+The experimental Rust solver extends `Band` with even-row free moves (`MidEven -> MidEvenShifted`), `FR=1` (`MidLoose`, fixed with `H_lo = K + 4`), `FullClaimEvenNu` / `FullQuietAllNu` (firing directly from `Low(r)` and `MidLoose`), and zero-extra-RAM `p_sure` boundary/`INNER` win detection, verified by exhaustive concrete-board adversary replay on `4x8`, `4x10`, `4x9`, `4x11`, `5x8`, `5x10`, and `6x8` (`band-verify-fr1`, 14/14 checks passed). On 4 cores (`20M` nodes):
 
 - **`8×(2+2m+2)`** (`FR=1`): `DISPROVED` on center `col 3` in 106.3s (`17M` nodes).
-- **`8×(4+2m+2)`** (all even $H \ge 10$): `FR=0` (`pn=39,160, dn=4,775`, 5.80M states) vs `FR=1` (`pn=33,233, dn=8,400`, 5.04M states, 148.7s) — alive across all 4 symmetric openings.
-- **`7×(5+2m+2)`** (all odd $H \ge 11$, open $\ge 15$): `FR=0` (`pn=35,767, dn=5,910`, 6.35M states) vs `FR=1` (`pn=32,762, dn=10,762`, 5.26M states, 121.2s) — alive across all 4 symmetric openings.
+- **`8×(4+2m+2)`** (all even $H \ge 10$): `FR=1` baseline (`pn=33,233, 148.7s`) → **`+FullCE +FullQA +p_sure`**: **`pn=29,878` (−10.1%), `109.6s` (+36% faster, `97.7 B/state`)**, with center `col 3` reaching `dn=4,506` at 20M nodes (stronger than the pre-upgrade `2.00B`-node `c3 dn=3,454`!).
+- **`7×(5+2m+2)`** (all odd $H \ge 11$, open $\ge 15$): `FR=1` baseline (`pn=32,762, 121.2s`) → **`+FullCE +FullQA +p_sure`**: **`pn=29,267` (−10.7%), `95.6s` (+27% faster, `94.2 B/state`)** — alive across all 4 symmetric openings.
 - **Multi-Region Cloud Spot Frontier & Pareto Runs ([`PARETO_REPORT.md`](PARETO_REPORT.md)):**
   - `c3d-standard-16` (`800M` nodes, `~$0.03`): reached **2.70M nodes/s** (~35–45B nodes/\$1) and confirmed `FR=1` strictly Pareto-dominates `FR=0` (~2× `dn`, -39% to -45% `pn`).
   - Two parallel `c3d-highmem-16` VMs (`us-central1-a` + `us-east1-b`, `4.18B` nodes in ~15 min, `~$0.15` total) with 64-byte cache-line `PackedBandKey` (cutting RAM 2.5× down to **`82.1 B/state`**): **`7×(3+2m+2)`** definitively **DISPROVED** on all 4 openings in `77.5s` (`183.2M` nodes); **`7×(5+2m+2)`** (open odd $H \ge 15$) and **`8×(4+2m+2)`** (open 8-col even $H \ge 10$) both survived **2.00B nodes each** with zero disproofs (`513M` / `425M` unique states, `66.6 GB` / `33.3 GB` RSS).

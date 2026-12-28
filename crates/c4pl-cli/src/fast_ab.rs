@@ -169,9 +169,16 @@ pub struct FastABWorker {
     odd_rows_mask: Mask,
     even_rows_mask: Mask,
     col_masks: [Mask; 32],
+    prefix_masks: [Mask; 33],
+    prefix_sentinel_masks: [Mask; 33],
+    bridge_masks: [Mask; 33],
     mir_bit: [Mask; 128],
     center_order: [u32; 32],
+    scope_hash: u128,
+    scope_cells: u32,
+    sent_mask: Mask,
     use_pl_oracles: bool,
+    use_frame: bool,
     tt: Arc<ABTT>,
     stop: Arc<AtomicBool>,
     tid: u32,
@@ -179,6 +186,7 @@ pub struct FastABWorker {
     pub max_nodes: u64,
     pub mu_hits: u64,
     pub nu_hits: u64,
+    pub frame_hits: u64,
     pub aborted: bool,
 }
 
@@ -199,11 +207,26 @@ impl FastABWorker {
             h,
             w * (h + 1)
         );
+        let stride = h + 1;
+        let col_all_bits = (1u128 << stride) - 1;
         let mut col_masks = [0u128; 32];
+        let mut prefix_masks = [0u128; 33];
+        let mut prefix_sentinel_masks = [0u128; 33];
         for c in 0..w {
             col_masks[c as usize] = column(h, h, c);
+            prefix_masks[(c + 1) as usize] = prefix_masks[c as usize] | col_masks[c as usize];
+            prefix_sentinel_masks[(c + 1) as usize] =
+                prefix_sentinel_masks[c as usize] | (col_all_bits << (c * stride));
         }
-        let stride = h + 1;
+        let mut bridge_masks = [0u128; 33];
+        for s in 1..w {
+            let mut bm = 0u128;
+            let lo = s.saturating_sub(3);
+            for c in lo..s {
+                bm |= col_masks[c as usize];
+            }
+            bridge_masks[s as usize] = bm;
+        }
         let mut mir_bit = [0u128; 128];
         for c in 0..w {
             let mc = w - 1 - c;
@@ -232,6 +255,7 @@ impl FastABWorker {
         for (i, &c) in cols_vec.iter().enumerate() {
             center_order[i] = c;
         }
+        let full_sent = prefix_sentinel_masks[w as usize];
         Self {
             w,
             h,
@@ -241,9 +265,16 @@ impl FastABWorker {
             odd_rows_mask,
             even_rows_mask,
             col_masks,
+            prefix_masks,
+            prefix_sentinel_masks,
+            bridge_masks,
             mir_bit,
             center_order,
+            scope_hash: 0,
+            scope_cells: w * h,
+            sent_mask: full_sent,
             use_pl_oracles,
+            use_frame: use_pl_oracles,
             tt,
             stop,
             tid,
@@ -251,6 +282,7 @@ impl FastABWorker {
             max_nodes,
             mu_hits: 0,
             nu_hits: 0,
+            frame_hits: 0,
             aborted: false,
         }
     }
@@ -377,14 +409,20 @@ impl FastABWorker {
             return 0; // `opp` cannot possibly form 4-in-a-row -> score >= 0 >= beta
         }
 
-        // 5. O(1) Transposition Table lookup using incremental mirrored masks!
+        // 5. O(1) Transposition Table lookup (incremental mirror on full board; scope-hashed on Frame sub-boards!)
         let orig_alpha = alpha;
         let orig_beta = beta;
-        let k1 = cur.wrapping_add(next);
-        let k2 = cur_m.wrapping_add(next_m);
-        let is_sym = k1 == k2;
-        let mirrored = k2 < k1;
-        let key = if mirrored { k2 } else { k1 };
+        let (key, mirrored, is_sym) = if self.scope_hash == 0 {
+            let k1 = cur.wrapping_add(next);
+            let k2 = cur_m.wrapping_add(next_m);
+            if k2 < k1 {
+                (k2, true, false)
+            } else {
+                (k1, false, k1 == k2)
+            }
+        } else {
+            ((cur.wrapping_add(next)) ^ self.scope_hash, false, false)
+        };
 
         let mut tt_best_col: u32 = 31;
         if let Some((bound, val, bcol)) = self.tt.get(key) {
@@ -417,7 +455,7 @@ impl FastABWorker {
         }
 
         // 6. Unified single-pass sound C4Lang PL Leaf Oracles (`opp` = Defender, `cur` = Attacker!)
-        if self.use_pl_oracles && self.h >= 4 && rem <= self.w * self.h - 4 {
+        if self.use_pl_oracles && self.h >= 4 && rem <= self.scope_cells.saturating_sub(4) {
             let (mu_hit, nu_hit) = fast_c4lang_mu_nu_oracle_h4(
                 self.h,
                 self.full,
@@ -438,6 +476,29 @@ impl FastABWorker {
             if alpha >= 0 && nu_hit {
                 self.nu_hits += 1;
                 self.tt.store(key, BOUND_UPPER, 0, 31, rem);
+                return 0;
+            }
+        }
+
+        // 6b. Dynamic Compositional `Frame` Splitting (C4Lang `Frame` rule!):
+        // When `rem` is even (>= 10) and NO potential `cur` 4-in-a-row crosses cut `s`,
+        // decouple `L` (0..s) and `R` (s..w) with independent memoized sub-game solves!
+        if self.use_frame && (rem & 1) == 0 && rem >= 10 {
+            if let Some(fval) = self.try_frame_split(cur, opp, next, rem, alpha) {
+                if self.aborted {
+                    return 0;
+                }
+                self.frame_hits += 1;
+                if fval == -1 {
+                    self.tt.store(key, BOUND_EXACT, -1, 31, rem);
+                    return -1;
+                }
+                if alpha >= 0 && fval == 0 {
+                    self.tt.store(key, BOUND_UPPER, 0, 31, rem);
+                    return 0;
+                }
+            }
+            if self.aborted {
                 return 0;
             }
         }
@@ -494,7 +555,7 @@ impl FastABWorker {
             self.even_rows_mask
         };
         let half_w = (self.w + 1) / 2;
-        let ply = (self.w * self.h).saturating_sub(rem);
+        let ply = self.scope_cells.saturating_sub(rem);
         let is_and_node = beta <= 0; // trying to refute ALL children (vs OR-node needing ONE winning child)
         let mut moves = [(0i32, 0u32, 0u128); 32];
         let mut nm = 0usize;
@@ -622,6 +683,143 @@ impl FastABWorker {
         self.tt.store(key, store_bound, best_val, store_col, rem);
         best_val
     }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_subgame(
+        &mut self,
+        sub_full: Mask,
+        sub_sent: Mask,
+        cur: Mask,
+        opp: Mask,
+        next: Mask,
+        sub_rem: u32,
+        a: i8,
+        b: i8,
+    ) -> i8 {
+        let saved_full = self.full;
+        let saved_top = self.top_row;
+        let saved_go = self.go_mask;
+        let saved_hash = self.scope_hash;
+        let saved_cells = self.scope_cells;
+        let saved_sent = self.sent_mask;
+
+        self.full = sub_full;
+        self.top_row = saved_top & sub_full;
+        self.go_mask = saved_go & sub_full;
+        self.scope_hash = sub_full.wrapping_mul(0x9E37_79B9_7F4A_7C15_D6E8_FEB8_6659_FD93) | 1;
+        self.scope_cells = sub_full.count_ones();
+        self.sent_mask = sub_sent;
+
+        let sc = self.negamax(
+            cur & sub_full,
+            opp & sub_full,
+            next & sub_sent,
+            0,
+            0,
+            0,
+            sub_rem,
+            a,
+            b,
+        );
+
+        self.full = saved_full;
+        self.top_row = saved_top;
+        self.go_mask = saved_go;
+        self.scope_hash = saved_hash;
+        self.scope_cells = saved_cells;
+        self.sent_mask = saved_sent;
+        sc
+    }
+
+    /// Sound Dynamic `Frame` Decomposition (`C4Lang` `Frame` rule):
+    /// Splits `self.full` into left (`0..s`) and right (`s..w`) when:
+    /// 1) NO potential 4-in-a-row of Attacker (`cur`) crosses cut `s` (`(cross & bridge_masks[s]) == 0`), AND
+    /// 2) Both halves have even empty counts `rem_l >= 2`, `rem_r >= 2` (so Defender maintains turn parity independently on each half!).
+    /// Returns `Some(-1)` if Defender (`opp`) wins one half and draws/wins the other;
+    /// returns `Some(0)` if `alpha >= 0` and Defender draws both halves.
+    fn try_frame_split(
+        &mut self,
+        cur: Mask,
+        opp: Mask,
+        next: Mask,
+        rem: u32,
+        alpha: i8,
+    ) -> Option<i8> {
+        let empty = self.full ^ (cur | opp);
+        let att_pot = self.full ^ opp;
+        let cross = lines_in(self.h + 1, att_pot)
+            | lines_in(self.h + 2, att_pot)
+            | lines_in(self.h, att_pot);
+
+        let mut best_s = 0u32;
+        let mut best_max = u32::MAX;
+        let mut best_l_full = 0u128;
+        let mut best_l_sent = 0u128;
+        let mut best_rem_l = 0u32;
+
+        for s in 1..self.w {
+            if (cross & self.bridge_masks[s as usize]) != 0 {
+                continue;
+            }
+            let mask_l = self.full & self.prefix_masks[s as usize];
+            let mask_r = self.full ^ mask_l;
+            if mask_l == 0 || mask_r == 0 {
+                continue;
+            }
+            let rem_l = (empty & mask_l).count_ones();
+            let rem_r = rem - rem_l;
+            if rem_l < 2 || rem_r < 2 || (rem_l & 1) != 0 {
+                continue;
+            }
+            let m = rem_l.max(rem_r);
+            if m < best_max {
+                best_max = m;
+                best_s = s;
+                best_l_full = mask_l;
+                best_l_sent = self.sent_mask & self.prefix_sentinel_masks[s as usize];
+                best_rem_l = rem_l;
+            }
+        }
+        if best_s == 0 {
+            return None;
+        }
+        let r_full = self.full ^ best_l_full;
+        let r_sent = self.sent_mask ^ best_l_sent;
+        let rem_r = rem - best_rem_l;
+
+        let ((sm_f, sm_s, sm_rem), (bg_f, bg_s, bg_rem)) = if best_rem_l <= rem_r {
+            ((best_l_full, best_l_sent, best_rem_l), (r_full, r_sent, rem_r))
+        } else {
+            ((r_full, r_sent, rem_r), (best_l_full, best_l_sent, best_rem_l))
+        };
+
+        let sc_sm = self.eval_subgame(sm_f, sm_s, cur, opp, next, sm_rem, -1, 1);
+        if self.aborted || sc_sm > 0 {
+            return None;
+        }
+        if sc_sm == -1 {
+            // Defender already wins smaller half -> only needs Draw (<= 0) on larger half!
+            let sc_bg = self.eval_subgame(bg_f, bg_s, cur, opp, next, bg_rem, 0, 1);
+            if !self.aborted && sc_bg <= 0 {
+                return Some(-1);
+            }
+            return None;
+        }
+        // `sc_sm == 0` (Defender draws smaller half)
+        if alpha >= 0 {
+            let sc_bg = self.eval_subgame(bg_f, bg_s, cur, opp, next, bg_rem, 0, 1);
+            if !self.aborted && sc_bg <= 0 {
+                return Some(0);
+            }
+        } else {
+            let sc_bg = self.eval_subgame(bg_f, bg_s, cur, opp, next, bg_rem, -1, 0);
+            if !self.aborted && sc_bg == -1 {
+                return Some(-1);
+            }
+        }
+        None
+    }
 }
 
 /// Run Lazy-SMP Zero-Window Alpha-Beta to test a specific goal:
@@ -637,7 +835,7 @@ pub fn solve_ab_parallel(
     threads: u32,
     max_nodes_per_thread: u64,
     verbose: bool,
-) -> (Option<i8>, u64, u64, u64, Arc<ABTT>, f64) {
+) -> (Option<i8>, u64, u64, u64, u64, Arc<ABTT>, f64) {
     let n_threads = if threads == 0 {
         std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4)
     } else {
@@ -660,6 +858,7 @@ pub fn solve_ab_parallel(
     let tot_nodes = Arc::new(AtomicU64::new(0));
     let tot_mu = Arc::new(AtomicU64::new(0));
     let tot_nu = Arc::new(AtomicU64::new(0));
+    let tot_frame = Arc::new(AtomicU64::new(0));
     let answer = Arc::new(AtomicU64::new(0)); // 0=none, 1=-1, 2=0, 3=+1
     let t0 = Instant::now();
 
@@ -696,6 +895,7 @@ pub fn solve_ab_parallel(
                 let tn = Arc::clone(&tot_nodes);
                 let tmu = Arc::clone(&tot_mu);
                 let tnu = Arc::clone(&tot_nu);
+                let tfr = Arc::clone(&tot_frame);
                 let ans = Arc::clone(&answer);
                 wsc.spawn(move || {
                     let mut worker = FastABWorker::new(
@@ -716,6 +916,7 @@ pub fn solve_ab_parallel(
                     tn.fetch_add(worker.nodes, Ordering::Relaxed);
                     tmu.fetch_add(worker.mu_hits, Ordering::Relaxed);
                     tnu.fetch_add(worker.nu_hits, Ordering::Relaxed);
+                    tfr.fetch_add(worker.frame_hits, Ordering::Relaxed);
                 });
             }
         });
@@ -730,12 +931,13 @@ pub fn solve_ab_parallel(
         tot_nodes.load(Ordering::Relaxed),
         tot_mu.load(Ordering::Relaxed),
         tot_nu.load(Ordering::Relaxed),
+        tot_frame.load(Ordering::Relaxed),
         tt,
         dt,
     )
 }
 
-/// Controlled A/B benchmark: Plain Alpha-Beta vs PL-Guided Alpha-Beta on `7x4`, `6x5`, `8x4`, `9x4`, `7x6`!
+/// Controlled A/B benchmark: Plain Alpha-Beta vs PL-Guided Alpha-Beta (+Frame) on `7x4`, `6x5`, `8x4`, `9x4`, `7x6`!
 pub fn run_ab_bench() {
     let threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
     println!("=== PL-GUIDED LAZY-SMP ALPHA-BETA BENCHMARK ({} threads, 8B ABTT) ===", threads);
@@ -748,7 +950,7 @@ pub fn run_ab_bench() {
     ];
     for &(w, h, mode, tt_bits, budget, label) in cases {
         for &(use_pl, tag) in &[(false, "NoPL"), (true, "+C4PL")] {
-            let (res, nodes, mu, nu, tt, dt) =
+            let (res, nodes, mu, nu, fr, tt, dt) =
                 solve_ab_parallel(w, h, mode, use_pl, tt_bits, threads, budget, false);
             let st = match (mode, res) {
                 ("first", Some(1)) => "FIRST_WINS!",
@@ -762,7 +964,7 @@ pub fn run_ab_bench() {
                 _ => "DONE",
             };
             println!(
-                "{:28} [{:5}] | {:12} | nodes={:<10} ({:5.2}M n/s) | tt={:<8} | mu={:<7} nu={:<7} | {:6.2}s",
+                "{:28} [{:5}] | {:12} | nodes={:<10} ({:5.2}M n/s) | tt={:<8} | mu={:<7} nu={:<7} fr={:<6} | {:6.2}s",
                 label,
                 tag,
                 st,
@@ -771,6 +973,7 @@ pub fn run_ab_bench() {
                 tt.approx_entries(),
                 mu,
                 nu,
+                fr,
                 dt
             );
         }
@@ -1032,7 +1235,7 @@ pub fn run_ab_frontier(
         threads,
         budget_per_thread
     );
-    let (res, nodes, mu, nu, tt, dt) =
+    let (res, nodes, mu, nu, fr, tt, dt) =
         solve_ab_parallel(w, h, mode, true, tt_bits, threads, budget_per_thread, true);
     let st = match (mode, res) {
         ("first", Some(1)) => "PROVED FirstWins!!",
@@ -1045,7 +1248,7 @@ pub fn run_ab_frontier(
         _ => "BUDGET",
     };
     println!(
-        "RESULT {}x{} {}: {} | nodes={} ({:.2}M n/s) | tt={} | mu={} nu={} | {:.2}s",
+        "RESULT {}x{} {}: {} | nodes={} ({:.2}M n/s) | tt={} | mu={} nu={} fr={} | {:.2}s",
         w,
         h,
         mode,
@@ -1055,6 +1258,7 @@ pub fn run_ab_frontier(
         tt.approx_entries(),
         mu,
         nu,
+        fr,
         dt
     );
     if let Some(path) = out_lean {

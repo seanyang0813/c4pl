@@ -299,17 +299,80 @@ impl BandDfpnSolver {
         (0..self.w as usize).all(|c| cols[c] == ColBand2::Top(self.t as u8))
     }
 
-    /// Sound `TopClaimEven` leaf oracle for `win = false` (`T` even):
-    /// If every column has even remaining height above `K` (only `MidEven`, `MidUsed`, or `Top(even)`)
-    /// and `quiet_top2` holds even if Opponent gets EVERY even-offset top cell (`Top(0), Top(2), ...`),
-    /// then answering directly on top in every column guarantees Defender NEVER loses all the way to the ceiling!
+    /// Exact guaranteed `p` discs in bottom view (`0..h_lo-1`), top view (`0..t+2`), and full-middle `odd_cols`,
+    /// requiring ZERO extra state bits!
+    fn p_sure_basic(
+        &self,
+        mine_lo: u128,
+        opp_lo: u128,
+        mine_top: u128,
+        shifted: u16,
+        loose: u16,
+        cols: &[ColBand2; 8],
+    ) -> (u128, u128, u16) {
+        let mut plo = mine_lo;
+        let mut ptop = mine_top;
+        let mut odd_cols = 0u16;
+        for c in 0..self.w {
+            let ci = c as usize;
+            let has_p_k1 = ((mine_lo >> bit(self.h_lo, c, self.k - 1)) & 1) != 0;
+            let has_q_k1 = ((opp_lo >> bit(self.h_lo, c, self.k - 1)) & 1) != 0;
+            let is_sh = ((shifted >> c) & 1) != 0;
+            let is_lo = ((loose >> c) & 1) != 0;
+            match cols[ci] {
+                ColBand2::MidOdd | ColBand2::MidUsed if has_q_k1 && !is_lo => {
+                    plo |= 1u128 << bit(self.h_lo, c, self.k);
+                }
+                ColBand2::Top(_) => {
+                    if has_q_k1 && !is_lo {
+                        plo |= 1u128 << bit(self.h_lo, c, self.k);
+                    } else if has_p_k1 && !is_sh {
+                        // Uninterrupted MidEven -> Top(0): `p` owns EVERY odd middle row `K+1, K+3, ..., K+2m-1`!
+                        plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
+                        if self.k + 3 < self.h_lo {
+                            plo |= 1u128 << bit(self.h_lo, c, self.k + 3);
+                        }
+                        ptop |= 1u128 << bit(self.t + 3, c, 0); // row K+2m-3
+                        ptop |= 1u128 << bit(self.t + 3, c, 2); // row K+2m-1
+                        odd_cols |= 1u16 << c;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (plo, ptop, odd_cols)
+    }
+
+    /// Sound `TopClaimEven` / `FullClaimEven` leaf oracle for `win = false` (`T` even):
+    /// When `allow_even_free` is enabled, also fires directly from `Low(r)` columns with even remaining height `k - r`!
     fn fast_top_claim_even_nu(&self, key: &BandKey2) -> bool {
         if self.win || (self.t & 1) != 0 {
             return false;
         }
+        let mut mine_lo_all = key.mine_lo;
+        let mut opp_lo_all = key.opp_lo;
         let mut opp_top_all = key.opp_top;
+        let mut touched_low = false;
         for c in 0..self.w {
             match key.cols[c as usize] {
+                ColBand2::Low(r) if self.allow_even_free => {
+                    let ru = r as u32;
+                    if ((self.k - ru) & 1) != 0 {
+                        return false;
+                    }
+                    touched_low = true;
+                    let mut rr = ru;
+                    while rr < self.k {
+                        opp_lo_all |= 1u128 << bit(self.h_lo, c, rr);
+                        mine_lo_all |= 1u128 << bit(self.h_lo, c, rr + 1);
+                        rr += 2;
+                    }
+                    let mut tr = 0u32;
+                    while tr < self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + tr);
+                        tr += 2;
+                    }
+                }
                 ColBand2::MidEven | ColBand2::MidUsed => {
                     let mut r = 0u32;
                     while r < self.t {
@@ -331,23 +394,58 @@ impl BandDfpnSolver {
                 _ => return false,
             }
         }
-        quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, key.shifted)
+        if touched_low
+            && !quiet_lo2(self.w, self.h_lo, self.k, mine_lo_all, opp_lo_all, key.shifted, key.loose)
+        {
+            return false;
+        }
+        quiet_top2(self.w, self.h_lo, self.k, self.t, mine_lo_all, opp_lo_all, opp_top_all, key.shifted)
     }
 
-    /// Universal parity-free `TopQuietAll` leaf oracle for `win = false` (works on BOTH even AND odd boards!):
-    /// If every column has height >= K (no `Low`, no `MidLoose`) and `quiet_lo2` + `quiet_top2` hold even
-    /// with ALL columns allowed to be shifted (`shifted_all`) and Opponent given EVERY remaining top cell,
-    /// then answering on top whenever possible (and playing any remaining col when a column tops out)
-    /// guarantees Defender NEVER loses at any height `K + 2m + T` (`m >= 2`).
+    /// Universal parity-free `TopQuietAll` / `FullQuietAll` leaf oracle for `win = false`!
+    /// When `allow_even_free` is enabled, also fires from `Low(r)` and `MidLoose` if Opponent cannot form
+    /// any 4-in-a-row even when handed EVERY remaining empty cell across `Low`, `Mid`, and `Top`!
     fn fast_top_quiet_all_nu(&self, key: &BandKey2) -> bool {
         if self.win {
             return false;
         }
+        let mut opp_lo_all = key.opp_lo;
         let mut opp_top_all = key.opp_top;
+        let mut mid_fill_lo = 0u128;
+        let mut touched_low = false;
         for c in 0..self.w {
             match key.cols[c as usize] {
-                ColBand2::Low(_) | ColBand2::MidLoose => return false,
+                ColBand2::Low(r) => {
+                    if !self.allow_even_free {
+                        return false;
+                    }
+                    touched_low = true;
+                    for rr in (r as u32)..self.k {
+                        opp_lo_all |= 1u128 << bit(self.h_lo, c, rr);
+                    }
+                    for rr in self.k..self.h_lo {
+                        mid_fill_lo |= 1u128 << bit(self.h_lo, c, rr);
+                    }
+                    for r in 0..self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                    }
+                }
+                ColBand2::MidLoose => {
+                    if !self.allow_even_free {
+                        return false;
+                    }
+                    touched_low = true;
+                    for rr in self.k..self.h_lo {
+                        mid_fill_lo |= 1u128 << bit(self.h_lo, c, rr);
+                    }
+                    for r in 0..self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                    }
+                }
                 ColBand2::MidEven | ColBand2::MidEvenShifted | ColBand2::MidOdd | ColBand2::MidUsed => {
+                    for rr in self.k..self.h_lo {
+                        mid_fill_lo |= 1u128 << bit(self.h_lo, c, rr);
+                    }
                     for r in 0..self.t {
                         opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
                     }
@@ -360,8 +458,15 @@ impl BandDfpnSolver {
             }
         }
         let shifted_all = (1u16 << self.w) - 1;
-        quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, shifted_all, key.loose)
-            && quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, shifted_all)
+        if touched_low {
+            if four(self.h_lo, opp_lo_all | mid_fill_lo) {
+                return false;
+            }
+            quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, opp_lo_all, opp_top_all, shifted_all)
+        } else {
+            quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, shifted_all, key.loose)
+                && quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, shifted_all)
+        }
     }
 
     fn eval_and_terminal(&self, key: &BandKey2) -> Option<(u32, u32)> {
@@ -369,6 +474,12 @@ impl BandDfpnSolver {
             || !quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
         {
             return Some((0, INF));
+        }
+        if self.allow_even_free {
+            let (plo, ptop, _) = self.p_sure_basic(key.mine_lo, key.opp_lo, key.mine_top, key.shifted, key.loose, &key.cols);
+            if four(self.h_lo, plo) || four(self.t + 3, ptop) {
+                return Some((INF, 0));
+            }
         }
         if self.all_full(&key.cols) {
             return Some(if self.win { (0, INF) } else { (INF, 0) });
@@ -393,17 +504,35 @@ impl BandDfpnSolver {
         {
             return Some((INF, 0));
         }
+        let (plo, ptop, odd_cols) = if self.allow_even_free {
+            self.p_sure_basic(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols)
+        } else {
+            (st.mine_lo, st.mine_top, 0u16)
+        };
+        if self.allow_even_free && (four(self.h_lo, plo) || four(self.t + 3, ptop)) {
+            return Some((0, INF));
+        }
         for d in 0..self.w as usize {
             match st.cols[d] {
                 ColBand2::Low(r) if (r as u32) < self.k => {
-                    let ml = st.mine_lo | (1u128 << bit(self.h_lo, d as u32, r as u32));
+                    let ml = plo | (1u128 << bit(self.h_lo, d as u32, r as u32));
                     if four(self.h_lo, ml) {
                         return Some((0, INF));
                     }
                 }
                 ColBand2::Top(tt) if (tt as u32) < self.t => {
-                    let mt = st.mine_top | (1u128 << bit(self.t + 3, d as u32, 3 + tt as u32));
+                    let mt = ptop | (1u128 << bit(self.t + 3, d as u32, 3 + tt as u32));
                     if four(self.t + 3, mt) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::MidLoose if self.allow_even_free => {
+                    if four(self.h_lo, plo | (1u128 << bit(self.h_lo, d as u32, self.k))) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::MidOdd if self.allow_even_free => {
+                    if hit(1, (odd_cols | (1u16 << d)) as u128) {
                         return Some((0, INF));
                     }
                 }
@@ -1982,15 +2111,19 @@ fn pick_proved_band2_reply(
     let h_lo = solver.h_lo;
     let t = solver.t;
 
-    // 1. Immediate win in Low or Top
+    // 1. Immediate win in Low, Top, MidLoose (`row K`), or MidOdd (`INNER`) using exact `p_sure_basic`
+    let (plo, ptop, odd_cols) = if solver.allow_even_free {
+        solver.p_sure_basic(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols)
+    } else {
+        (st.mine_lo, st.mine_top, 0u16)
+    };
     for d in 0..w {
         let di = d as usize;
         match st.cols[di] {
             ColBand2::Low(r) if (r as u32) < k => {
-                let ml = st.mine_lo | (1u128 << bit(h_lo, d, r as u32));
-                if four(h_lo, ml) {
+                if four(h_lo, plo | (1u128 << bit(h_lo, d, r as u32))) {
                     return Ok(Some((d, BandKey2 {
-                        mine_lo: ml,
+                        mine_lo: st.mine_lo | (1u128 << bit(h_lo, d, r as u32)),
                         opp_lo: st.opp_lo,
                         mine_top: st.mine_top,
                         opp_top: st.opp_top,
@@ -2001,12 +2134,37 @@ fn pick_proved_band2_reply(
                 }
             }
             ColBand2::Top(tt) if (tt as u32) < t => {
-                let mt = st.mine_top | (1u128 << bit(t + 3, d, 3 + tt as u32));
-                if four(t + 3, mt) {
+                if four(t + 3, ptop | (1u128 << bit(t + 3, d, 3 + tt as u32))) {
                     return Ok(Some((d, BandKey2 {
                         mine_lo: st.mine_lo,
                         opp_lo: st.opp_lo,
-                        mine_top: mt,
+                        mine_top: st.mine_top | (1u128 << bit(t + 3, d, 3 + tt as u32)),
+                        opp_top: st.opp_top,
+                        shifted: st.shifted,
+                        loose: st.loose,
+                        cols: st.cols,
+                    }, false, false)));
+                }
+            }
+            ColBand2::MidLoose if solver.allow_even_free => {
+                if four(h_lo, plo | (1u128 << bit(h_lo, d, k))) {
+                    return Ok(Some((d, BandKey2 {
+                        mine_lo: st.mine_lo,
+                        opp_lo: st.opp_lo,
+                        mine_top: st.mine_top,
+                        opp_top: st.opp_top,
+                        shifted: st.shifted,
+                        loose: st.loose,
+                        cols: st.cols,
+                    }, false, false)));
+                }
+            }
+            ColBand2::MidOdd if solver.allow_even_free => {
+                if hit(1, (odd_cols | (1u16 << d)) as u128) {
+                    return Ok(Some((d, BandKey2 {
+                        mine_lo: st.mine_lo,
+                        opp_lo: st.opp_lo,
+                        mine_top: st.mine_top,
                         opp_top: st.opp_top,
                         shifted: st.shifted,
                         loose: st.loose,
@@ -2656,13 +2814,75 @@ impl<'a> SharedBandWorker<'a> {
         (0..self.w as usize).all(|c| cols[c] == ColBand2::Top(self.t as u8))
     }
 
+    fn p_sure_basic(
+        &self,
+        mine_lo: u128,
+        opp_lo: u128,
+        mine_top: u128,
+        shifted: u16,
+        loose: u16,
+        cols: &[ColBand2; 8],
+    ) -> (u128, u128, u16) {
+        let mut plo = mine_lo;
+        let mut ptop = mine_top;
+        let mut odd_cols = 0u16;
+        for c in 0..self.w {
+            let ci = c as usize;
+            let has_p_k1 = ((mine_lo >> bit(self.h_lo, c, self.k - 1)) & 1) != 0;
+            let has_q_k1 = ((opp_lo >> bit(self.h_lo, c, self.k - 1)) & 1) != 0;
+            let is_sh = ((shifted >> c) & 1) != 0;
+            let is_lo = ((loose >> c) & 1) != 0;
+            match cols[ci] {
+                ColBand2::MidOdd | ColBand2::MidUsed if has_q_k1 && !is_lo => {
+                    plo |= 1u128 << bit(self.h_lo, c, self.k);
+                }
+                ColBand2::Top(_) => {
+                    if has_q_k1 && !is_lo {
+                        plo |= 1u128 << bit(self.h_lo, c, self.k);
+                    } else if has_p_k1 && !is_sh {
+                        plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
+                        if self.k + 3 < self.h_lo {
+                            plo |= 1u128 << bit(self.h_lo, c, self.k + 3);
+                        }
+                        ptop |= 1u128 << bit(self.t + 3, c, 0);
+                        ptop |= 1u128 << bit(self.t + 3, c, 2);
+                        odd_cols |= 1u16 << c;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (plo, ptop, odd_cols)
+    }
+
     fn fast_top_claim_even_nu(&self, key: &BandKey2) -> bool {
         if self.win || (self.t & 1) != 0 {
             return false;
         }
+        let mut mine_lo_all = key.mine_lo;
+        let mut opp_lo_all = key.opp_lo;
         let mut opp_top_all = key.opp_top;
+        let mut touched_low = false;
         for c in 0..self.w {
             match key.cols[c as usize] {
+                ColBand2::Low(r) if self.allow_even_free => {
+                    let ru = r as u32;
+                    if ((self.k - ru) & 1) != 0 {
+                        return false;
+                    }
+                    touched_low = true;
+                    let mut rr = ru;
+                    while rr < self.k {
+                        opp_lo_all |= 1u128 << bit(self.h_lo, c, rr);
+                        mine_lo_all |= 1u128 << bit(self.h_lo, c, rr + 1);
+                        rr += 2;
+                    }
+                    let mut tr = 0u32;
+                    while tr < self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + tr);
+                        tr += 2;
+                    }
+                }
                 ColBand2::MidEven | ColBand2::MidUsed => {
                     let mut r = 0u32;
                     while r < self.t {
@@ -2684,18 +2904,55 @@ impl<'a> SharedBandWorker<'a> {
                 _ => return false,
             }
         }
-        quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, key.shifted)
+        if touched_low
+            && !quiet_lo2(self.w, self.h_lo, self.k, mine_lo_all, opp_lo_all, key.shifted, key.loose)
+        {
+            return false;
+        }
+        quiet_top2(self.w, self.h_lo, self.k, self.t, mine_lo_all, opp_lo_all, opp_top_all, key.shifted)
     }
 
     fn fast_top_quiet_all_nu(&self, key: &BandKey2) -> bool {
         if self.win {
             return false;
         }
+        let mut opp_lo_all = key.opp_lo;
         let mut opp_top_all = key.opp_top;
+        let mut mid_fill_lo = 0u128;
+        let mut touched_low = false;
         for c in 0..self.w {
             match key.cols[c as usize] {
-                ColBand2::Low(_) | ColBand2::MidLoose => return false,
+                ColBand2::Low(r) => {
+                    if !self.allow_even_free {
+                        return false;
+                    }
+                    touched_low = true;
+                    for rr in (r as u32)..self.k {
+                        opp_lo_all |= 1u128 << bit(self.h_lo, c, rr);
+                    }
+                    for rr in self.k..self.h_lo {
+                        mid_fill_lo |= 1u128 << bit(self.h_lo, c, rr);
+                    }
+                    for r in 0..self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                    }
+                }
+                ColBand2::MidLoose => {
+                    if !self.allow_even_free {
+                        return false;
+                    }
+                    touched_low = true;
+                    for rr in self.k..self.h_lo {
+                        mid_fill_lo |= 1u128 << bit(self.h_lo, c, rr);
+                    }
+                    for r in 0..self.t {
+                        opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
+                    }
+                }
                 ColBand2::MidEven | ColBand2::MidEvenShifted | ColBand2::MidOdd | ColBand2::MidUsed => {
+                    for rr in self.k..self.h_lo {
+                        mid_fill_lo |= 1u128 << bit(self.h_lo, c, rr);
+                    }
                     for r in 0..self.t {
                         opp_top_all |= 1u128 << bit(self.t + 3, c, 3 + r);
                     }
@@ -2708,8 +2965,15 @@ impl<'a> SharedBandWorker<'a> {
             }
         }
         let shifted_all = (1u16 << self.w) - 1;
-        quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, shifted_all, key.loose)
-            && quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, shifted_all)
+        if touched_low {
+            if four(self.h_lo, opp_lo_all | mid_fill_lo) {
+                return false;
+            }
+            quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, opp_lo_all, opp_top_all, shifted_all)
+        } else {
+            quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, shifted_all, key.loose)
+                && quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, opp_top_all, shifted_all)
+        }
     }
 
     #[inline]
@@ -2718,6 +2982,12 @@ impl<'a> SharedBandWorker<'a> {
             || !quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
         {
             return Some((0, INF));
+        }
+        if self.allow_even_free {
+            let (plo, ptop, _) = self.p_sure_basic(key.mine_lo, key.opp_lo, key.mine_top, key.shifted, key.loose, &key.cols);
+            if four(self.h_lo, plo) || four(self.t + 3, ptop) {
+                return Some((INF, 0));
+            }
         }
         if self.all_full(&key.cols) {
             return Some(if self.win { (0, INF) } else { (INF, 0) });
@@ -2744,17 +3014,35 @@ impl<'a> SharedBandWorker<'a> {
         {
             return Some((INF, 0));
         }
+        let (plo, ptop, odd_cols) = if self.allow_even_free {
+            self.p_sure_basic(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols)
+        } else {
+            (st.mine_lo, st.mine_top, 0u16)
+        };
+        if self.allow_even_free && (four(self.h_lo, plo) || four(self.t + 3, ptop)) {
+            return Some((0, INF));
+        }
         for d in 0..self.w as usize {
             match st.cols[d] {
                 ColBand2::Low(r) if (r as u32) < self.k => {
-                    let ml = st.mine_lo | (1u128 << bit(self.h_lo, d as u32, r as u32));
+                    let ml = plo | (1u128 << bit(self.h_lo, d as u32, r as u32));
                     if four(self.h_lo, ml) {
                         return Some((0, INF));
                     }
                 }
                 ColBand2::Top(tt) if (tt as u32) < self.t => {
-                    let mt = st.mine_top | (1u128 << bit(self.t + 3, d as u32, 3 + tt as u32));
+                    let mt = ptop | (1u128 << bit(self.t + 3, d as u32, 3 + tt as u32));
                     if four(self.t + 3, mt) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::MidLoose if self.allow_even_free => {
+                    if four(self.h_lo, plo | (1u128 << bit(self.h_lo, d as u32, self.k))) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::MidOdd if self.allow_even_free => {
+                    if hit(1, (odd_cols | (1u16 << d)) as u128) {
                         return Some((0, INF));
                     }
                 }
