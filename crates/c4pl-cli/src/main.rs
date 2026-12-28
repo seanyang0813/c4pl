@@ -47,7 +47,14 @@ fn main() {
             let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(2);
             let budget = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(20_000_000);
             let fr1 = args.get(6).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) != 0;
-            band_opt::run_band8_attack(w, k, t, budget, fr1);
+            let threads = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+            band_opt::run_band8_attack(w, k, t, budget, fr1, threads);
+        }
+        "band-pareto" => {
+            let threads = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let sweep = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(50_000_000);
+            let deep = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(500_000_000);
+            band_opt::run_band_pareto(threads, sweep, deep);
         }
         "band-seven-full" => band_opt::run_band_seven_full_experiment(),
         "band-ablation" => band_opt::run_band_ablation(),

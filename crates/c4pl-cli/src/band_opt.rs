@@ -2521,7 +2521,7 @@ pub fn run_band_verify_fr1() {
 // 4-Core Root-Split + Shared 64-Shard TT Cooperative BandDfpnSolver
 // ============================================================================
 
-const SHARDS: usize = 64;
+const SHARDS: usize = 256;
 
 pub struct SharedBandTT {
     shards: Vec<std::sync::Mutex<FxHashMap<BandKey2, (u32, u32)>>>,
@@ -2873,7 +2873,7 @@ impl<'a> SharedBandWorker<'a> {
                 }
                 match (t1, t2) {
                     (Some((INF, 0)), Some((INF, 0))) => {
-                        self.tt_or.insert(st.clone(), (0, INF));
+                        self.mid_or_bounded_insert(st.clone(), (0, INF));
                         return;
                     }
                     (Some((INF, 0)), None) => {
@@ -2895,7 +2895,7 @@ impl<'a> SharedBandWorker<'a> {
                 }
             } else {
                 if t1 == Some((INF, 0)) {
-                    self.tt_or.insert(st.clone(), (0, INF));
+                    self.mid_or_bounded_insert(st.clone(), (0, INF));
                     return;
                 }
                 replies[n_rep] = ActiveRep::Single(canon_key(self.w, self.h_lo, self.t, k1));
@@ -2904,7 +2904,7 @@ impl<'a> SharedBandWorker<'a> {
         }
 
         if n_rep == 0 {
-            self.tt_or.insert(st.clone(), (INF, 0));
+            self.mid_or_bounded_insert(st.clone(), (INF, 0));
             return;
         }
 
@@ -2944,7 +2944,7 @@ impl<'a> SharedBandWorker<'a> {
 
             let cur_phi = min_pn;
             let cur_delta = sum_dn as u32;
-            self.tt_or.insert(st.clone(), (cur_phi, cur_delta));
+            self.mid_or_bounded_insert(st.clone(), (cur_phi, cur_delta));
 
             if cur_phi >= th_phi || cur_delta >= th_delta {
                 return;
@@ -3156,21 +3156,55 @@ impl<'a> SharedBandWorker<'a> {
             }
         }
     }
+    fn mid_or_bounded_insert(&mut self, st: AfterOppKey, val: (u32, u32)) {
+        if self.tt_or.len() >= 250_000 {
+            self.tt_or.clear();
+        }
+        self.tt_or.insert(st, val);
+    }
 }
 
-pub fn run_band8_attack(w: u32, k: u32, t: u32, max_total_nodes: u64, allow_loose_fr: bool) {
+fn read_rss_mb() -> f64 {
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<f64>() {
+                        return kb / 1024.0;
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+pub fn run_band8_attack(
+    w: u32,
+    k: u32,
+    t: u32,
+    max_total_nodes: u64,
+    allow_loose_fr: bool,
+    num_threads: usize,
+) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let threads = if num_threads == 0 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    } else {
+        num_threads
+    };
     let h_lo = if allow_loose_fr { k + 4 } else { k + 3 };
     let half = ((w + 1) / 2) as usize;
     let mode_lbl = if allow_loose_fr { "+EvenFree +FR=1 +TQA" } else { "+EvenFree +TQA (FR=0)" };
     println!(
-        "=== 4-CORE SHARED-TT ROOT-SPLIT ATTACK: {}x({}+2m+{}) {} (H_lo={}, budget={}M nodes) ===",
-        w, k, t, mode_lbl, h_lo, max_total_nodes / 1_000_000
+        "=== {}-CORE SHARED-TT ROOT-SPLIT ATTACK: {}x({}+2m+{}) {} (H_lo={}, budget={}M nodes) ===",
+        threads, w, k, t, mode_lbl, h_lo, max_total_nodes / 1_000_000
     );
     let t0 = Instant::now();
     let tt_and = SharedBandTT::new();
     let total_nodes = AtomicU64::new(0);
     let disproved = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
     let done_flags: Vec<AtomicBool> = (0..half).map(|_| AtomicBool::new(false)).collect();
     let results: Vec<std::sync::Mutex<(u32, u32)>> = (0..half).map(|_| std::sync::Mutex::new((1, 1))).collect();
 
@@ -3200,68 +3234,110 @@ pub fn run_band8_attack(w: u32, k: u32, t: u32, max_total_nodes: u64, allow_loos
     };
 
     std::thread::scope(|sc| {
-        for tid in 0..4usize {
-            let tt_ref = &tt_and;
-            let nodes_ref = &total_nodes;
-            let disp_ref = &disproved;
-            let done_ref = &done_flags;
-            let res_ref = &results;
-            sc.spawn(move || {
-                let mut worker = SharedBandWorker {
-                    w, k, h_lo, t,
-                    win: false,
-                    allow_even_free: true,
-                    allow_loose_fr,
-                    tid,
-                    center_order,
-                    tt_and: tt_ref,
-                    tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
-                    total_nodes: nodes_ref,
-                    max_total_nodes,
-                    local_nodes: 0,
-                };
-                // Primary opening = tid % half, then help any remaining unsolved openings!
-                for pass in 0..half {
-                    let c_idx = (tid + pass) % half;
-                    if done_ref[c_idx].load(Ordering::Relaxed) || disp_ref.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let st0 = make_open_or(c_idx as u32);
-                    worker.mid_or(&st0, INF, INF);
-                    let (pn, dn) = worker.lookup_or(&st0);
-                    *res_ref[c_idx].lock().unwrap() = (pn, dn);
-                    if pn == 0 || dn == 0 {
-                        if !done_ref[c_idx].swap(true, Ordering::Relaxed) {
-                            let label = if pn == 0 { "PROVED!!" } else { "DISPROVED!" };
-                            println!(
-                                "  [t={:6.2}s | tid={}] opening col {}: {} (pn={}, dn={}, total_nodes={}, shared_and={})",
-                                t0.elapsed().as_secs_f64(),
-                                tid,
-                                c_idx,
-                                label,
-                                pn,
-                                dn,
-                                nodes_ref.load(Ordering::Relaxed),
-                                tt_ref.total_len()
-                            );
-                            if dn == 0 {
-                                disp_ref.store(true, Ordering::Relaxed);
+        // Periodic telemetry monitor thread (every 30s)
+        let tt_mon = &tt_and;
+        let nodes_mon = &total_nodes;
+        let fin_mon = &finished;
+        sc.spawn(move || {
+            let mut next_tick = 30.0f64;
+            while !fin_mon.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let el = t0.elapsed().as_secs_f64();
+                if el >= next_tick && !fin_mon.load(Ordering::Relaxed) {
+                    let tn = nodes_mon.load(Ordering::Relaxed);
+                    let st = tt_mon.total_len();
+                    let rss = read_rss_mb();
+                    println!(
+                        "  [heartbeat t={:6.1}s] nodes={:.2}M ({:.0} n/s) | unique_and={} | RSS={:.0} MB",
+                        el, tn as f64 / 1e6, tn as f64 / el.max(1e-6), st, rss
+                    );
+                    next_tick += 30.0;
+                }
+            }
+        });
+
+        std::thread::scope(|wsc| {
+            for tid in 0..threads {
+                let tt_ref = &tt_and;
+                let nodes_ref = &total_nodes;
+                let disp_ref = &disproved;
+                let done_ref = &done_flags;
+                let res_ref = &results;
+                wsc.spawn(move || {
+                    let mut worker = SharedBandWorker {
+                        w, k, h_lo, t,
+                        win: false,
+                        allow_even_free: true,
+                        allow_loose_fr,
+                        tid,
+                        center_order,
+                        tt_and: tt_ref,
+                        tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
+                        total_nodes: nodes_ref,
+                        max_total_nodes,
+                        local_nodes: 0,
+                    };
+                    // Primary opening = tid % half, then help any remaining unsolved openings!
+                    for pass in 0..half {
+                        let c_idx = (tid + pass) % half;
+                        if done_ref[c_idx].load(Ordering::Relaxed) || disp_ref.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let st0 = make_open_or(c_idx as u32);
+                        worker.mid_or(&st0, INF, INF);
+                        let (pn, dn) = worker.lookup_or(&st0);
+                        {
+                            let mut g = res_ref[c_idx].lock().unwrap();
+                            if pn == 0 || dn == 0 || (g.0 != 0 && g.1 != 0 && (dn > g.1 || pn < g.0)) {
+                                *g = (pn, dn);
                             }
                         }
+                        if pn == 0 || dn == 0 {
+                            if !done_ref[c_idx].swap(true, Ordering::Relaxed) {
+                                let label = if pn == 0 { "PROVED!!" } else { "DISPROVED!" };
+                                println!(
+                                    "  [t={:6.2}s | tid={}] opening col {}: {} (pn={}, dn={}, total_nodes={}, shared_and={}, RSS={:.0}MB)",
+                                    t0.elapsed().as_secs_f64(),
+                                    tid,
+                                    c_idx,
+                                    label,
+                                    pn,
+                                    dn,
+                                    nodes_ref.load(Ordering::Relaxed),
+                                    tt_ref.total_len(),
+                                    read_rss_mb()
+                                );
+                                if dn == 0 {
+                                    disp_ref.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        if worker.over_budget() {
+                            break;
+                        }
                     }
-                    if worker.over_budget() {
-                        break;
-                    }
-                }
-            });
-        }
+                });
+            }
+        });
+        finished.store(true, Ordering::Relaxed);
     });
 
     let elapsed = t0.elapsed().as_secs_f64();
     let tn = total_nodes.load(Ordering::Relaxed);
+    let rss = read_rss_mb();
+    let uniq = tt_and.total_len();
     let mut sum_pn: u64 = 0;
     let mut min_dn: u32 = INF;
-    println!("--- Summary ({:.2}s, {} nodes, {:.0} nodes/s, {} unique AND states) ---", elapsed, tn, tn as f64 / elapsed.max(1e-6), tt_and.total_len());
+    println!(
+        "--- Summary ({:.2}s, {} threads, {} nodes, {:.0} nodes/s, {} unique AND states, RSS={:.0} MB, {:.1} B/state) ---",
+        elapsed,
+        threads,
+        tn,
+        tn as f64 / elapsed.max(1e-6),
+        uniq,
+        rss,
+        if uniq > 0 { (rss * 1024.0 * 1024.0) / uniq as f64 } else { 0.0 }
+    );
     for c_idx in 0..half {
         let (pn, dn) = *results[c_idx].lock().unwrap();
         let st = if pn == 0 { "PROVED!!" } else if dn == 0 { "DISPROVED" } else { "BUDGET" };
@@ -3271,6 +3347,35 @@ pub fn run_band8_attack(w: u32, k: u32, t: u32, max_total_nodes: u64, allow_loos
     }
     let overall = if sum_pn == 0 { "ALL PROVED!!" } else if min_dn == 0 { "DISPROVED" } else { "BUDGET" };
     println!("OVERALL {}x({}+2m+{}): {} (root pn={}, dn={})", w, k, t, overall, sum_pn, min_dn);
+}
+
+/// Pareto frontier scaling & abstraction sweep: measures thread scaling (4 -> N cores),
+/// FR=0 vs FR=1 efficiency (nodes/s, unique states, RSS MB, dn/pn), and pushes the best target deep.
+pub fn run_band_pareto(max_threads_arg: usize, sweep_budget: u64, deep_budget: u64) {
+    let max_t = if max_threads_arg == 0 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    } else {
+        max_threads_arg
+    };
+    println!("=== C4PL PARETO FRONTIER BENCHMARK (max_threads={}, sweep={}M, deep={}M) ===", max_t, sweep_budget / 1_000_000, deep_budget / 1_000_000);
+    // 1. Thread-scaling curve on 7x(5+2m+2) FR=1
+    let mut thread_pts: Vec<usize> = vec![4, 8, 16, max_t].into_iter().filter(|&t| t <= max_t).collect();
+    thread_pts.sort();
+    thread_pts.dedup();
+    println!("--- Phase 1: Thread Scaling Curve on 7x(5+2m+2) FR=1 ---");
+    for &nt in &thread_pts {
+        run_band8_attack(7, 5, 2, sweep_budget, true, nt);
+    }
+    // 2. Abstraction Pareto: FR=0 vs FR=1 on both open targets at max_t
+    println!("--- Phase 2: Abstraction Pareto (FR=0 vs FR=1) at {} threads ---", max_t);
+    run_band8_attack(7, 5, 2, sweep_budget, false, max_t);
+    run_band8_attack(8, 4, 2, sweep_budget, false, max_t);
+    run_band8_attack(8, 4, 2, sweep_budget, true, max_t);
+    // 3. Deep attack on highest-signal open target 7x(5+2m+2) FR=1
+    if deep_budget > 0 {
+        println!("--- Phase 3: Deep Attack on 7x(5+2m+2) FR=1 ({}M nodes, {} threads) ---", deep_budget / 1_000_000, max_t);
+        run_band8_attack(7, 5, 2, deep_budget, true, max_t);
+    }
 }
 
 /// Controlled comparison of bottom-only (`T = 0`) vs two-ended (`T = 2, 4`) on the
