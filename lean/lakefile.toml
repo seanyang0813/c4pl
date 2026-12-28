@@ -1,0 +1,10 @@
+name = "c4pl"
+version = "0.1.0"
+defaultTargets = ["Connect4", "LeanC4PL"]
+
+[[lean_lib]]
+name = "Connect4"
+roots = ["Connect4.Rules"]
+
+[[lean_lib]]
+name = "LeanC4PL"

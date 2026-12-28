@@ -1,0 +1,7 @@
+[package]
+name = "c4pl-export"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c4pl-core = { path = "../c4pl-core" }

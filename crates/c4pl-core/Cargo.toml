@@ -1,0 +1,6 @@
+[package]
+name = "c4pl-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

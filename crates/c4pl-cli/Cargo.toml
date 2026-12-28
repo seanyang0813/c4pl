@@ -1,0 +1,10 @@
+[package]
+name = "c4pl-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+c4pl-core = { path = "../c4pl-core" }
+c4pl-oracle = { path = "../c4pl-oracle" }
+c4pl-export = { path = "../c4pl-export" }
+c4pl-miner = { path = "../c4pl-miner" }

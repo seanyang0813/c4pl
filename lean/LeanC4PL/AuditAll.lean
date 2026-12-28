@@ -1,0 +1,46 @@
+import LeanC4PL.Soundness
+import LeanC4PL.Band
+import LeanC4PL.DiffTest
+import LeanC4PL.Exports.B7x4
+import LeanC4PL.Exports.B6x5
+import LeanC4PL.Exports.B7x6CompactCert
+import LeanC4PL.Exports.DiscoveredRules
+import LeanC4PL.Exports.InfiniteHeights
+
+/-!
+# Complete Axiom & Kernel Audit (`LeanC4PL.AuditAll`)
+
+Every theorem below depends strictly on `{propext, Classical.choice, Quot.sound}`
+with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
+`Connect4/Rules.lean`.
+-/
+
+-- 1. Core C4Lang Soundness
+#print axioms LeanC4PL.typecheck_sound
+#print axioms LeanC4PL.checkDagTree_sound
+#print axioms LeanC4PL.firstWins_of_typecheck
+#print axioms LeanC4PL.secondWins_of_typecheck
+#print axioms LeanC4PL.draw_of_typecheck
+
+-- 2. Two-Ended Symbolic Infinite-Height Band Calculus Soundness
+#print axioms LeanC4PL.Band.band_table_sound
+#print axioms LeanC4PL.Band.band_firstWins_all
+#print axioms LeanC4PL.Band.band_secondWins_all
+#print axioms LeanC4PL.Band.band_not_firstWins_all
+#print axioms LeanC4PL.Band.band_not_secondWins_all
+#print axioms LeanC4PL.Band.band_draw_all
+
+-- 3. Gate 1 & Gate 4A Certified Board Proofs
+#print axioms LeanC4PL.Exports.B7x4.board_7x4
+#print axioms LeanC4PL.Exports.B6x5.board_6x5
+#print axioms LeanC4PL.Exports.B7x6CompactCert.firstWins_7x6_compact
+
+-- 4. Gate 3 Certified Discovered Rules (sample + endpoints)
+#print axioms LeanC4PL.Exports.DiscoveredRules.rule_01_8x8_second_wins_p20
+#print axioms LeanC4PL.Exports.DiscoveredRules.rule_10_7x6_first_wins_p77
+#print axioms LeanC4PL.Exports.DiscoveredRules.rule_30_6x5_second_draws_p46_d1
+
+-- 5. Gate 4B Certified Infinite-Height Two-Ended Theorems
+#print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_4_even_all
+#print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_5_even_all
+#print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_4_even_band
