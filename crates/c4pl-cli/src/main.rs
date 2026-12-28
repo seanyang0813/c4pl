@@ -3,6 +3,7 @@ mod band_opt;
 mod dfpn;
 mod difftest;
 mod fast_ab;
+mod victor;
 
 use c4pl_core::bits::*;
 use c4pl_core::syntax::*;
@@ -51,7 +52,8 @@ fn main() {
             let budget = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(20_000_000);
             let fr1 = args.get(6).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) != 0;
             let threads = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
-            band_opt::run_band8_attack(w, k, t, budget, fr1, threads);
+            let win = args.get(8).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            band_opt::run_band8_attack_win(w, k, t, budget, fr1, threads, win);
         }
         "band-pareto" => {
             let threads = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -61,6 +63,7 @@ fn main() {
         }
         "band-seven-full" => band_opt::run_band_seven_full_experiment(),
         "band-ablation" => band_opt::run_band_ablation(),
+        "band-gap-mine" => band_opt::run_band_gap_mine(),
         "band-export-opt" => band_opt::run_band_export_opt(
             args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
         ),

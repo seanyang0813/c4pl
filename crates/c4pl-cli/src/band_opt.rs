@@ -187,6 +187,60 @@ fn quiet_top2(w: u32, h_lo: u32, k: u32, t: u32, mine_lo: u128, opp_lo: u128, op
         && !through(h, n, v)
 }
 
+/// Exact `MidOdd`-parity bottom-zone quietness (discovered via `band-gap-mine`!):
+/// When `q` played `K-1` (`mq`) and `p` answered `K` with NO free move (`!shifted`) and NO `loose`,
+/// `p` owns `K, K+2, K+4, ...` so `q` can ONLY reach `K+1` (`mq << 2`) and `K+3` (`mq << 4`), NOT `K+2` (`mq << 3`)!
+/// Only once `p` spends a free move (`shifted |= 1<<c`) or defers (`loose |= 1<<c`) does `q` gain `K+2` (`mf << 3`).
+fn quiet_lo2_exact(w: u32, h_lo: u32, k: u32, mine_lo: u128, opp_lo: u128, shifted: u16, loose: u16) -> bool {
+    let rm = row_mask_lo(w, h_lo, k);
+    let mp = mine_lo & rm;
+    let mq = opp_lo & rm;
+    let ms = mp & col_row_k1_lo(w, h_lo, k, shifted);
+    let ml = mq & col_row_k1_lo(w, h_lo, k, loose);
+    let mf = mq & col_row_k1_lo(w, h_lo, k, shifted | loose);
+    let loose_k = ml << 1;
+    let mut highs = (mp << 1) | (mp << 3) | (ms << 2) | loose_k | (mq << 2) | (mf << 3);
+    if h_lo >= k + 4 {
+        highs |= (ms << 4) | (mq << 4);
+    }
+    let v = (opp_lo & ((opp_lo << 1) | rows_mask(h_lo, 1, w))) | loose_k;
+    let n = opp_lo | highs;
+    !hit(1, opp_lo | loose_k)
+        && !through(h_lo + 1, n, v)
+        && !through(h_lo + 2, n, v)
+        && !through(h_lo, n, v)
+}
+
+/// Exact `MidOdd`-parity top-zone quietness:
+/// Uninterrupted `MidOdd` columns (`fq` with `!shifted && !loose`) give `p` row `K+2m-2` (`bit 1`),
+/// so `q` ONLY gets `K+2m-3` (`fq`) and `K+2m-1` (`fq << 2`), NOT `fq << 1`!
+fn quiet_top2_exact(
+    w: u32,
+    h_lo: u32,
+    k: u32,
+    t: u32,
+    mine_lo: u128,
+    opp_lo: u128,
+    opp_top: u128,
+    shifted: u16,
+    loose: u16,
+) -> bool {
+    let h = t + 3;
+    let fp = project_row_k1(w, h_lo, k, t, mine_lo);
+    let fq = project_row_k1(w, h_lo, k, t, opp_lo);
+    let fs = fp & project_shifted_top(w, t, shifted);
+    let ff = fq & project_shifted_top(w, t, shifted | loose);
+    let f_odd_top = fq | fs;
+    let f_mid_even_q = fp | fs | ff;
+    let lows_top = (f_mid_even_q << 1) | f_odd_top | (f_odd_top << 2);
+    let v = opp_top & ((opp_top << 1) | (f_odd_top << 3));
+    let n = opp_top | lows_top;
+    !hit(1, opp_top | (f_odd_top << 2))
+        && !through(h + 1, n, v)
+        && !through(h + 2, n, v)
+        && !through(h, n, v)
+}
+
 #[inline]
 fn mirror_bits(w: u32, h: u32, x: u128) -> u128 {
     let col_bits = (1u128 << (h + 1)) - 1;
@@ -299,8 +353,8 @@ impl BandDfpnSolver {
         (0..self.w as usize).all(|c| cols[c] == ColBand2::Top(self.t as u8))
     }
 
-    /// Exact guaranteed `p` discs in bottom view (`0..h_lo-1`), top view (`0..t+2`), and full-middle `odd_cols`,
-    /// requiring ZERO extra state bits!
+    /// Exact guaranteed `p` discs in bottom view (`0..h_lo-1`), top view (`0..t+2`), `even_cols`, and `odd_cols`,
+    /// requiring ZERO extra state bits (reuses disjoint `shifted` bit for `mq` free moves)!
     fn p_sure_basic(
         &self,
         mine_lo: u128,
@@ -309,9 +363,10 @@ impl BandDfpnSolver {
         shifted: u16,
         loose: u16,
         cols: &[ColBand2; 8],
-    ) -> (u128, u128, u16) {
+    ) -> (u128, u128, u16, u16) {
         let mut plo = mine_lo;
         let mut ptop = mine_top;
+        let mut even_cols = 0u16;
         let mut odd_cols = 0u16;
         for c in 0..self.w {
             let ci = c as usize;
@@ -326,6 +381,12 @@ impl BandDfpnSolver {
                 ColBand2::Top(_) => {
                     if has_q_k1 && !is_lo {
                         plo |= 1u128 << bit(self.h_lo, c, self.k);
+                        if !is_sh {
+                            // Uninterrupted MidOdd -> Top(0): `p` owns EVERY even middle row `K, K+2, ..., K+2m-2`!
+                            plo |= 1u128 << bit(self.h_lo, c, self.k + 2);
+                            ptop |= 1u128 << bit(self.t + 3, c, 1); // row K+2m-2
+                            even_cols |= 1u16 << c;
+                        }
                     } else if has_p_k1 && !is_sh {
                         // Uninterrupted MidEven -> Top(0): `p` owns EVERY odd middle row `K+1, K+3, ..., K+2m-1`!
                         plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
@@ -340,7 +401,25 @@ impl BandDfpnSolver {
                 _ => {}
             }
         }
-        (plo, ptop, odd_cols)
+        (plo, ptop, even_cols, odd_cols)
+    }
+
+    #[inline]
+    fn is_quiet_lo(&self, mine_lo: u128, opp_lo: u128, shifted: u16, loose: u16) -> bool {
+        if self.allow_even_free {
+            quiet_lo2_exact(self.w, self.h_lo, self.k, mine_lo, opp_lo, shifted, loose)
+        } else {
+            quiet_lo2(self.w, self.h_lo, self.k, mine_lo, opp_lo, shifted, loose)
+        }
+    }
+
+    #[inline]
+    fn is_quiet_top(&self, mine_lo: u128, opp_lo: u128, opp_top: u128, shifted: u16, loose: u16) -> bool {
+        if self.allow_even_free {
+            quiet_top2_exact(self.w, self.h_lo, self.k, self.t, mine_lo, opp_lo, opp_top, shifted, loose)
+        } else {
+            quiet_top2(self.w, self.h_lo, self.k, self.t, mine_lo, opp_lo, opp_top, shifted)
+        }
     }
 
     /// Sound `TopClaimEven` / `FullClaimEven` leaf oracle for `win = false` (`T` even):
@@ -394,17 +473,13 @@ impl BandDfpnSolver {
                 _ => return false,
             }
         }
-        if touched_low
-            && !quiet_lo2(self.w, self.h_lo, self.k, mine_lo_all, opp_lo_all, key.shifted, key.loose)
-        {
+        if touched_low && !self.is_quiet_lo(mine_lo_all, opp_lo_all, key.shifted, key.loose) {
             return false;
         }
-        quiet_top2(self.w, self.h_lo, self.k, self.t, mine_lo_all, opp_lo_all, opp_top_all, key.shifted)
+        self.is_quiet_top(mine_lo_all, opp_lo_all, opp_top_all, key.shifted, key.loose)
     }
 
     /// Universal parity-free `TopQuietAll` / `FullQuietAll` leaf oracle for `win = false`!
-    /// When `allow_even_free` is enabled, also fires from `Low(r)` and `MidLoose` if Opponent cannot form
-    /// any 4-in-a-row even when handed EVERY remaining empty cell across `Low`, `Mid`, and `Top`!
     fn fast_top_quiet_all_nu(&self, key: &BandKey2) -> bool {
         if self.win {
             return false;
@@ -470,13 +545,13 @@ impl BandDfpnSolver {
     }
 
     fn eval_and_terminal(&self, key: &BandKey2) -> Option<(u32, u32)> {
-        if !quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, key.shifted, key.loose)
-            || !quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
+        if !self.is_quiet_lo(key.mine_lo, key.opp_lo, key.shifted, key.loose)
+            || !self.is_quiet_top(key.mine_lo, key.opp_lo, key.opp_top, key.shifted, key.loose)
         {
             return Some((0, INF));
         }
         if self.allow_even_free {
-            let (plo, ptop, _) = self.p_sure_basic(key.mine_lo, key.opp_lo, key.mine_top, key.shifted, key.loose, &key.cols);
+            let (plo, ptop, _, _) = self.p_sure_basic(key.mine_lo, key.opp_lo, key.mine_top, key.shifted, key.loose, &key.cols);
             if four(self.h_lo, plo) || four(self.t + 3, ptop) {
                 return Some((INF, 0));
             }
@@ -499,15 +574,15 @@ impl BandDfpnSolver {
     }
 
     fn eval_or_terminal(&self, st: &AfterOppKey) -> Option<(u32, u32)> {
-        if !quiet_lo2(self.w, self.h_lo, self.k, st.mine_lo, st.opp_lo, st.shifted, st.loose)
-            || !quiet_top2(self.w, self.h_lo, self.k, self.t, st.mine_lo, st.opp_lo, st.opp_top, st.shifted)
+        if !self.is_quiet_lo(st.mine_lo, st.opp_lo, st.shifted, st.loose)
+            || !self.is_quiet_top(st.mine_lo, st.opp_lo, st.opp_top, st.shifted, st.loose)
         {
             return Some((INF, 0));
         }
-        let (plo, ptop, odd_cols) = if self.allow_even_free {
+        let (plo, ptop, even_cols, odd_cols) = if self.allow_even_free {
             self.p_sure_basic(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols)
         } else {
-            (st.mine_lo, st.mine_top, 0u16)
+            (st.mine_lo, st.mine_top, 0u16, 0u16)
         };
         if self.allow_even_free && (four(self.h_lo, plo) || four(self.t + 3, ptop)) {
             return Some((0, INF));
@@ -528,6 +603,11 @@ impl BandDfpnSolver {
                 }
                 ColBand2::MidLoose if self.allow_even_free => {
                     if four(self.h_lo, plo | (1u128 << bit(self.h_lo, d as u32, self.k))) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::MidEven if self.allow_even_free => {
+                    if hit(1, (even_cols | (1u16 << d)) as u128) {
                         return Some((0, INF));
                     }
                 }
@@ -629,12 +709,13 @@ impl BandDfpnSolver {
                     cols_stay[di] = ColBand2::MidUsed;
                     let mut cols_exit = st.cols;
                     cols_exit[di] = ColBand2::Top(0);
+                    let sh2 = if self.allow_even_free { st.shifted | (1u16 << d) } else { st.shifted };
                     let k_stay = BandKey2 {
                         mine_lo: st.mine_lo,
                         opp_lo: st.opp_lo,
                         mine_top: st.mine_top,
                         opp_top: st.opp_top,
-                        shifted: st.shifted,
+                        shifted: sh2,
                         loose: loose_if_other,
                         cols: cols_stay,
                     };
@@ -643,7 +724,7 @@ impl BandDfpnSolver {
                         opp_lo: st.opp_lo,
                         mine_top: st.mine_top,
                         opp_top: st.opp_top,
-                        shifted: st.shifted,
+                        shifted: sh2,
                         loose: loose_if_other,
                         cols: cols_exit,
                     };
@@ -2111,11 +2192,11 @@ fn pick_proved_band2_reply(
     let h_lo = solver.h_lo;
     let t = solver.t;
 
-    // 1. Immediate win in Low, Top, MidLoose (`row K`), or MidOdd (`INNER`) using exact `p_sure_basic`
-    let (plo, ptop, odd_cols) = if solver.allow_even_free {
+    // 1. Immediate win in Low, Top, MidLoose (`row K`), MidEven/MidOdd (`INNER`) using exact `p_sure_basic`
+    let (plo, ptop, even_cols, odd_cols) = if solver.allow_even_free {
         solver.p_sure_basic(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols)
     } else {
-        (st.mine_lo, st.mine_top, 0u16)
+        (st.mine_lo, st.mine_top, 0u16, 0u16)
     };
     for d in 0..w {
         let di = d as usize;
@@ -2148,6 +2229,19 @@ fn pick_proved_band2_reply(
             }
             ColBand2::MidLoose if solver.allow_even_free => {
                 if four(h_lo, plo | (1u128 << bit(h_lo, d, k))) {
+                    return Ok(Some((d, BandKey2 {
+                        mine_lo: st.mine_lo,
+                        opp_lo: st.opp_lo,
+                        mine_top: st.mine_top,
+                        opp_top: st.opp_top,
+                        shifted: st.shifted,
+                        loose: st.loose,
+                        cols: st.cols,
+                    }, false, false)));
+                }
+            }
+            ColBand2::MidEven if solver.allow_even_free => {
+                if hit(1, (even_cols | (1u16 << d)) as u128) {
                     return Ok(Some((d, BandKey2 {
                         mine_lo: st.mine_lo,
                         opp_lo: st.opp_lo,
@@ -2255,12 +2349,13 @@ fn pick_proved_band2_reply(
                 cols_stay[di] = ColBand2::MidUsed;
                 let mut cols_exit = st.cols;
                 cols_exit[di] = ColBand2::Top(0);
+                let sh2 = if solver.allow_even_free { st.shifted | (1u16 << d) } else { st.shifted };
                 let k_stay = BandKey2 {
                     mine_lo: st.mine_lo,
                     opp_lo: st.opp_lo,
                     mine_top: st.mine_top,
                     opp_top: st.opp_top,
-                    shifted: st.shifted,
+                    shifted: sh2,
                     loose: all_loose_cols,
                     cols: cols_stay,
                 };
@@ -2269,7 +2364,7 @@ fn pick_proved_band2_reply(
                     opp_lo: st.opp_lo,
                     mine_top: st.mine_top,
                     opp_top: st.opp_top,
-                    shifted: st.shifted,
+                    shifted: sh2,
                     loose: all_loose_cols,
                     cols: cols_exit,
                 };
@@ -2822,9 +2917,10 @@ impl<'a> SharedBandWorker<'a> {
         shifted: u16,
         loose: u16,
         cols: &[ColBand2; 8],
-    ) -> (u128, u128, u16) {
+    ) -> (u128, u128, u16, u16) {
         let mut plo = mine_lo;
         let mut ptop = mine_top;
+        let mut even_cols = 0u16;
         let mut odd_cols = 0u16;
         for c in 0..self.w {
             let ci = c as usize;
@@ -2839,6 +2935,11 @@ impl<'a> SharedBandWorker<'a> {
                 ColBand2::Top(_) => {
                     if has_q_k1 && !is_lo {
                         plo |= 1u128 << bit(self.h_lo, c, self.k);
+                        if !is_sh {
+                            plo |= 1u128 << bit(self.h_lo, c, self.k + 2);
+                            ptop |= 1u128 << bit(self.t + 3, c, 1);
+                            even_cols |= 1u16 << c;
+                        }
                     } else if has_p_k1 && !is_sh {
                         plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
                         if self.k + 3 < self.h_lo {
@@ -2852,7 +2953,25 @@ impl<'a> SharedBandWorker<'a> {
                 _ => {}
             }
         }
-        (plo, ptop, odd_cols)
+        (plo, ptop, even_cols, odd_cols)
+    }
+
+    #[inline]
+    fn is_quiet_lo(&self, mine_lo: u128, opp_lo: u128, shifted: u16, loose: u16) -> bool {
+        if self.allow_even_free {
+            quiet_lo2_exact(self.w, self.h_lo, self.k, mine_lo, opp_lo, shifted, loose)
+        } else {
+            quiet_lo2(self.w, self.h_lo, self.k, mine_lo, opp_lo, shifted, loose)
+        }
+    }
+
+    #[inline]
+    fn is_quiet_top(&self, mine_lo: u128, opp_lo: u128, opp_top: u128, shifted: u16, loose: u16) -> bool {
+        if self.allow_even_free {
+            quiet_top2_exact(self.w, self.h_lo, self.k, self.t, mine_lo, opp_lo, opp_top, shifted, loose)
+        } else {
+            quiet_top2(self.w, self.h_lo, self.k, self.t, mine_lo, opp_lo, opp_top, shifted)
+        }
     }
 
     fn fast_top_claim_even_nu(&self, key: &BandKey2) -> bool {
@@ -2904,12 +3023,10 @@ impl<'a> SharedBandWorker<'a> {
                 _ => return false,
             }
         }
-        if touched_low
-            && !quiet_lo2(self.w, self.h_lo, self.k, mine_lo_all, opp_lo_all, key.shifted, key.loose)
-        {
+        if touched_low && !self.is_quiet_lo(mine_lo_all, opp_lo_all, key.shifted, key.loose) {
             return false;
         }
-        quiet_top2(self.w, self.h_lo, self.k, self.t, mine_lo_all, opp_lo_all, opp_top_all, key.shifted)
+        self.is_quiet_top(mine_lo_all, opp_lo_all, opp_top_all, key.shifted, key.loose)
     }
 
     fn fast_top_quiet_all_nu(&self, key: &BandKey2) -> bool {
@@ -2978,13 +3095,13 @@ impl<'a> SharedBandWorker<'a> {
 
     #[inline]
     fn eval_and_terminal(&self, key: &BandKey2) -> Option<(u32, u32)> {
-        if !quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, key.shifted, key.loose)
-            || !quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
+        if !self.is_quiet_lo(key.mine_lo, key.opp_lo, key.shifted, key.loose)
+            || !self.is_quiet_top(key.mine_lo, key.opp_lo, key.opp_top, key.shifted, key.loose)
         {
             return Some((0, INF));
         }
         if self.allow_even_free {
-            let (plo, ptop, _) = self.p_sure_basic(key.mine_lo, key.opp_lo, key.mine_top, key.shifted, key.loose, &key.cols);
+            let (plo, ptop, _, _) = self.p_sure_basic(key.mine_lo, key.opp_lo, key.mine_top, key.shifted, key.loose, &key.cols);
             if four(self.h_lo, plo) || four(self.t + 3, ptop) {
                 return Some((INF, 0));
             }
@@ -3009,15 +3126,15 @@ impl<'a> SharedBandWorker<'a> {
 
     #[inline]
     fn eval_or_terminal(&self, st: &AfterOppKey) -> Option<(u32, u32)> {
-        if !quiet_lo2(self.w, self.h_lo, self.k, st.mine_lo, st.opp_lo, st.shifted, st.loose)
-            || !quiet_top2(self.w, self.h_lo, self.k, self.t, st.mine_lo, st.opp_lo, st.opp_top, st.shifted)
+        if !self.is_quiet_lo(st.mine_lo, st.opp_lo, st.shifted, st.loose)
+            || !self.is_quiet_top(st.mine_lo, st.opp_lo, st.opp_top, st.shifted, st.loose)
         {
             return Some((INF, 0));
         }
-        let (plo, ptop, odd_cols) = if self.allow_even_free {
+        let (plo, ptop, even_cols, odd_cols) = if self.allow_even_free {
             self.p_sure_basic(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols)
         } else {
-            (st.mine_lo, st.mine_top, 0u16)
+            (st.mine_lo, st.mine_top, 0u16, 0u16)
         };
         if self.allow_even_free && (four(self.h_lo, plo) || four(self.t + 3, ptop)) {
             return Some((0, INF));
@@ -3038,6 +3155,11 @@ impl<'a> SharedBandWorker<'a> {
                 }
                 ColBand2::MidLoose if self.allow_even_free => {
                     if four(self.h_lo, plo | (1u128 << bit(self.h_lo, d as u32, self.k))) {
+                        return Some((0, INF));
+                    }
+                }
+                ColBand2::MidEven if self.allow_even_free => {
+                    if hit(1, (even_cols | (1u16 << d)) as u128) {
                         return Some((0, INF));
                     }
                 }
@@ -3128,13 +3250,14 @@ impl<'a> SharedBandWorker<'a> {
                     cols_stay[di] = ColBand2::MidUsed;
                     let mut cols_exit = st.cols;
                     cols_exit[di] = ColBand2::Top(0);
+                    let sh2 = if self.allow_even_free { st.shifted | (1u16 << d) } else { st.shifted };
                     out[n] = (
                         BandKey2 {
                             mine_lo: st.mine_lo,
                             opp_lo: st.opp_lo,
                             mine_top: st.mine_top,
                             opp_top: st.opp_top,
-                            shifted: st.shifted,
+                            shifted: sh2,
                             loose: all_loose_cols,
                             cols: cols_exit,
                         },
@@ -3143,7 +3266,7 @@ impl<'a> SharedBandWorker<'a> {
                             opp_lo: st.opp_lo,
                             mine_top: st.mine_top,
                             opp_top: st.opp_top,
-                            shifted: st.shifted,
+                            shifted: sh2,
                             loose: all_loose_cols,
                             cols: cols_stay,
                         }),
@@ -3551,6 +3674,18 @@ pub fn run_band8_attack(
     allow_loose_fr: bool,
     num_threads: usize,
 ) {
+    run_band8_attack_win(w, k, t, max_total_nodes, allow_loose_fr, num_threads, false);
+}
+
+pub fn run_band8_attack_win(
+    w: u32,
+    k: u32,
+    t: u32,
+    max_total_nodes: u64,
+    allow_loose_fr: bool,
+    num_threads: usize,
+    win: bool,
+) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let threads = if num_threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
@@ -3560,9 +3695,10 @@ pub fn run_band8_attack(
     let h_lo = if allow_loose_fr { k + 4 } else { k + 3 };
     let half = ((w + 1) / 2) as usize;
     let mode_lbl = if allow_loose_fr { "+EvenFree +FR=1 +TQA" } else { "+EvenFree +TQA (FR=0)" };
+    let goal_lbl = if win { "SecondWins" } else { "~FirstWins" };
     println!(
-        "=== {}-CORE SHARED-TT ROOT-SPLIT ATTACK: {}x({}+2m+{}) {} (H_lo={}, budget={}M nodes) ===",
-        threads, w, k, t, mode_lbl, h_lo, max_total_nodes / 1_000_000
+        "=== {}-CORE SHARED-TT ROOT-SPLIT ATTACK: {}x({}+2m+{}) {} {} (H_lo={}, budget={}M nodes) ===",
+        threads, w, k, t, goal_lbl, mode_lbl, h_lo, max_total_nodes / 1_000_000
     );
     let t0 = Instant::now();
     let tt_and = SharedBandTT::new();
@@ -3600,7 +3736,7 @@ pub fn run_band8_attack(
     let eval_opening_live = |tt_ref: &SharedBandTT, nodes_ref: &AtomicU64, open_c: u32| -> (u32, u32) {
         let probe = SharedBandWorker {
             w, k, h_lo, t,
-            win: false,
+            win,
             allow_even_free: true,
             allow_loose_fr,
             tid: 0,
@@ -3653,7 +3789,7 @@ pub fn run_band8_attack(
                 wsc.spawn(move || {
                     let mut worker = SharedBandWorker {
                         w, k, h_lo, t,
-                        win: false,
+                        win,
                         allow_even_free: true,
                         allow_loose_fr,
                         tid,
@@ -3921,8 +4057,9 @@ impl SevenFullSolver {
         if four(self.h_lo, plo) || four(self.t + 3, ptop) {
             return Some((INF, 0)); // `p` already won!
         }
-        if !quiet_lo2(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, key.shifted, key.loose)
-            || !quiet_top2(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, key.shifted)
+        let sh = key.shifted | key.free_used;
+        if !quiet_lo2_exact(self.w, self.h_lo, self.k, key.mine_lo, key.opp_lo, sh, key.loose)
+            || !quiet_top2_exact(self.w, self.h_lo, self.k, self.t, key.mine_lo, key.opp_lo, key.opp_top, sh, key.loose)
         {
             return Some((0, INF)); // `q` threatens win -> disproved
         }
@@ -3946,8 +4083,9 @@ impl SevenFullSolver {
         if four(self.h_lo, plo) || four(self.t + 3, ptop) {
             return Some((0, INF));
         }
-        if !quiet_lo2(self.w, self.h_lo, self.k, st.mine_lo, st.opp_lo, st.shifted, st.loose)
-            || !quiet_top2(self.w, self.h_lo, self.k, self.t, st.mine_lo, st.opp_lo, st.opp_top, st.shifted)
+        let sh = st.shifted | st.free_used;
+        if !quiet_lo2_exact(self.w, self.h_lo, self.k, st.mine_lo, st.opp_lo, sh, st.loose)
+            || !quiet_top2_exact(self.w, self.h_lo, self.k, self.t, st.mine_lo, st.opp_lo, st.opp_top, sh, st.loose)
         {
             return Some((INF, 0)); // `q` already broke quietness -> disproved
         }
@@ -4322,6 +4460,296 @@ pub fn run_band_ablation() {
             "  {} | {:9} | {:6.2}s | nodes={:<7} | and={:<7} | {}",
             lbl, status, t0.elapsed().as_secs_f64(), s.nodes, s.tt_and.len(), extracted
         );
+    }
+}
+
+/// Concrete-to-Infinite `Band` Gap Miner (`band-gap-mine`):
+/// Runs `BandDfpnSolver` on narrow `DISPROVED` Band geometries whose concrete boards are actually
+/// `SecondWins` / `Draw` (`6×(2+2m+4)` SecondWins, `7×(3+2m+2)` ¬FirstWins, `8×(2+2m+2)` ¬FirstWins),
+/// then walks the exact `dn == 0` adversary counterexample witness to classify the EXACT abstraction
+/// failure causes (`OVERAPPROX_LO`, `OVERAPPROX_TOP`, `REAL_LO_4`, `REAL_TOP_4`, `ALL_FULL_NO_WIN`,
+/// `MID_USED_BLOCKED`) and print the shallowest failing board in ASCII!
+pub fn run_band_gap_mine() {
+    println!("=== CONCRETE-TO-INFINITE BAND GAP MINER ===");
+    let targets: &[(&str, u32, u32, u32, bool, bool, bool, u64)] = &[
+        ("6x(2+2m+4) SecondWins [concrete 6x10=Second]", 6, 2, 4, true, true, true, 1_500_000),
+        ("7x(3+2m+2) ~FirstWins [concrete 7x9=Draw]   ", 7, 3, 2, false, true, true, 5_000_000),
+        ("8x(2+2m+2) ~FirstWins [concrete 8x8=Second] ", 8, 2, 2, false, true, true, 6_000_000),
+    ];
+
+    #[derive(Default)]
+    struct GapStats {
+        leaves: usize,
+        overapprox_lo: usize,
+        real_lo_4: usize,
+        overapprox_top: usize,
+        real_top_4: usize,
+        all_full_no_win: usize,
+        had_mid_used: usize,
+        had_mid_loose: usize,
+        had_shifted: usize,
+        shallowest_depth: usize,
+        shallowest_desc: String,
+    }
+
+    fn format_band_board(w: u32, h_lo: u32, k: u32, t: u32, mine_lo: u128, opp_lo: u128, mine_top: u128, opp_top: u128, shifted: u16, loose: u16, cols: &[ColBand2; 8]) -> String {
+        let mut s = String::new();
+        s.push_str(&format!("  cols={:?} shifted={:#x} loose={:#x}\n", &cols[..w as usize], shifted, loose));
+        if t > 0 {
+            for r in (0..t).rev() {
+                s.push_str(&format!("  T{}: ", r));
+                for c in 0..w {
+                    let b = 1u128 << bit(t + 3, c, 3 + r);
+                    let ch = if (mine_top & b) != 0 { 'P' } else if (opp_top & b) != 0 { 'Q' } else { '.' };
+                    s.push(ch);
+                    s.push(' ');
+                }
+                s.push('\n');
+            }
+        }
+        s.push_str("  --- mid (2m) ---\n");
+        for r in (0..k).rev() {
+            s.push_str(&format!("  L{}: ", r));
+            for c in 0..w {
+                let b = 1u128 << bit(h_lo, c, r);
+                let ch = if (mine_lo & b) != 0 { 'P' } else if (opp_lo & b) != 0 { 'Q' } else { '.' };
+                s.push(ch);
+                s.push(' ');
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    fn classify_leaf(
+        s: &BandDfpnSolver,
+        depth: usize,
+        reason_tag: &str,
+        mine_lo: u128,
+        opp_lo: u128,
+        mine_top: u128,
+        opp_top: u128,
+        shifted: u16,
+        loose: u16,
+        cols: &[ColBand2; 8],
+        stats: &mut GapStats,
+    ) {
+        stats.leaves += 1;
+        let qlo = s.is_quiet_lo(mine_lo, opp_lo, shifted, loose);
+        let qtop = s.is_quiet_top(mine_lo, opp_lo, opp_top, shifted, loose);
+        let real_lo = four(s.h_lo, opp_lo);
+        let real_top = four(s.t + 3, opp_top);
+        let cause = if !qlo {
+            if real_lo {
+                stats.real_lo_4 += 1;
+                "REAL_LO_4"
+            } else {
+                stats.overapprox_lo += 1;
+                "OVERAPPROX_LO"
+            }
+        } else if !qtop {
+            if real_top {
+                stats.real_top_4 += 1;
+                "REAL_TOP_4"
+            } else {
+                stats.overapprox_top += 1;
+                "OVERAPPROX_TOP"
+            }
+        } else if s.all_full(cols) {
+            stats.all_full_no_win += 1;
+            "ALL_FULL_NO_WIN"
+        } else {
+            "OTHER"
+        };
+        if (0..s.w as usize).any(|c| cols[c] == ColBand2::MidUsed) {
+            stats.had_mid_used += 1;
+        }
+        if loose != 0 || (0..s.w as usize).any(|c| cols[c] == ColBand2::MidLoose) {
+            stats.had_mid_loose += 1;
+        }
+        if shifted != 0 {
+            stats.had_shifted += 1;
+        }
+        if depth < stats.shallowest_depth {
+            stats.shallowest_depth = depth;
+            stats.shallowest_desc = format!(
+                "depth={} cause={} ({})\n{}",
+                depth,
+                cause,
+                reason_tag,
+                format_band_board(s.w, s.h_lo, s.k, s.t, mine_lo, opp_lo, mine_top, opp_top, shifted, loose, cols)
+            );
+        }
+    }
+
+    fn walk_disproof_and(
+        s: &BandDfpnSolver,
+        key: &BandKey2,
+        depth: usize,
+        seen: &mut std::collections::HashSet<BandKey2>,
+        stats: &mut GapStats,
+    ) {
+        if stats.leaves >= 400 || depth > 24 {
+            return;
+        }
+        let ck = canon_key(s.w, s.h_lo, s.t, key);
+        if s.eval_and_terminal(&ck) == Some((0, INF)) {
+            classify_leaf(s, depth, "AND_TERM", ck.mine_lo, ck.opp_lo, ck.mine_top, ck.opp_top, ck.shifted, ck.loose, &ck.cols, stats);
+            return;
+        }
+        if !seen.insert(ck.clone()) {
+            return;
+        }
+        // Pick the FIRST opponent move with `dn == 0` (adversary winning attack!)
+        for c in 0..s.w {
+            let ci = c as usize;
+            match ck.cols[ci] {
+                ColBand2::Top(tt) if (tt as u32) < s.t => {
+                    let ot = ck.opp_top | (1u128 << bit(s.t + 3, c, 3 + tt as u32));
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::Top(tt + 1);
+                    let st = AfterOppKey { opp_top: ot, cols: cols1, mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, shifted: ck.shifted, loose: ck.loose };
+                    if s.lookup_or(&st).1 == 0 {
+                        walk_disproof_or(s, &st, depth + 1, seen, stats);
+                        return;
+                    }
+                }
+                ColBand2::Low(r) if (r as u32) + 1 < s.k => {
+                    let ol = ck.opp_lo | (1u128 << bit(s.h_lo, c, r as u32));
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::Low(r + 1);
+                    let st = AfterOppKey { opp_lo: ol, cols: cols1, mine_lo: ck.mine_lo, mine_top: ck.mine_top, opp_top: ck.opp_top, shifted: ck.shifted, loose: ck.loose };
+                    if s.lookup_or(&st).1 == 0 {
+                        walk_disproof_or(s, &st, depth + 1, seen, stats);
+                        return;
+                    }
+                }
+                ColBand2::Low(r) if (r as u32) + 1 == s.k => {
+                    let ol = ck.opp_lo | (1u128 << bit(s.h_lo, c, r as u32));
+                    let mut cols1 = ck.cols;
+                    if s.allow_loose_fr {
+                        cols1[ci] = ColBand2::MidLoose;
+                        let st = AfterOppKey { opp_lo: ol, cols: cols1, mine_lo: ck.mine_lo, mine_top: ck.mine_top, opp_top: ck.opp_top, shifted: ck.shifted, loose: ck.loose };
+                        if s.lookup_or(&st).1 == 0 {
+                            walk_disproof_or(s, &st, depth + 1, seen, stats);
+                            return;
+                        }
+                    } else {
+                        cols1[ci] = ColBand2::MidOdd;
+                        let k2 = BandKey2 { opp_lo: ol, cols: cols1, ..ck.clone() };
+                        if s.lookup_and(&k2).0 == 0 {
+                            walk_disproof_and(s, &k2, depth + 1, seen, stats);
+                            return;
+                        }
+                    }
+                }
+                ColBand2::MidLoose => {
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::MidUsed;
+                    let k2 = BandKey2 { cols: cols1, ..ck.clone() };
+                    if s.lookup_and(&k2).0 == 0 {
+                        walk_disproof_and(s, &k2, depth + 1, seen, stats);
+                        return;
+                    }
+                }
+                ColBand2::MidEven | ColBand2::MidUsed => {
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::Top(0);
+                    let k2 = BandKey2 { cols: cols1, ..ck.clone() };
+                    if s.lookup_and(&k2).0 == 0 {
+                        walk_disproof_and(s, &k2, depth + 1, seen, stats);
+                        return;
+                    }
+                }
+                ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                    let mut cols1 = ck.cols;
+                    cols1[ci] = ColBand2::Top(0);
+                    let st = AfterOppKey { cols: cols1, mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ck.opp_top, shifted: ck.shifted, loose: ck.loose };
+                    if s.lookup_or(&st).1 == 0 {
+                        walk_disproof_or(s, &st, depth + 1, seen, stats);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_disproof_or(
+        s: &BandDfpnSolver,
+        st: &AfterOppKey,
+        depth: usize,
+        seen: &mut std::collections::HashSet<BandKey2>,
+        stats: &mut GapStats,
+    ) {
+        if stats.leaves >= 400 || depth > 24 {
+            return;
+        }
+        if s.eval_or_terminal(st) == Some((INF, 0)) {
+            classify_leaf(s, depth, "OR_TERM", st.mine_lo, st.opp_lo, st.mine_top, st.opp_top, st.shifted, st.loose, &st.cols, stats);
+            return;
+        }
+        let replies = s.gen_def_replies(st);
+        for (k1, k2_opt) in replies {
+            if stats.leaves >= 400 {
+                break;
+            }
+            if let Some(k2) = k2_opt {
+                if s.lookup_and(&k1).0 == 0 {
+                    walk_disproof_and(s, &k1, depth + 1, seen, stats);
+                } else if s.lookup_and(&k2).0 == 0 {
+                    walk_disproof_and(s, &k2, depth + 1, seen, stats);
+                }
+            } else if s.lookup_and(&k1).0 == 0 {
+                walk_disproof_and(s, &k1, depth + 1, seen, stats);
+            }
+        }
+    }
+
+    for &(lbl, w, k, t, win, ef, fr, budget) in targets {
+        let t0 = Instant::now();
+        let mut s = BandDfpnSolver::new(w, k, t, win, ef, fr, budget);
+        let (pn, dn) = s.solve_second();
+        let st_str = if pn == 0 { "PROVED!!" } else if dn == 0 { "DISPROVED" } else { "BUDGET" };
+        println!(
+            "\n--- {} | {} ({:.2}s, nodes={}, pn={}, dn={}) ---",
+            lbl, st_str, t0.elapsed().as_secs_f64(), s.nodes, pn, dn
+        );
+        if dn == 0 {
+            let mut cols = [ColBand2::Top(0); 8];
+            for c in 0..w as usize {
+                cols[c] = ColBand2::Low(0);
+            }
+            let root = BandKey2 {
+                mine_lo: 0,
+                opp_lo: 0,
+                mine_top: 0,
+                opp_top: 0,
+                shifted: 0,
+                loose: 0,
+                cols,
+            };
+            let mut stats = GapStats { shallowest_depth: usize::MAX, ..Default::default() };
+            let mut seen = std::collections::HashSet::new();
+            walk_disproof_and(&s, &root, 0, &mut seen, &mut stats);
+            let n = stats.leaves.max(1) as f64;
+            println!(
+                "  Disproof leaves={} | OVERAPPROX_LO={} ({:.0}%) | REAL_LO_4={} ({:.0}%) | OVERAPPROX_TOP={} ({:.0}%) | REAL_TOP_4={} ({:.0}%) | ALL_FULL_NO_WIN={} ({:.0}%)",
+                stats.leaves,
+                stats.overapprox_lo, 100.0 * stats.overapprox_lo as f64 / n,
+                stats.real_lo_4, 100.0 * stats.real_lo_4 as f64 / n,
+                stats.overapprox_top, 100.0 * stats.overapprox_top as f64 / n,
+                stats.real_top_4, 100.0 * stats.real_top_4 as f64 / n,
+                stats.all_full_no_win, 100.0 * stats.all_full_no_win as f64 / n,
+            );
+            println!(
+                "  Context on failing leaves: had_mid_used={} ({:.0}%), had_mid_loose={} ({:.0}%), had_shifted={} ({:.0}%)",
+                stats.had_mid_used, 100.0 * stats.had_mid_used as f64 / n,
+                stats.had_mid_loose, 100.0 * stats.had_mid_loose as f64 / n,
+                stats.had_shifted, 100.0 * stats.had_shifted as f64 / n,
+            );
+            println!("  Shallowest disproof witness:\n{}", stats.shallowest_desc);
+        }
     }
 }
 

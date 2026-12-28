@@ -86,4 +86,27 @@
    - **AND-node-only Lazy-SMP rotation:** `be06fab` rotated move order across helper threads at BOTH AND-nodes and OR-nodes (`ply <= 6`), causing 13–15 of 16 threads to search losing opening moves at OR-nodes (like `col 0/1/2` on `7×6` instead of center `col 3`).
    - **Exact `rem == 3` Zugzwang + stacked-threat win-in-3:** Caught via randomized `ExactSolver` testing (`fast_ab_sound_against_exact`) that `rem == 3` must also check zugzwang (`(nx_a & !(nw >> 1)) == 0`) and vertical stacked double threats (`(imm_threats << 1) & nw != 0`).
 
+---
 
+## 7. Local \$0 PL Breakthroughs: Allis `Victor` + Dynamic `Frame` & Exact `MidOdd` Parity
+
+Following Wave 1, we paused cloud spend (~\$0.59 / \$10.00 spent total; 0 active VMs) and landed two fundamental PL-level engine upgrades locally on 4 devbox cores:
+
+### A. Finite Engine: Allis `Victor` Set-Cover Oracle (`victor.rs`) + Dynamic `Frame` Decomposition (`fast_ab.rs`)
+- Implemented Allis's generalized bitboard rule set-cover (`BaseInverse`, `LowInverse`, `HighInverse` across staggered column heights, `Aftereven`, and `PairWin`, verified 541/541 exact against `ExactSolver`) alongside Dynamic `Frame` board splitting with sentinel-keyed cross-subgame TT transfer.
+- **Measured Local Wins (4 cores):**
+  - **`7×4` Exact:** `49.5M → 2.59M` nodes (**19.1× fewer nodes** vs `NoPL`; `Victor` cuts −16.7% on top of `C4PL`).
+  - **`6×5` Exact:** `36.6M → 3.14M` nodes (**11.7× fewer nodes** vs `NoPL`; `Victor` cuts −16.9% on top of `C4PL`).
+  - **`8×4` `SecondWins`:** `98.58M` (Wave 1 Genoa) → **`21.11M` nodes (`6.02s`, `32 MB` TT)** (**4.67× fewer nodes**).
+  - **`9×4` `SecondWins`:** `1.056B` nodes / `417.5M` TT slots (Wave 1 Genoa) → **`199.75M` nodes / `16.78M` TT slots (`128 MB`, `56.04s`)** (**5.29× fewer nodes, 24.9× less TT RAM**, `426.4k` `Frame` hits + `112.6k` `Victor` hits; `188.7M` nodes at `rem ≥ 6`).
+  - **`10×4` probe (`120M` nodes, `33.0s`):** `3.63M n/s` with `324.4k` `Frame` splits and `108.1k` `Victor` hits (vs `0` `nu` hits in Wave 1).
+
+### B. Infinite-Height `Band` Engine: `band-gap-mine` → Exact `MidOdd` Parity (`quiet_lo2_exact`/`quiet_top2_exact`)
+- Built `band-gap-mine` to walk `dn == 0` counterexample trees and empirically classify failing leaves. On `8×(2+2m+2)`, **88% (351/400)** of failing leaves were `OVERAPPROX_LO` caused by `quiet_lo2`/`quiet_top2` unconditionally granting `q` rows `K+2` (`mq << 3`) and `K+2m-2` (`fq << 1`) even on uninterrupted `MidOdd` columns.
+- Fixed at **0 extra bytes** per 64-byte cache-line state by reusing the disjoint `shifted` bit for `MidOdd` free moves (`quiet_lo2_exact`, `quiet_top2_exact`, `even_cols` `INNER` wins), verified **14/14** by exhaustive concrete-board adversary replay (`band-verify-fr1`).
+- **Measured Local Wins (4 cores):**
+  - **`6×(2+2m+4)` `SecondWins`:** survived **219× longer** (`36.2k → 7.89M` nodes, `32.0s`).
+  - **`8×(2+2m+2)` `¬FirstWins`:** `c0`/`c1`/`c2` flipped to **ALIVE past 25M nodes** (`dn = 566, 349, 97`); only `c3` disproved at `6.16M` nodes.
+  - **`7×(6+2m+0)` `FirstWins` (`band-seven-full`):** `pn` dropped **−36%** (`5,301 → 3,393`, `dn = 49,402` at 15M nodes).
+  - **`8×(4+2m+2)` `¬FirstWins` (`20M` nodes):** `pn = 29,786`, **`c3 dn = 4,829`** (**1.40× stronger** than pre-upgrade `2.00B`-node Genoa `c3 dn = 3,454` at **100× fewer nodes**!).
+  - **`7×(5+2m+2)` `¬FirstWins` (`20M` nodes):** `pn = 29,318`, `dn = 6,527` (`96.1s`, `93.3 B/state`).

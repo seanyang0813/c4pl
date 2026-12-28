@@ -478,6 +478,32 @@ impl FastABWorker {
                 self.tt.store(key, BOUND_UPPER, 0, 31, rem);
                 return 0;
             }
+            // 6a. Deeper Allis `Victor` Set-Cover fallback (generalized BaseInverse/LowInverse/HighInverse
+            // CrossPair across staggered column heights + Aftereven) on deeper even-rem subtrees!
+            if rem >= 12 && (rem & 1) == 0 {
+                let (v_mu, v_nu) = crate::victor::fast_victor_set_cover_h4(
+                    self.h,
+                    self.full,
+                    self.top_row,
+                    self.go_mask,
+                    &self.col_masks,
+                    opp,
+                    cur,
+                    next,
+                    opp_win,
+                    alpha >= 0,
+                );
+                if v_mu {
+                    self.mu_hits += 1;
+                    self.tt.store(key, BOUND_EXACT, -1, 31, rem);
+                    return -1;
+                }
+                if alpha >= 0 && v_nu {
+                    self.nu_hits += 1;
+                    self.tt.store(key, BOUND_UPPER, 0, 31, rem);
+                    return 0;
+                }
+            }
         }
 
         // 6b. Dynamic Compositional `Frame` Splitting (C4Lang `Frame` rule!):

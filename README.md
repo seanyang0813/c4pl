@@ -13,21 +13,21 @@ Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v
 | **Target** | Exact finite `W × H` boards (`W·(H+1) ≤ 127` bits, covering **14 / 20** open boards in `4–12 × 4–12`) | All heights $H(m) = K + 2m + T$ ($\forall m \ge 2$) simultaneously |
 | **Formal Calculus** | `C4Lang` (`ClaimEven`, `Pair`, `Switch`, `TooLate`, `SafePairs`, `Steady`, `Duel`, `Frame`, `Handoff`, `DagTree`, `Mirror`) | Two-ended symbolic `Band.lean` ($K$ bottom + $2m$ middle + $T$ top, `TopClaimEven`, `eqColsRev`) |
 | **Search & Memory** | Lock-free Lazy-SMP zero-window Alpha-Beta (`ABTT`) & cooperative `df-pn` (`PackedTT`) at **8 B/entry** (8B slots / 64 GB RAM) | 256-shard cooperative `df-pn` (`SharedBandTT`) with 64-byte cache-line `PackedBandKey` (**82.1 B/state**) |
-| **PL Pruning Mechanism** | Sound `h ≥ 4` `Mu`/`Nu` `TooLate` (`threats_safe_late`) + 2/4/6-odd `PairClaimEven` + `EqualColPair` + `rem ≤ 3` cutoffs | `+EvenFree`, `FR=1` (`H_lo = K + 4`), `TopQuietAll`, middle-boundary `p_sure` + `INNER` |
+| **PL Pruning Mechanism** | Sound `h ≥ 4` `Mu`/`Nu` `TooLate` + Allis `Victor` Set-Cover (`victor.rs`: `Base`/`Low`/`HighInverse`, `Aftereven`, `PairWin`) + Dynamic `Frame` Decomposition + `rem ≤ 3` cutoffs | `+EvenFree`, `FR=1` (`H_lo = K + 4`), `FullClaimEven`/`FullQuietAll`, Exact `MidOdd` Parity (`quiet_lo2_exact`/`quiet_top2_exact`), `p_sure` + `INNER` |
 | **Proof Export** | Direct `C4Lang`-typechecked `DagTree` → Lean 4 (`extract_ab_dag` / `extract_dag`) | Sharded $O(\log N)$ balanced tree → Lean 4 (`Band*Cert.lean`) |
 
 ## Verified Wins
 
-### 1. Finite-Board PL Wins (`fast_ab.rs`, `GATE3_REPORT.md`, `B7x6CompactCert.lean`)
+### 1. Finite-Board PL Wins (`fast_ab.rs`, `victor.rs`, `GATE3_REPORT.md`, `B7x6CompactCert.lean`)
 
-- **Controlled `NoPL` vs `+C4PL` Alpha-Beta A/B (`ab-bench` / `ab-frontier`, 4 threads, identical 8B `ABTT`):**
-  - **`7×4` Exact Draw:** `49.5M → 3.24M` nodes (**15.3× fewer nodes**), `15.4M → 1.14M` TT entries (**13.4× less RAM**), `13.73s → 2.00s` (**6.9× faster**).
-  - **`6×5` Exact Draw:** `36.6M → 4.27M` nodes (**8.6× fewer nodes**), `14.0M → 1.43M` TT entries (**9.8× less RAM**), `8.78s → 2.00s` (**4.4× faster**).
-  - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL +Frame` **PROVED `SecondWins`** in **`6.01s`** (`21.9M` nodes, `3.65M n/s`, `40.1k` `Frame` hits) and compressed extracted Lean `DagTree` proofs by **−61.4%** (`299.9k → 115.9k` entries).
-  - **`9×4` `SecondWins` (Dynamic `Frame` Decomposition + Cross-Subgame TT Transfer):** dropped from `1.056B` nodes / `417.5M` TT slots (`be06fab` Wave 1) to **`218.8M` nodes / `33.5M` TT slots** (**4.83× fewer nodes, 12.4× less RAM**, `620.3k` `Frame` hits, solved in `55.0s` on 4 devbox cores).
+- **Controlled `NoPL` vs `+C4PL +Frame +Victor` Alpha-Beta A/B (`ab-bench` / `ab-frontier`, 4 threads, 8B `ABTT`):**
+  - **`7×4` Exact Draw:** `49.5M → 2.59M` nodes (**19.1× fewer nodes**; `Victor` cuts an additional −16.7% over `C4PL`).
+  - **`6×5` Exact Draw:** `36.6M → 3.14M` nodes (**11.7× fewer nodes**; `Victor` cuts an additional −16.9% over `C4PL`).
+  - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL +Frame +Victor` **PROVED `SecondWins`** in **`6.02s`** (`21.1M` nodes, `3.50M n/s`, `32 MB` TT — **4.67× fewer nodes** than Wave 1 Genoa) and compressed extracted Lean `DagTree` proofs by **−61.4%** (`299.9k → 115.9k` entries).
+  - **`9×4` `SecondWins` (Dynamic `Frame` Decomposition + Allis `Victor` Set-Cover Oracle):** dropped from `1.056B` nodes / `417.5M` TT slots (`be06fab` Wave 1) to **`199.7M` nodes / `16.78M` TT slots (`128 MB`)** (**5.29× fewer nodes, 24.9× less TT RAM**, `426.4k` `Frame` hits + `112.6k` `Victor` hits, solved in **`56.04s`** on 4 devbox cores; `188.7M` nodes at `rem ≥ 6`). Verified sound across 541 randomized `ExactSolver` positions (`victor_set_cover_sound_against_exact`) and 360 search positions (`fast_ab_sound_against_exact`).
 - **16-Core AMD Genoa Cloud Spot Wave 1 (`PARETO_REPORT.md`, 72B+ nodes on 64 GB `ABTT`, ~\$0.41 combined):**
   - Sustained **`29.3M–35.6M` nodes/sec** (~400B nodes/\$1 on Spot), proving **`8×4` `SecondWins` in `4.00s`** (`98.6M` nodes) and **`9×4` `SecondWins` in `33.00s`** (`1.056B` nodes, `32.0M n/s`, `44.4M` PL hits).
-  - Pushed two open finite frontier boards through **72.0 BILLION nodes** (`14×4`: `32B` nodes / `8.29B` TT slots / `1.30B` PL hits in `18.2m`; `10×8`: `40B` nodes / `8.15B` TT slots / `1.82B` PL hits in `21.4m`), directly surfacing the AND-node-only Lazy-SMP, `rem == 3` zugzwang, and Dynamic `Frame` decomposition upgrades.
+  - Pushed two open finite frontier boards through **72.0 BILLION nodes** (`14×4`: `32B` nodes / `8.29B` TT slots / `1.30B` PL hits in `18.2m`; `10×8`: `40B` nodes / `8.15B` TT slots / `1.82B` PL hits in `21.4m`), directly surfacing the AND-node-only Lazy-SMP, `rem == 3` zugzwang, Dynamic `Frame` decomposition, and `Victor` set-cover oracle upgrades.
 - **Compact Certified `7×6` Proof (`LeanC4PL/Exports/B7x6CompactCert.lean`):** Compresses `FirstWins 7 6` from **2,562** raw DAG entries to **1,512** verified DAG entries (**−41.0%** smaller Lean proof).
 - **Automated Midgame Rule Discovery (`GATE3_REPORT.md`, `LeanC4PL/Exports/DiscoveredRules.lean`):** Across 600 sampled midgame positions from 6 corpora (`7x6`, `8x7`, `8x8`, `10x4`, `6x5`, `7x4`):
   - Reconstructed 3-col baseline (20k nodes, 300 states): **239 / 600** (39.8%) settled.
@@ -60,15 +60,16 @@ All runs use identical `Band.lean` base rules (`EF = false, FR = false`) and a m
 | `6-col even` (`SecondWins`) | $K=6, T=0$ / $K=4, T=2$ | 6 | `BUDGET` | ~16s | 2,000,000 | — |
 | `6-col even` (`SecondWins`) | $K=2, T=4$ | 6 | `DISPROVED` | 0.26s | 36,201 | — |
 
-Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ also prove (773 / 1,318 states). On 7-col full-center-column `FirstWins` (`band-seven-full`), extending the solver with exact middle-boundary wins (`K+3` odd-middle discs), `pf1` (`MidEvenShifted → K+2m-2`), and `INNER` horizontal middle wins reaches `pn=5,301, dn=71,446` at `25M` nodes on `7×(6+2m+4)`, isolating turn-taking `TEMPO` and `stuck` threat-blocking as the remaining rules needed to close it.
+Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ also prove (773 / 1,318 states). On 7-col full-center-column `FirstWins` (`band-seven-full`), exact `MidOdd` parity (`quiet_lo2_exact`/`quiet_top2_exact`) cuts `7×(6+2m+0)` `pn` by **−36%** (`5,301 → 3,393`, `dn=49,402` at 15M nodes) and reaches `pn=3,972, dn=56,510` on `7×(6+2m+2)`.
 
-## Experimental `+EvenFree + FR=1` (`H_lo = K + 4`) Open-Conjecture Probes (`band-8-attack`)
+## Experimental `+EvenFree + FR=1 + Exact MidOdd Parity` (`H_lo = K + 4`) Probes (`band-8-attack`, `band-gap-mine`)
 
-The experimental Rust solver extends `Band` with even-row free moves (`MidEven -> MidEvenShifted`), `FR=1` (`MidLoose`, fixed with `H_lo = K + 4`), `FullClaimEvenNu` / `FullQuietAllNu` (firing directly from `Low(r)` and `MidLoose`), and zero-extra-RAM `p_sure` boundary/`INNER` win detection, verified by exhaustive concrete-board adversary replay on `4x8`, `4x10`, `4x9`, `4x11`, `5x8`, `5x10`, and `6x8` (`band-verify-fr1`, 14/14 checks passed). On 4 cores (`20M` nodes):
+The experimental Rust solver extends `Band` with even-row free moves (`MidEven -> MidEvenShifted`), `FR=1` (`MidLoose`, `H_lo = K + 4`), `FullClaimEvenNu` / `FullQuietAllNu`, and **Concrete-to-Infinite Gap-Mined Exact `MidOdd` Parity** (`quiet_lo2_exact` / `quiet_top2_exact` + `even_cols` reusing the disjoint `shifted` bit at **0 extra bytes** per 64B cache-line state — triggered after `band-gap-mine` revealed 88% of `8×(2+2m+2)` disproof leaves were `OVERAPPROX_LO`). Verified 14/14 by exhaustive concrete-board adversary replay on `4x8..6x8` (`band-verify-fr1`). On 4 cores (`20M` nodes):
 
-- **`8×(2+2m+2)`** (`FR=1`): `DISPROVED` on center `col 3` in 106.3s (`17M` nodes).
-- **`8×(4+2m+2)`** (all even $H \ge 10$): `FR=1` baseline (`pn=33,233, 148.7s`) → **`+FullCE +FullQA +p_sure`**: **`pn=29,878` (−10.1%), `109.6s` (+36% faster, `97.7 B/state`)**, with center `col 3` reaching `dn=4,506` at 20M nodes (stronger than the pre-upgrade `2.00B`-node `c3 dn=3,454`!).
-- **`7×(5+2m+2)`** (all odd $H \ge 11$, open $\ge 15$): `FR=1` baseline (`pn=32,762, 121.2s`) → **`+FullCE +FullQA +p_sure`**: **`pn=29,267` (−10.7%), `95.6s` (+27% faster, `94.2 B/state`)** — alive across all 4 symmetric openings.
+- **`6×(2+2m+4)` `SecondWins`:** survived **219× longer** (`36.2k → 7.89M` nodes, `32.0s`) before disproving.
+- **`8×(2+2m+2)` `¬FirstWins`:** `c0`/`c1`/`c2` flipped to **ALIVE past 25M nodes** (`dn = 566, 349, 97`); only center `col 3` disproved at `6.16M` nodes.
+- **`8×(4+2m+2)`** (all even $H \ge 10$): `FR=1` baseline (`pn=33,233, 148.7s`) → **`+FullCE +FullQA +ExactMidOdd`**: **`pn=29,786` (−10.4%), `113.6s` (+31% faster, `98.8 B/state`)**, with center `col 3` reaching **`dn=4,829`** at 20M nodes (**1.40× stronger** than pre-upgrade `2.00B`-node Genoa `c3 dn=3,454` at 100× fewer nodes!).
+- **`7×(5+2m+2)`** (all odd $H \ge 11$, open $\ge 15$): `FR=1` baseline (`pn=32,762, 121.2s`) → **`+FullCE +FullQA +ExactMidOdd`**: **`pn=29,318` (−10.5%), `96.1s` (+26% faster, `93.3 B/state`, `dn=6,527`)** — alive across all 4 symmetric openings.
 - **Multi-Region Cloud Spot Frontier & Pareto Runs ([`PARETO_REPORT.md`](PARETO_REPORT.md)):**
   - `c3d-standard-16` (`800M` nodes, `~$0.03`): reached **2.70M nodes/s** (~35–45B nodes/\$1) and confirmed `FR=1` strictly Pareto-dominates `FR=0` (~2× `dn`, -39% to -45% `pn`).
   - Two parallel `c3d-highmem-16` VMs (`us-central1-a` + `us-east1-b`, `4.18B` nodes in ~15 min, `~$0.15` total) with 64-byte cache-line `PackedBandKey` (cutting RAM 2.5× down to **`82.1 B/state`**): **`7×(3+2m+2)`** definitively **DISPROVED** on all 4 openings in `77.5s` (`183.2M` nodes); **`7×(5+2m+2)`** (open odd $H \ge 15$) and **`8×(4+2m+2)`** (open 8-col even $H \ge 10$) both survived **2.00B nodes each** with zero disproofs (`513M` / `425M` unique states, `66.6 GB` / `33.3 GB` RSS).
@@ -79,7 +80,7 @@ The experimental Rust solver extends `Band` with even-row free moves (`MidEven -
 - `crates/c4pl-oracle/` — Local `Duel` solver, compositional `Frame`/`Handoff`/`Exchange` synthesizer, exact solver (with fail-soft alpha-beta TT bounds)
 - `crates/c4pl-miner/` — Strategy DAG compressor and rule miner (`GATE3_REPORT.md`)
 - `crates/c4pl-export/` — Sharded Lean 4 proof emitter
-- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `ab-bench`, `ab-frontier`, `finite-bench`, `finite-frontier`, `band-discover`, `band-export-opt`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-8-attack`, `band-pareto`, `dfpn-probe`, `window-probe`)
+- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `ab-bench`, `ab-frontier`, `finite-bench`, `finite-frontier`, `band-discover`, `band-export-opt`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-gap-mine`, `band-8-attack`, `band-pareto`, `dfpn-probe`, `window-probe`) + `victor.rs` Allis set-cover oracle
 - `lean/Connect4/Rules.lean` — Unchanged TCB rules (MIT, upstream `vjeux/slean-connect4`)
 - `lean/LeanC4PL/` — Formal `C4Lang` typechecker, soundness proof, two-ended `Band` calculus, differential tests, certified exports, and `AuditAll.lean`
 - `RECON.md`, `GATE3_REPORT.md`, `PARETO_REPORT.md`, `LICENSE` — Recon notes, Gate 3 report, 4.98B-node Spot Pareto & frontier report, MIT license & upstream attribution
