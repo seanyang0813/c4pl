@@ -110,3 +110,32 @@ Following Wave 1, we paused cloud spend (~\$0.59 / \$10.00 spent total; 0 active
   - **`7×(6+2m+0)` `FirstWins` (`band-seven-full`):** `pn` dropped **−36%** (`5,301 → 3,393`, `dn = 49,402` at 15M nodes).
   - **`8×(4+2m+2)` `¬FirstWins` (`20M` nodes):** `pn = 29,786`, **`c3 dn = 4,829`** (**1.40× stronger** than pre-upgrade `2.00B`-node Genoa `c3 dn = 3,454` at **100× fewer nodes**!).
   - **`7×(5+2m+2)` `¬FirstWins` (`20M` nodes):** `pn = 29,318`, `dn = 6,527` (`96.1s`, `93.3 B/state`).
+
+---
+
+## 8. Wave 2 Genoa Spot Finite Mining & Solves (`06a6f56`, ~\$0.12 / 24.5 min)
+
+**Hardware:** Single `c3d-highmem-16` Spot VM (`us-central1-a`, 16 AMD Genoa vCPUs + 128 GiB RAM, `24m 30s` total wall time, **~\$0.12**, cumulative spend **~\$0.71 / \$10.00**, clean `poweroff` + auto-delete).
+
+### A. Finite Frontier Solves (`+Victor +Multi-Cell Aftereven +Two-Sided Frame +Zero-Attacker-Potential`)
+
+| Target | Mode | TT Size | Nodes | Wall Time | Throughput | TT Used | PL Hits (`mu` / `nu` / `Frame`) | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`9×4`** | `SecondWins` | 4 GB (`2^29`) | **405.7M** | **16.00s** | 25.35M n/s | 147.9M | 17.46M / 646.7k / **1.23M** | **PROVED SecondWins!!** (2.06× faster vs Wave 1!) |
+| **`10×4`** | `SecondWins` | 16 GB (`2^31`) | **7.216B** | **262.02s** | 27.54M n/s | 1.828B | 292.4M / 11.23M / **30.96M** | **PROVED SecondWins!!** (Wave 1 `BUDGET` @ 6.4B) |
+| **`7×6`** | `FirstWins` | 8 GB (`2^30`) | **867.3M** | **35.00s** | 24.78M n/s | 281.8M | 43.88M / 11.93M / **6.40M** | **PROVED FirstWins!!** (Wave 1 `BUDGET` @ 1.6B) |
+| **`14×4`** (OPEN) | `SecondWins` | **64 GB (`2^33`)** | **24.00B** | 936.08s (15.6m) | **25.64M n/s** | 7.230B | **950.8M / 26.05M / 187.5M** | `BUDGET` (**1.164B PL hits**) |
+
+### B. 7,472-Position Finite PL Gap Mine (`ab-gap-mine`, `<1.0s` total on Genoa)
+
+| Board | Sampled (`rem 10..18`) | Direct PL Hits | Missed `DefHolds` (`DefWins=-1`) | `ODD_REM` Share | `EVEN_REM` (`surv ≤ 1` share) | `FRAME_NEAR_1` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`10×4`** | 2,000 | 316 (15.8%) | 1,165 (1,011 = **86.8%**) | **56.0%** | 44.0% (**55.0%** `surv ≤ 1`) | 30.5% |
+| **`14×4`** | 2,000 | 372 (18.6%) | 1,307 (1,224 = **93.6%**) | **54.9%** | 45.1% (**55.9%** `surv ≤ 1`) | 1.9% |
+| **`7×6`** | 2,000 | 345 (17.2%) | 1,219 (1,065 = **87.4%**) | **55.5%** | 44.5% (**69.1%** `surv ≤ 1`) | **48.9%** |
+| **`10×8`** | 611 | 108 (17.7%) | 415 (371 = **89.4%**) | **49.4%** | 50.6% (**73.8%** `surv ≤ 1`) | 10.8% |
+| **`12×6`** | 861 | 183 (21.3%) | 592 (559 = **94.4%**) | **52.9%** | 47.1% (**70.3%** `surv ≤ 1`) | 6.4% |
+
+### C. `8×(2+2m+2)` 200M-Node Genoa Band Probe (`Exact MidLoose Parity`)
+- After adding exact `MidLoose/MidUsed` parity (`quiet_lo2_exact`/`quiet_top2_exact` + `p_sure`), `8×(2+2m+2)` `c3` survived **7.1× deeper** (`6.16M → 43.55M` nodes) before disproving (`c2` @ `148.8M`, `c1` @ `161.1M`, `c0` `BUDGET` `dn=31` @ `200M`), definitively establishing **`K = 4, T = 2` (`8×(4+2m+2)`)** as the minimal viable Band geometry for `w = 8`.
+
