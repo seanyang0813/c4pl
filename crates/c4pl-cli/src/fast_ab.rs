@@ -1,0 +1,870 @@
+//! PL-Guided Parallel Zero-Window Alpha-Beta (`Lazy SMP`) Finite Connect Four Solver.
+//!
+//! Combines:
+//! - Lock-free 8-byte `AtomicU64` 8-way cache-line-aligned Transposition Table (`ABTT`)
+//!   storing 44-bit key tag + exact/lower/upper bound + best move + remaining-depth priority
+//!   (64 GB RAM = **8 BILLION** finite board entries!).
+//! - Pascal Pons-style bitboard fast path (immediate win, forced-block, non-losing move filter,
+//!   TT best-move first + threat-count move ordering).
+//! - Sound `C4Lang` `h >= 4` PL leaf oracles (`TooLate` + `PairClaimEven` for both `Mu` and `Nu`)
+//!   pruning 10–25 plies early on EVERY ply of zero-window search!
+//! - Direct `C4Lang` `DagTree` extraction & Lean 4 proof emission against unchanged `Connect4/Rules.lean`!
+
+use crate::dfpn::{fast_c4lang_mu_oracle_h4, fast_c4lang_nu_oracle_h4};
+use c4pl_core::bits::*;
+use c4pl_core::syntax::*;
+use c4pl_core::typecheck::typecheck;
+use c4pl_oracle::compose::{synthesize_plan, PlanConfig};
+use c4pl_oracle::duel_solver::DuelSolveConfig;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+// Bound flags (2 bits)
+const BOUND_EXACT: u64 = 1;
+const BOUND_LOWER: u64 = 2; // score >= val (beta cutoff)
+const BOUND_UPPER: u64 = 3; // score <= val (alpha fail-low)
+
+// Bit layout of 8-byte `AtomicU64` TT slot:
+// - bits  0..43 (44 bits): non-zero tag
+// - bits 44..45 ( 2 bits): bound (1=EXACT, 2=LOWER, 3=UPPER)
+// - bits 46..47 ( 2 bits): val_enc (0 => -1, 1 => 0, 2 => +1)
+// - bits 48..52 ( 5 bits): best_col (0..31, 31 = none)
+// - bits 53..60 ( 8 bits): rem_cells (0..255, higher = closer to root = higher priority)
+const TAG_BITS: u32 = 44;
+const TAG_MASK: u64 = (1u64 << TAG_BITS) - 1;
+
+#[inline]
+fn encode_ab_slot(tag: u64, bound: u64, val: i8, best_col: u32, rem: u32) -> u64 {
+    let v_enc = (val + 1) as u64; // 0, 1, 2
+    let bc = (best_col.min(31)) as u64;
+    let r = (rem.min(255)) as u64;
+    (tag & TAG_MASK) | (bound << 44) | (v_enc << 46) | (bc << 48) | (r << 53)
+}
+
+#[inline]
+fn decode_ab_slot(slot: u64) -> (u64, u64, i8, u32, u32) {
+    let tag = slot & TAG_MASK;
+    let bound = (slot >> 44) & 3;
+    let val = ((slot >> 46) & 3) as i8 - 1;
+    let best_col = ((slot >> 48) & 31) as u32;
+    let rem = ((slot >> 53) & 255) as u32;
+    (tag, bound, val, best_col, rem)
+}
+
+#[inline]
+fn hash_ab_key(k: u128) -> (usize, u64) {
+    let lo = k as u64;
+    let hi = (k >> 64) as u64;
+    let mut x = lo ^ hi.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    let h1 = x ^ (x >> 31);
+
+    let mut y = hi.wrapping_add(0x517C_C1B7_2722_0A95) ^ lo.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    y ^= y >> 32;
+    y = y.wrapping_mul(0x9E37_79B1_85EB_CA87);
+    y ^= y >> 29;
+    y = y.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    let mut tag = (y ^ (y >> 32)) & TAG_MASK;
+    if tag == 0 {
+        tag = 1;
+    }
+    (h1 as usize, tag)
+}
+
+/// Lock-free 8-byte `AtomicU64` 8-way cache-line-aligned Alpha-Beta TT.
+pub struct ABTT {
+    slots: Vec<AtomicU64>,
+    bucket_mask: usize,
+    entries: AtomicU64,
+}
+
+impl ABTT {
+    pub fn new(pow2_slots: u32) -> Self {
+        let len = 1usize << pow2_slots;
+        let mut slots = Vec::with_capacity(len);
+        slots.resize_with(len, || AtomicU64::new(0));
+        Self {
+            slots,
+            bucket_mask: (len - 1) & !7usize,
+            entries: AtomicU64::new(0),
+        }
+    }
+
+    pub fn approx_entries(&self) -> u64 {
+        self.entries.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn get(&self, key: u128) -> Option<(u64, i8, u32)> {
+        let (h1, tag) = hash_ab_key(key);
+        let base = h1 & self.bucket_mask;
+        for i in 0..8 {
+            let v = self.slots[base + i].load(Ordering::Relaxed);
+            if v == 0 {
+                return None;
+            }
+            if (v & TAG_MASK) == tag {
+                let (_, bound, val, best_col, _) = decode_ab_slot(v);
+                return Some((bound, val, best_col));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn store(&self, key: u128, bound: u64, val: i8, best_col: u32, rem: u32) {
+        let (h1, tag) = hash_ab_key(key);
+        let base = h1 & self.bucket_mask;
+        let new_slot = encode_ab_slot(tag, bound, val, best_col, rem);
+
+        let mut replace_i = 0usize;
+        let mut min_prio = u32::MAX;
+
+        for i in 0..8 {
+            let v = self.slots[base + i].load(Ordering::Relaxed);
+            if v == 0 {
+                if self.slots[base + i]
+                    .compare_exchange(0, new_slot, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    self.entries.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let v2 = self.slots[base + i].load(Ordering::Relaxed);
+                if (v2 & TAG_MASK) == tag {
+                    self.slots[base + i].store(new_slot, Ordering::Relaxed);
+                    return;
+                }
+                continue;
+            }
+            let (st, sb, _sv, _sbc, srem) = decode_ab_slot(v);
+            if st == tag {
+                // Keep EXACT over non-EXACT unless new is also EXACT
+                if sb == BOUND_EXACT && bound != BOUND_EXACT {
+                    return;
+                }
+                self.slots[base + i].store(new_slot, Ordering::Relaxed);
+                return;
+            }
+            // Prefer keeping shallow-ply (high `rem`) and EXACT entries
+            let prio = (srem << 1) | if sb == BOUND_EXACT { 1 } else { 0 };
+            if prio < min_prio {
+                min_prio = prio;
+                replace_i = i;
+            }
+        }
+        self.slots[base + replace_i].store(new_slot, Ordering::Relaxed);
+    }
+}
+
+pub struct FastABWorker {
+    w: u32,
+    h: u32,
+    full: Mask,
+    top_row: Mask,
+    go_mask: Mask,
+    odd_rows_mask: Mask,
+    even_rows_mask: Mask,
+    col_masks: [Mask; 32],
+    center_order: [u32; 32],
+    use_pl_oracles: bool,
+    tt: Arc<ABTT>,
+    stop: Arc<AtomicBool>,
+    tid: u32,
+    pub nodes: u64,
+    pub max_nodes: u64,
+    pub mu_hits: u64,
+    pub nu_hits: u64,
+    pub aborted: bool,
+}
+
+impl FastABWorker {
+    pub fn new(
+        w: u32,
+        h: u32,
+        use_pl_oracles: bool,
+        tt: Arc<ABTT>,
+        stop: Arc<AtomicBool>,
+        tid: u32,
+        max_nodes: u64,
+    ) -> Self {
+        assert!(
+            w <= 32 && w * (h + 1) <= 127,
+            "FastABWorker requires w <= 32 and w*(h+1) <= 127 (got {}x{} = {} bits)",
+            w,
+            h,
+            w * (h + 1)
+        );
+        let mut col_masks = [0u128; 32];
+        for c in 0..w {
+            col_masks[c as usize] = column(h, h, c);
+        }
+        let r0 = rows(h, 1, w);
+        let mut odd_rows_mask = 0u128;
+        let mut even_rows_mask = 0u128;
+        for r in 0..h {
+            if (r & 1) == 0 {
+                odd_rows_mask |= r0 << r;
+            } else {
+                even_rows_mask |= r0 << r;
+            }
+        }
+        let mut cols_vec: Vec<u32> = (0..w).collect();
+        let center2 = w - 1;
+        cols_vec.sort_by_key(|&c| ((2 * c).abs_diff(center2), c));
+        let mut center_order = [0u32; 32];
+        for (i, &c) in cols_vec.iter().enumerate() {
+            center_order[i] = c;
+        }
+        Self {
+            w,
+            h,
+            full: rows(h, h, w),
+            top_row: r0 << h.saturating_sub(1),
+            go_mask: rows(h, h.saturating_sub(2), w),
+            odd_rows_mask,
+            even_rows_mask,
+            col_masks,
+            center_order,
+            use_pl_oracles,
+            tt,
+            stop,
+            tid,
+            nodes: 0,
+            max_nodes,
+            mu_hits: 0,
+            nu_hits: 0,
+            aborted: false,
+        }
+    }
+
+    /// Negamax with alpha-beta pruning, 8-byte `ABTT`, killer + history ordering, symmetry dedup,
+    /// immediate double-threat win cutoff, and sound `C4Lang` PL leaf oracles.
+    /// Returns exact/bounded value from `cur`'s perspective: `+1` (cur wins), `0` (draw), `-1` (opp wins).
+    pub fn negamax(
+        &mut self,
+        cur: Mask,
+        opp: Mask,
+        next: Mask,
+        rem: u32,
+        mut alpha: i8,
+        mut beta: i8,
+    ) -> i8 {
+        if self.aborted {
+            return 0;
+        }
+        self.nodes += 1;
+        if self.nodes >= self.max_nodes
+            || ((self.nodes & 4095) == 0 && self.stop.load(Ordering::Relaxed))
+        {
+            self.aborted = true;
+            return 0;
+        }
+
+        if rem == 0 {
+            return 0;
+        }
+        let possible = next & self.full;
+        if possible == 0 {
+            return 0;
+        }
+
+        // 1. Immediate win for `cur`
+        let cur_win = winning(self.h, cur) & self.full;
+        if (cur_win & possible) != 0 {
+            return 1;
+        }
+        if rem == 1 {
+            return 0; // last move wasn't a win -> draw
+        }
+
+        // 2. Forced block against `opp` immediate threats
+        let opp_win = winning(self.h, opp) & self.full;
+        let forced = opp_win & possible;
+        if forced != 0 {
+            if (forced & (forced - 1)) != 0 {
+                return -1; // double immediate threat -> `cur` loses!
+            }
+            let nx2 = after(next, forced);
+            return -self.negamax(opp, cur | forced, nx2, rem - 1, -beta, -alpha);
+        }
+
+        // 3. Filter out suicidal moves (directly below an `opp` winning cell)
+        let non_losing = possible & !(opp_win >> 1);
+        if non_losing == 0 {
+            return -1; // every move hands `opp` an immediate win
+        }
+
+        // 4. Transposition Table lookup (single-pass mirror canonicalization!)
+        let orig_alpha = alpha;
+        let orig_beta = beta;
+        let k1 = cur.wrapping_add(next);
+        let mc = mirror_mask(self.h, self.w, cur);
+        let mn = mirror_mask(self.h, self.w, next);
+        let k2 = mc.wrapping_add(mn);
+        let is_sym = k1 == k2;
+        let mirrored = k2 < k1;
+        let key = if mirrored { k2 } else { k1 };
+
+        let mut tt_best_col: u32 = 31;
+        if let Some((bound, val, bcol)) = self.tt.get(key) {
+            if bcol < self.w {
+                tt_best_col = if mirrored { self.w - 1 - bcol } else { bcol };
+            }
+            match bound {
+                BOUND_EXACT => return val,
+                BOUND_LOWER => {
+                    if val >= beta {
+                        return val;
+                    }
+                    if val > alpha {
+                        alpha = val;
+                    }
+                }
+                BOUND_UPPER => {
+                    if val <= alpha {
+                        return val;
+                    }
+                    if val < beta {
+                        beta = val;
+                    }
+                }
+                _ => {}
+            }
+            if alpha >= beta {
+                return alpha;
+            }
+        }
+
+        // 5. Sound C4Lang PL Leaf Oracles (`opp` just moved = Defender; `cur` to move = Attacker!)
+        if self.use_pl_oracles && self.h >= 4 && rem <= self.w * self.h - 4 {
+            if fast_c4lang_mu_oracle_h4(
+                self.h,
+                self.full,
+                self.top_row,
+                self.go_mask,
+                &self.col_masks,
+                opp,
+                cur,
+                next,
+                opp_win,
+            ) {
+                self.mu_hits += 1;
+                self.tt.store(key, BOUND_EXACT, -1, 31, rem);
+                return -1;
+            }
+            if alpha >= 0
+                && fast_c4lang_nu_oracle_h4(
+                    self.w,
+                    self.h,
+                    self.full,
+                    self.top_row,
+                    self.go_mask,
+                    &self.col_masks,
+                    opp,
+                    cur,
+                    next,
+                    opp_win,
+                )
+            {
+                self.nu_hits += 1;
+                self.tt.store(key, BOUND_UPPER, 0, 31, rem);
+                return 0;
+            }
+        }
+
+        // 6. Move generation, immediate double-threat win cutoff, symmetry dedup, & live-threat parity ordering
+        let empty = self.full ^ (cur | opp);
+        let pref_rows = if cur.count_ones() == opp.count_ones() {
+            self.odd_rows_mask
+        } else {
+            self.even_rows_mask
+        };
+        let half_w = (self.w + 1) / 2;
+        let mut moves = [(0i32, 0u32, 0u128); 32];
+        let mut nm = 0usize;
+        for idx in 0..self.w as usize {
+            let c = self.center_order[idx];
+            if is_sym && c >= half_w {
+                continue;
+            }
+            let b = non_losing & self.col_masks[c as usize];
+            if b != 0 {
+                let nc = cur | b;
+                let live_empty = empty ^ b;
+                let nw = winning(self.h, nc) & live_empty;
+                let nx_a = after(next, b) & self.full;
+                if rem >= 3 && (nw & nx_a).count_ones() >= 2 {
+                    let store_col = if mirrored { self.w - 1 - c } else { c };
+                    self.tt.store(key, BOUND_EXACT, 1, store_col, rem);
+                    return 1;
+                }
+                let score = if c == tt_best_col {
+                    -1_000_000
+                } else {
+                    let total_th = nw.count_ones() as i32;
+                    let parity_th = (nw & pref_rows).count_ones() as i32;
+                    let jitter = if self.tid == 0 {
+                        0
+                    } else {
+                        ((((key as u32) ^ (c.wrapping_mul(2654435761)) ^ (self.tid << 5)) & 3) as i32) - 1
+                    };
+                    -(total_th + 2 * parity_th) + jitter
+                };
+                moves[nm] = (score, c, b);
+                nm += 1;
+            }
+        }
+        // Small insertion sort (nm <= 16)
+        for i in 1..nm {
+            let cur_item = moves[i];
+            let mut j = i;
+            while j > 0 && moves[j - 1].0 > cur_item.0 {
+                moves[j] = moves[j - 1];
+                j -= 1;
+            }
+            moves[j] = cur_item;
+        }
+
+        let mut best_val: i8 = -1;
+        let mut best_c: u32 = moves[0].1;
+
+        for i in 0..nm {
+            let (_, c, b) = moves[i];
+            let nx2 = after(next, b);
+            let sc = -self.negamax(opp, cur | b, nx2, rem - 1, -beta, -alpha);
+            if self.aborted {
+                return 0;
+            }
+            if sc > best_val {
+                best_val = sc;
+                best_c = c;
+            }
+            if best_val > alpha {
+                alpha = best_val;
+            }
+            if alpha >= beta {
+                break;
+            }
+        }
+
+        let store_bound = if best_val <= orig_alpha {
+            BOUND_UPPER
+        } else if best_val >= orig_beta {
+            BOUND_LOWER
+        } else {
+            BOUND_EXACT
+        };
+        let store_col = if mirrored { self.w - 1 - best_c } else { best_c };
+        self.tt.store(key, store_bound, best_val, store_col, rem);
+        best_val
+    }
+}
+
+/// Run Lazy-SMP Zero-Window Alpha-Beta to test a specific goal:
+/// - `mode = "first"`: tests `FirstWins` (`score(root) >= +1`, window `[0, 1]`)
+/// - `mode = "second"`: tests `SecondWins` (`score(root) <= -1`, window `[-1, 0]`)
+/// - `mode = "exact"`: tests exact 3-way outcome (`[-1, 1]`)
+pub fn solve_ab_parallel(
+    w: u32,
+    h: u32,
+    mode: &str,
+    use_pl: bool,
+    tt_bits: u32,
+    threads: u32,
+    max_nodes_per_thread: u64,
+    verbose: bool,
+) -> (Option<i8>, u64, u64, u64, Arc<ABTT>, f64) {
+    let n_threads = if threads == 0 {
+        std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4)
+    } else {
+        threads
+    };
+    let (alpha0, beta0) = match mode {
+        "first" => (0i8, 1i8),   // returns 1 iff FirstWins, 0 otherwise
+        "second" => (-1i8, 0i8), // returns -1 iff SecondWins, 0 otherwise
+        "exact" => (-1i8, 1i8),
+        other => {
+            eprintln!("Unknown ab mode '{}'; use first|second|exact", other);
+            std::process::exit(1);
+        }
+    };
+    let next0 = bottom(h, w);
+    let rem0 = w * h;
+    let tt = Arc::new(ABTT::new(tt_bits));
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers_done = Arc::new(AtomicBool::new(false));
+    let tot_nodes = Arc::new(AtomicU64::new(0));
+    let tot_mu = Arc::new(AtomicU64::new(0));
+    let tot_nu = Arc::new(AtomicU64::new(0));
+    let answer = Arc::new(AtomicU64::new(0)); // 0=none, 1=-1, 2=0, 3=+1
+    let t0 = Instant::now();
+
+    std::thread::scope(|sc| {
+        if verbose {
+            let tt_hb = Arc::clone(&tt);
+            let done_hb = Arc::clone(&workers_done);
+            sc.spawn(move || {
+                let mut secs = 0u64;
+                while !done_hb.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    secs += 1;
+                    if secs % 15 == 0 && !done_hb.load(Ordering::Relaxed) {
+                        let dt = t0.elapsed().as_secs_f64();
+                        let used = tt_hb.approx_entries();
+                        println!(
+                            "  [ab hb {:>5.0}s] {}x{} {}: tt_used={} ({:.2}M slots)",
+                            dt,
+                            w,
+                            h,
+                            mode,
+                            used,
+                            used as f64 / 1e6
+                        );
+                    }
+                }
+            });
+        }
+
+        std::thread::scope(|wsc| {
+            for tid in 0..n_threads {
+                let tt_c = Arc::clone(&tt);
+                let stop_c = Arc::clone(&stop);
+                let tn = Arc::clone(&tot_nodes);
+                let tmu = Arc::clone(&tot_mu);
+                let tnu = Arc::clone(&tot_nu);
+                let ans = Arc::clone(&answer);
+                wsc.spawn(move || {
+                    let mut worker = FastABWorker::new(
+                        w,
+                        h,
+                        use_pl,
+                        tt_c,
+                        stop_c.clone(),
+                        tid,
+                        max_nodes_per_thread,
+                    );
+                    let v = worker.negamax(0, 0, next0, rem0, alpha0, beta0);
+                    if !worker.aborted {
+                        let enc = (v + 2) as u64; // 1, 2, 3
+                        ans.compare_exchange(0, enc, Ordering::Relaxed, Ordering::Relaxed).ok();
+                        stop_c.store(true, Ordering::Relaxed);
+                    }
+                    tn.fetch_add(worker.nodes, Ordering::Relaxed);
+                    tmu.fetch_add(worker.mu_hits, Ordering::Relaxed);
+                    tnu.fetch_add(worker.nu_hits, Ordering::Relaxed);
+                });
+            }
+        });
+        workers_done.store(true, Ordering::Relaxed);
+    });
+
+    let dt = t0.elapsed().as_secs_f64();
+    let enc = answer.load(Ordering::Relaxed);
+    let res = if enc == 0 { None } else { Some(enc as i8 - 2) };
+    (
+        res,
+        tot_nodes.load(Ordering::Relaxed),
+        tot_mu.load(Ordering::Relaxed),
+        tot_nu.load(Ordering::Relaxed),
+        tt,
+        dt,
+    )
+}
+
+/// Controlled A/B benchmark: Plain Alpha-Beta vs PL-Guided Alpha-Beta on `7x4`, `6x5`, `8x4`, `9x4`, `7x6`!
+pub fn run_ab_bench() {
+    let threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
+    println!("=== PL-GUIDED LAZY-SMP ALPHA-BETA BENCHMARK ({} threads, 8B ABTT) ===", threads);
+    let cases: &[(u32, u32, &str, u32, u64, &str)] = &[
+        (7, 4, "exact", 24, 20_000_000, "7x4  ExactDraw  [slean 507]"),
+        (6, 5, "exact", 24, 20_000_000, "6x5  ExactDraw  [slean 314]"),
+        (8, 4, "second", 25, 40_000_000, "8x4  SecondWins [slean 348]"),
+        (9, 4, "second", 25, 40_000_000, "9x4  SecondWins [slean 1.5k]"),
+        (7, 6, "first", 25, 40_000_000, "7x6  FirstWins  [slean 2.6k]"),
+    ];
+    for &(w, h, mode, tt_bits, budget, label) in cases {
+        for &(use_pl, tag) in &[(false, "NoPL"), (true, "+C4PL")] {
+            let (res, nodes, mu, nu, tt, dt) =
+                solve_ab_parallel(w, h, mode, use_pl, tt_bits, threads, budget, false);
+            let st = match (mode, res) {
+                ("first", Some(1)) => "FIRST_WINS!",
+                ("first", Some(_)) => "NOT_FIRST",
+                ("second", Some(-1)) => "SECOND_WINS!",
+                ("second", Some(_)) => "NOT_SECOND",
+                ("exact", Some(1)) => "EXACT_FIRST",
+                ("exact", Some(0)) => "EXACT_DRAW!",
+                ("exact", Some(-1)) => "EXACT_SECOND",
+                (_, None) => "BUDGET",
+                _ => "DONE",
+            };
+            println!(
+                "{:28} [{:5}] | {:12} | nodes={:<10} ({:5.2}M n/s) | tt={:<8} | mu={:<7} nu={:<7} | {:6.2}s",
+                label,
+                tag,
+                st,
+                nodes,
+                nodes as f64 / (dt * 1e6 + 1e-9),
+                tt.approx_entries(),
+                mu,
+                nu,
+                dt
+            );
+        }
+    }
+}
+
+/// Extract & typecheck a `C4Lang` `DagTree` proof directly from a solved `ABTT` (with on-demand
+/// re-verification via `FastABWorker` if a cache entry was evicted).
+pub fn extract_ab_dag(
+    w: u32,
+    h: u32,
+    tt: Arc<ABTT>,
+    first_wins: bool,
+) -> (Option<u32>, DagTree, usize) {
+    let full = rows(h, h, w);
+    let next0 = bottom(h, w);
+    let rem0 = w * h;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut worker = FastABWorker::new(w, h, true, Arc::clone(&tt), stop, 0, 50_000_000);
+
+    // Helper: pick winning reply `d` for `def` to move at `(def_m, att_m, next)` (cur=def, opp=att)
+    let pick_win_move = |wk: &mut FastABWorker, def_m: Mask, att_m: Mask, next: Mask| -> u32 {
+        let play = next & full;
+        let dw = winning(h, def_m) & play;
+        if dw != 0 {
+            return dw.trailing_zeros() / (h + 1);
+        }
+        let aw = winning(h, att_m) & play;
+        if aw != 0 {
+            return aw.trailing_zeros() / (h + 1);
+        }
+        let k1 = def_m.wrapping_add(next);
+        let k2 = mirror_mask(h, w, def_m).wrapping_add(mirror_mask(h, w, next));
+        let mirrored = k2 < k1;
+        let key = if mirrored { k2 } else { k1 };
+        let mut order: Vec<u32> = Vec::with_capacity(w as usize);
+        if let Some((_b, _v, bcol)) = wk.tt.get(key) {
+            if bcol < w {
+                let c = if mirrored { w - 1 - bcol } else { bcol };
+                if (next & column(h, h, c)) != 0 {
+                    order.push(c);
+                }
+            }
+        }
+        for c in 0..w {
+            if !order.contains(&c) && (next & column(h, h, c)) != 0 {
+                order.push(c);
+            }
+        }
+        let rem_cur = (full ^ (def_m | att_m)).count_ones();
+        for c in order {
+            let m = landing(h, next, c);
+            let nx2 = after(next, m);
+            let sc = -wk.negamax(att_m, def_m | m, nx2, rem_cur - 1, -1, 0);
+            if sc == 1 {
+                return c;
+            }
+        }
+        panic!("extract_ab_dag: no winning reply found at def={:#x} att={:#x}", def_m, att_m);
+    };
+
+    let (open_opt, root_m, root_o, root_nx) = if first_wins {
+        let c0 = pick_win_move(&mut worker, 0, 0, next0);
+        let b0 = landing(h, next0, c0);
+        (Some(c0), b0, 0u128, after(next0, b0))
+    } else {
+        (None, 0u128, 0u128, next0)
+    };
+
+    let cfg = PlanConfig {
+        try_steady: true,
+        try_safe_pairs: true,
+        try_pair_switch: true,
+        try_duel_groups: false,
+        try_handoff_exchange: false,
+        max_duel_cols: 0,
+        duel_cfg: DuelSolveConfig::default(),
+    };
+    let mut raw_entries: Vec<(Mask, Mask, Mask, Vec<(u32, DagReply)>)> = Vec::new();
+    let mut visited: HashSet<(Mask, Mask)> = HashSet::new();
+    let mut stack = vec![(root_m, root_o, root_nx)];
+
+    while let Some((def_m, att_m, next)) = stack.pop() {
+        if !visited.insert((def_m, att_m)) {
+            continue;
+        }
+        let mut replies = Vec::new();
+        let def_wins = winning(h, def_m) & full;
+        for c in 0..w {
+            let m = landing(h, next, c);
+            if m == 0 {
+                continue;
+            }
+            let att1 = att_m | m;
+            let nx1 = after(next, m);
+            assert!(!four(h, att1), "attacker won in extracted AB proof!");
+            if (def_wins & nx1) != 0 {
+                continue;
+            }
+            let d = pick_win_move(&mut worker, def_m, att1, nx1);
+            let md = landing(h, nx1, d);
+            let def2 = def_m | md;
+            let nx2 = after(nx1, md);
+            if four(h, def2) {
+                replies.push((c, DagReply::ToExpr(d, Box::new(C4Expr::StaticThreat(StaticTag::TooLate)))));
+                continue;
+            }
+            let g2 = Goal {
+                w,
+                h,
+                mine0: def2,
+                opp0: att1,
+                next0: nx2,
+                footprint: all_cols(w),
+                threats: ThreatMask::all(w, h),
+                tempo: TempoKind::ZERO,
+                kappa: Polarity::Mu,
+            };
+            if typecheck(&C4Expr::StaticThreat(StaticTag::TooLate), &g2) {
+                replies.push((c, DagReply::ToExpr(d, Box::new(C4Expr::StaticThreat(StaticTag::TooLate)))));
+                continue;
+            }
+            if let Some(plan) = synthesize_plan(&g2, cfg) {
+                if typecheck(&plan, &g2) {
+                    replies.push((c, DagReply::ToExpr(d, Box::new(plan))));
+                    continue;
+                }
+            }
+            // Reuse visited table entry or mirrored entry
+            let mdef2 = mirror_mask(h, w, def2);
+            let matt1 = mirror_mask(h, w, att1);
+            let (cm, co, is_mir) = if (mdef2, matt1) < (def2, att1) {
+                (mdef2, matt1, true)
+            } else {
+                (def2, att1, false)
+            };
+            if visited.contains(&(def2, att1)) {
+                replies.push((c, DagReply::ToTable(d)));
+            } else if is_mir && visited.contains(&(cm, co)) {
+                replies.push((c, DagReply::ToMirror(d)));
+            } else if is_mir {
+                let mnx2 = mirror_mask(h, w, nx2);
+                replies.push((c, DagReply::ToMirror(d)));
+                stack.push((cm, co, mnx2));
+            } else {
+                replies.push((c, DagReply::ToTable(d)));
+                stack.push((def2, att1, nx2));
+            }
+        }
+        raw_entries.push((def_m, att_m, next, replies));
+    }
+
+    raw_entries.sort_by_key(|&(m, _o, nx, _)| m.wrapping_add(nx));
+    fn build_bst(slice: &[(Mask, Mask, Mask, Vec<(u32, DagReply)>)]) -> DagTree {
+        if slice.len() == 1 {
+            let (m, o, nx, ref reps) = slice[0];
+            return DagTree::Entry { mine: m, opp: o, next: nx, replies: reps.clone() };
+        }
+        let mid = slice.len() / 2;
+        let key = slice[mid - 1].0.wrapping_add(slice[mid - 1].2);
+        DagTree::Split {
+            left: Box::new(build_bst(&slice[..mid])),
+            key,
+            right: Box::new(build_bst(&slice[mid..])),
+        }
+    }
+    let n = raw_entries.len();
+    let tree = build_bst(&raw_entries);
+    let root_goal = Goal {
+        w,
+        h,
+        mine0: root_m,
+        opp0: root_o,
+        next0: root_nx,
+        footprint: all_cols(w),
+        threats: ThreatMask::all(w, h),
+        tempo: TempoKind::ZERO,
+        kappa: Polarity::Mu,
+    };
+    assert!(
+        typecheck(&C4Expr::Dag(tree.clone()), &root_goal),
+        "extracted AB DagTree failed C4Lang typecheck!"
+    );
+    let _ = rem0;
+    (open_opt, tree, n)
+}
+
+/// CLI entrypoint for attacking any finite `W x H` frontier board with PL-Guided Lazy-SMP Alpha-Beta.
+pub fn run_ab_frontier(
+    w: u32,
+    h: u32,
+    mode: &str,
+    tt_bits: u32,
+    threads: u32,
+    budget_per_thread: u64,
+    out_lean: Option<&str>,
+) {
+    let tt_mb = ((1usize << tt_bits) * 8) as f64 / (1024.0 * 1024.0);
+    println!(
+        "=== AB-FRONTIER: {}x{} mode={} | {} cells ({}b/127b) | TT={:.0} MB (2^{}) | threads={} | budget/t={} ===",
+        w,
+        h,
+        mode,
+        w * h,
+        w * (h + 1),
+        tt_mb,
+        tt_bits,
+        threads,
+        budget_per_thread
+    );
+    let (res, nodes, mu, nu, tt, dt) =
+        solve_ab_parallel(w, h, mode, true, tt_bits, threads, budget_per_thread, true);
+    let st = match (mode, res) {
+        ("first", Some(1)) => "PROVED FirstWins!!",
+        ("first", Some(_)) => "DISPROVED FirstWins (Draw/Second)",
+        ("second", Some(-1)) => "PROVED SecondWins!!",
+        ("second", Some(_)) => "DISPROVED SecondWins (First/Draw)",
+        ("exact", Some(1)) => "EXACT FirstWins!!",
+        ("exact", Some(0)) => "EXACT Draw!!",
+        ("exact", Some(-1)) => "EXACT SecondWins!!",
+        _ => "BUDGET",
+    };
+    println!(
+        "RESULT {}x{} {}: {} | nodes={} ({:.2}M n/s) | tt={} | mu={} nu={} | {:.2}s",
+        w,
+        h,
+        mode,
+        st,
+        nodes,
+        nodes as f64 / (dt * 1e6 + 1e-9),
+        tt.approx_entries(),
+        mu,
+        nu,
+        dt
+    );
+    if let Some(path) = out_lean {
+        let win_side = match (mode, res) {
+            ("first", Some(1)) | ("exact", Some(1)) => Some(true),
+            ("second", Some(-1)) | ("exact", Some(-1)) => Some(false),
+            _ => None,
+        };
+        if let Some(first_wins) = win_side {
+            println!("Extracting & C4Lang-typechecking Lean 4 DagTree proof...");
+            let (open_opt, tree, n_dag) = extract_ab_dag(w, h, tt, first_wins);
+            println!("TYPECHECKED C4Lang DagTree: {} entries (open={:?})!", n_dag, open_opt);
+            let ns = format!("LeanC4PL.Exports.B{}x{}_{}", w, h, mode);
+            let thm = format!("board_{}x{}_{}", w, h, mode);
+            let src = c4pl_export::emit_dag_board_proof(
+                &ns, &thm, w, h, open_opt, Polarity::Mu, &tree, 32,
+            );
+            std::fs::write(path, src).expect("failed writing Lean 4 proof");
+            println!("Wrote Lean 4 proof -> {}", path);
+        }
+    }
+}

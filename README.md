@@ -4,23 +4,42 @@ A Programming-Languages-backed Connect Four strategy discovery engine (Rust) pai
 
 Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v4.36.0`) `leanchecker` **and** independent `slean` (`vjeux/slean:v4.36.0-slean.1.22.0`) with `#print axioms` strictly in `{propext, Classical.choice, Quot.sound}` — zero `sorry`, zero `native_decide`, zero custom axioms.
 
-## Highlights
+## Dual-Engine PL-Backed Architecture
 
-- **Unchanged TCB:** `lean/Connect4/Rules.lean` is byte-identical to upstream `vjeux/slean-connect4/Connect4/Rules.lean` (`sha256: a2e1cb29f9a24f8f6ec02bc965e3eb1e2394eeae7ff0a81809f7e36168b84c29`).
-- **One-Time Type Soundness (`LeanC4PL/Soundness.lean`):** Proves `C4Lang` bidirectional typechecking (`ClaimEven`, `Pair`, `Switch`, `StaticThreat` [`TooLate`, `SafePairs`, `Steady`], `Duel`, Separation-Logic `Frame`, Linear-Logic `Handoff`, `Exchange`, `DagTree`, `Mirror`, `Shift`) sound once in Lean 4 against `Connect4/Rules.lean`. Any Rust search or synthesis bug can only cause Lean to reject an export.
-- **Formally Verified Two-Ended Infinite-Height Calculus (`LeanC4PL/Band.lean`):** Certifies strategies simultaneously for all heights $H(m) = K + 2m + T$ ($m \ge 2$) with $K$ exact bottom rows, $2m$ symbolic middle rows, and $T$ exact top rows, using `TopClaimEven`, structural mirror symmetry (`eqColsRev`), and sharded $O(\log N)$ balanced trees. Certified theorems in `AuditAll.lean`:
+`c4pl` pairs a **one-time kernel-verified Lean 4 soundness layer** (`LeanC4PL`) with two specialized Rust search engines — both targeting the unchanged `Connect4/Rules.lean` TCB (`sha256: a2e1cb29...`) and passing both official `leanchecker` and independent `slean`:
+
+| Layer | **Finite Row×Col Engine** (`fast_ab.rs` + `dfpn.rs`) | **Infinite-Height Band Engine** (`band_opt.rs` + `Band.lean`) |
+|---|---|---|
+| **Target** | Exact finite `W × H` boards (`W·(H+1) ≤ 127` bits, covering **14 / 20** open boards in `4–12 × 4–12`) | All heights $H(m) = K + 2m + T$ ($\forall m \ge 2$) simultaneously |
+| **Formal Calculus** | `C4Lang` (`ClaimEven`, `Pair`, `Switch`, `TooLate`, `SafePairs`, `Steady`, `Duel`, `Frame`, `Handoff`, `DagTree`, `Mirror`) | Two-ended symbolic `Band.lean` ($K$ bottom + $2m$ middle + $T$ top, `TopClaimEven`, `eqColsRev`) |
+| **Search & Memory** | Lock-free Lazy-SMP zero-window Alpha-Beta (`ABTT`) & cooperative `df-pn` (`PackedTT`) at **8 B/entry** (8B slots / 64 GB RAM) | 256-shard cooperative `df-pn` (`SharedBandTT`) with 64-byte cache-line `PackedBandKey` (**82.1 B/state**) |
+| **PL Pruning Mechanism** | Sound `h ≥ 4` `Mu`/`Nu` `TooLate` (`threats_safe_late`) + 2/4/6-odd-column `PairClaimEven` leaf oracles | `+EvenFree`, `FR=1` (`H_lo = K + 4`), `TopQuietAll`, middle-boundary `p_sure` + `INNER` |
+| **Proof Export** | Direct `C4Lang`-typechecked `DagTree` → Lean 4 (`extract_ab_dag` / `extract_dag`) | Sharded $O(\log N)$ balanced tree → Lean 4 (`Band*Cert.lean`) |
+
+## Verified Wins
+
+### 1. Finite-Board PL Wins (`fast_ab.rs`, `GATE3_REPORT.md`, `B7x6CompactCert.lean`)
+
+- **Controlled `NoPL` vs `+C4PL` Alpha-Beta A/B (`ab-bench`, 4 threads, identical 8B `ABTT` & move ordering):**
+  - **`7×4` Exact Draw:** `49.5M → 11.0M` nodes (**4.49× fewer nodes**), `15.4M → 6.18M` TT entries (**2.49× less RAM**), `13.73s → 4.07s` (**3.37× faster**).
+  - **`6×5` Exact Draw:** `36.6M → 13.2M` nodes (**2.77× fewer nodes**), `14.0M → 6.60M` TT entries (**2.12× less RAM**), `8.78s → 4.06s` (**2.16× faster**).
+  - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL` **PROVED `SecondWins`** in **`10.01s`** (`25.8M` nodes, **`>6.2×` fewer nodes**, `1.94M` PL leaf hits) and extracted a `C4Lang`-typechecked `DagTree` proof end-to-end.
+- **Compact Certified `7×6` Proof (`LeanC4PL/Exports/B7x6CompactCert.lean`):** Compresses `FirstWins 7 6` from **2,562** raw DAG entries to **1,512** verified DAG entries (**−41.0%** smaller Lean proof).
+- **Automated Midgame Rule Discovery (`GATE3_REPORT.md`, `LeanC4PL/Exports/DiscoveredRules.lean`):** Across 600 sampled midgame positions from 6 corpora (`7x6`, `8x7`, `8x8`, `10x4`, `6x5`, `7x4`):
+  - Reconstructed 3-col baseline (20k nodes, 300 states): **239 / 600** (39.8%) settled.
+  - Reconstructed 4-col baseline (20k nodes, 300 states): **363 / 600** (60.5%) settled.
+  - `c4pl` matched 4-col (20k nodes, 300 states): **384 / 600** (64.0%) settled (**+21** over matched 4-col baseline, including **+13** on `8x8` and **+7** on `8x7`).
+  - Published `c4pl` (40k nodes, 600 states): **386 / 600** (64.3%) settled — **147 / 361 (40.7%)** of 3-col-unsettled positions, with 30 top ROI rules certified in Lean 4 (`Est Ops` in `GATE3_REPORT.md` are static estimates).
+
+### 2. Infinite-Height Band Wins (`Band.lean`, `PARETO_REPORT.md`)
+
+- **Formally Verified Two-Ended Infinite-Height Theorems (`AuditAll.lean`, 137/137 dual-verified Lean jobs):**
   - `not_firstWins_4_even_all` ($\forall m \ge 2,\; \neg\text{FirstWins}\; 4\; (2 + 2m + 0)$)
   - `not_firstWins_5_even_all` ($\forall m \ge 2,\; \neg\text{FirstWins}\; 5\; (2 + 2m + 0)$)
   - `not_firstWins_4_even_band` ($\forall m \ge 2,\; \neg\text{FirstWins}\; 4\; (2 + 2m + 2)$)
   - `not_firstWins_4_odd_band` ($\forall m \ge 2,\; \neg\text{FirstWins}\; 4\; (3 + 2m + 2)$, **839** states, 2 shards — odd heights!)
   - `not_firstWins_5_even_band` ($\forall m \ge 2,\; \neg\text{FirstWins}\; 5\; (2 + 2m + 2)$, **3,654** states, 4 shards)
   - `not_firstWins_6_even_band` ($\forall m \ge 2,\; \neg\text{FirstWins}\; 6\; (2 + 2m + 2)$, **9,246** states, 8 shards)
-- **Automated Midgame Rule Discovery (`GATE3_REPORT.md`, `LeanC4PL/Exports/DiscoveredRules.lean`):** Across 600 sampled midgame positions from 6 corpora (`7x6`, `8x7`, `8x8`, `10x4`, `6x5`, `7x4`):
-  - Reconstructed 3-col baseline (20k nodes, 300 states): **239 / 600** (39.8%) settled.
-  - Reconstructed 4-col baseline (20k nodes, 300 states): **363 / 600** (60.5%) settled.
-  - `c4pl` matched 4-col (20k nodes, 300 states): **384 / 600** (64.0%) settled (**+21** over matched 4-col baseline, including **+13** on `8x8` and **+7** on `8x7`).
-  - Published `c4pl` (40k nodes, 600 states): **386 / 600** (64.3%) settled — **147 / 361 (40.7%)** of 3-col-unsettled positions, including **76.0% (19/25)** on `8x8` and **28.9% (24/83)** on `6x5`, with 30 top ROI rules certified in Lean 4 (`Est Ops` in `GATE3_REPORT.md` are static estimates).
-- **Compact Certified `7×6` Proof (`LeanC4PL/Exports/B7x6CompactCert.lean`):** Compresses `FirstWins 7 6` from **2,562** raw DAG entries to **1,512** verified DAG entries (**41.0%** entry reduction).
 
 ## Controlled Two-Ended (`T = 2`) vs Bottom-Only (`T = 0`) Ablation (`band-ablation`)
 
@@ -37,7 +56,7 @@ All runs use identical `Band.lean` base rules (`EF = false, FR = false`) and a m
 | `6-col even` (`SecondWins`) | $K=6, T=0$ / $K=4, T=2$ | 6 | `BUDGET` | ~16s | 2,000,000 | — |
 | `6-col even` (`SecondWins`) | $K=2, T=4$ | 6 | `DISPROVED` | 0.26s | 36,201 | — |
 
-Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ also prove (773 / 1,318 states). On 7-col full-center-column `FirstWins` (`band-seven-full`), extending the solver with exact middle-boundary wins, `pf1` (`MidEvenShifted → K+2m-2`), and `INNER` horizontal middle wins reaches `pn=5,301, dn=71,446` at `25M` nodes on `7×(6+2m+4)`, isolating turn-taking `TEMPO` and `stuck` threat-blocking as the remaining rules needed to close it.
+Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ also prove (773 / 1,318 states). On 7-col full-center-column `FirstWins` (`band-seven-full`), extending the solver with exact middle-boundary wins (`K+3` odd-middle discs), `pf1` (`MidEvenShifted → K+2m-2`), and `INNER` horizontal middle wins reaches `pn=5,301, dn=71,446` at `25M` nodes on `7×(6+2m+4)`, isolating turn-taking `TEMPO` and `stuck` threat-blocking as the remaining rules needed to close it.
 
 ## Experimental `+EvenFree + FR=1` (`H_lo = K + 4`) Open-Conjecture Probes (`band-8-attack`)
 
@@ -53,10 +72,10 @@ The experimental Rust solver extends `Band` with even-row free moves (`MidEven -
 ## Repository Layout
 
 - `crates/c4pl-core/` — `C4Lang` AST, bitboards, exact Rust mirror of `LeanC4PL/Typecheck.lean`, and unit/negative tests
-- `crates/c4pl-oracle/` — Local `Duel` solver, compositional `Frame`/`Handoff`/`Exchange` synthesizer, exact solver
+- `crates/c4pl-oracle/` — Local `Duel` solver, compositional `Frame`/`Handoff`/`Exchange` synthesizer, exact solver (with fail-soft alpha-beta TT bounds)
 - `crates/c4pl-miner/` — Strategy DAG compressor and rule miner (`GATE3_REPORT.md`)
 - `crates/c4pl-export/` — Sharded Lean 4 proof emitter
-- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `band-discover`, `band-export-opt`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-8-attack`, `band-pareto`, `dfpn-probe`, `window-probe`)
+- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `ab-bench`, `ab-frontier`, `finite-bench`, `finite-frontier`, `band-discover`, `band-export-opt`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-8-attack`, `band-pareto`, `dfpn-probe`, `window-probe`)
 - `lean/Connect4/Rules.lean` — Unchanged TCB rules (MIT, upstream `vjeux/slean-connect4`)
 - `lean/LeanC4PL/` — Formal `C4Lang` typechecker, soundness proof, two-ended `Band` calculus, differential tests, certified exports, and `AuditAll.lean`
 - `RECON.md`, `GATE3_REPORT.md`, `PARETO_REPORT.md`, `LICENSE` — Recon notes, Gate 3 report, 4.98B-node Spot Pareto & frontier report, MIT license & upstream attribution

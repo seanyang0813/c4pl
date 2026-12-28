@@ -2,6 +2,7 @@ mod band;
 mod band_opt;
 mod dfpn;
 mod difftest;
+mod fast_ab;
 
 use c4pl_core::bits::*;
 use c4pl_core::syntax::*;
@@ -29,6 +30,8 @@ fn main() {
         eprintln!("  c4pl-cli band-opt-probe");
         eprintln!("  c4pl-cli dfpn-probe");
         eprintln!("  c4pl-cli bench-tt");
+        eprintln!("  c4pl-cli ab-bench");
+        eprintln!("  c4pl-cli ab-frontier <w> <h> <first|second|exact> <tt_bits> <threads> <budget_per_thread>");
         std::process::exit(1);
     }
 
@@ -64,6 +67,28 @@ fn main() {
         "dfpn-probe" => dfpn::run_probe_big(),
         "window-probe" => dfpn::run_window_probe(),
         "bench-tt" => dfpn::run_bench_tt(),
+        "finite-bench" => dfpn::run_finite_bench(),
+        "finite-frontier" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let h = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let mode = args.get(4).map(|s| s.as_str()).unwrap_or("second");
+            let tt_bits = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(24);
+            let threads = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let budget = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(20_000_000);
+            let out = args.get(8).map(|s| s.as_str());
+            dfpn::run_finite_frontier_clean(w, h, mode, tt_bits, threads, budget, out);
+        }
+        "ab-bench" => fast_ab::run_ab_bench(),
+        "ab-frontier" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let h = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let mode = args.get(4).map(|s| s.as_str()).unwrap_or("second");
+            let tt_bits = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(24);
+            let threads = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let budget = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(50_000_000);
+            let out = args.get(8).map(|s| s.as_str());
+            fast_ab::run_ab_frontier(w, h, mode, tt_bits, threads, budget, out);
+        }
         other => {
             eprintln!("Unknown command: {}", other);
             std::process::exit(1);

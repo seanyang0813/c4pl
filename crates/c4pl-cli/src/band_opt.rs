@@ -3603,6 +3603,9 @@ impl SevenFullSolver {
                         // Uninterrupted MidEven -> Top(0):
                         // `p` has every odd middle row `K+1, K+3, ..., K+2m-1`!
                         plo |= 1u128 << bit(self.h_lo, c, self.k + 1);
+                        if self.k + 3 < self.h_lo {
+                            plo |= 1u128 << bit(self.h_lo, c, self.k + 3);
+                        }
                         ptop |= 1u128 << bit(self.t + 3, c, 0); // row K+2m-3
                         ptop |= 1u128 << bit(self.t + 3, c, 2); // row K+2m-1
                         odd_cols |= 1u16 << c;

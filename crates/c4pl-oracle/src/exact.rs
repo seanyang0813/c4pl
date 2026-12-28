@@ -9,7 +9,7 @@ pub struct ExactSolver {
     pub w: u32,
     pub h: u32,
     board: Mask,
-    tt: HashMap<(Mask, Mask), i8>,
+    tt: HashMap<(Mask, Mask), (i8, i8)>,
     pub nodes: u64,
     pub node_limit: u64,
     pub aborted: bool,
@@ -35,7 +35,7 @@ impl ExactSolver {
         if self.aborted { None } else { Some(v) }
     }
 
-    fn negamax(&mut self, cur: Mask, opp: Mask, next: Mask, mut alpha: i8, beta: i8) -> i8 {
+    fn negamax(&mut self, cur: Mask, opp: Mask, next: Mask, mut alpha: i8, mut beta: i8) -> i8 {
         if self.aborted {
             return 0;
         }
@@ -63,6 +63,9 @@ impl ExactSolver {
             return -self.negamax(opp, cur | m, nx2, -beta, -alpha);
         }
 
+        let orig_alpha = alpha;
+        let orig_beta = beta;
+
         // Canonical key modulo horizontal mirror
         let key = {
             let k1 = (cur, cur | opp);
@@ -71,8 +74,22 @@ impl ExactSolver {
             let k2 = (mc, mo);
             if k2 < k1 { k2 } else { k1 }
         };
-        if let Some(&v) = self.tt.get(&key) {
-            return v;
+        if let Some(&(lo, hi)) = self.tt.get(&key) {
+            if lo >= beta {
+                return lo;
+            }
+            if hi <= alpha {
+                return hi;
+            }
+            if lo > alpha {
+                alpha = lo;
+            }
+            if hi < beta {
+                beta = hi;
+            }
+            if alpha >= beta {
+                return alpha;
+            }
         }
 
         // Center-first move ordering
@@ -110,7 +127,19 @@ impl ExactSolver {
             }
         }
         if self.tt.len() < 2_000_000 {
-            self.tt.insert(key, best);
+            let entry = self.tt.entry(key).or_insert((-1, 1));
+            if best <= orig_alpha {
+                if best < entry.1 {
+                    entry.1 = best;
+                }
+            } else if best >= orig_beta {
+                if best > entry.0 {
+                    entry.0 = best;
+                }
+            } else {
+                entry.0 = best;
+                entry.1 = best;
+            }
         }
         best
     }
