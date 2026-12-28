@@ -210,7 +210,7 @@ pub fn fast_victor_set_cover_h4(
     let odd_top = low_all & top_row;
 
     let k_odd = odd_top.count_ones() as usize;
-    if (k_odd & 1) != 0 {
+    if (k_odd & 1) != 0 && def_win == 0 {
         return (false, false);
     }
 
@@ -256,7 +256,7 @@ pub fn fast_victor_set_cover_h4(
         n_cols += 1;
     }
 
-    if n_odd > 8 {
+    if n_odd > 9 {
         return (false, false);
     }
 
@@ -278,12 +278,97 @@ pub fn fast_victor_set_cover_h4(
         total_def_ce |= even_base_def[ei];
     }
 
+    let ae_above_of = |def_ce: Mask| -> Mask {
+        let mut sw = def_win & def_ce;
+        let mut ab = 0u128;
+        while sw != 0 {
+            let b = sw & sw.wrapping_neg();
+            sw ^= b;
+            let bi = b.trailing_zeros();
+            let c = (bi / stride) as usize;
+            ab |= (col_masks[c] & full) & (!0u128 << (bi + 1));
+        }
+        ab
+    };
+
     if n_odd > 0 {
         let mut odd_remaining_mask: u32 = 0;
         let mut unpaired_odd_bits = 0u128;
         for &oi in &odd_indices[..n_odd] {
             odd_remaining_mask |= 1u32 << oi;
             unpaired_odd_bits |= cols[oi].above;
+        }
+
+        // Allis `ClaimOdd` / odd-threat parity flip:
+        // When `n_odd` is ODD (e.g. FirstWins on an even-cell board like 7x6 / 8x7 / 9x8 / 10x8!),
+        // pair ONE odd column `i` with ONE even column `j` containing a `def_win` square at an
+        // odd offset `d in {1, 3, 5}`: both branches turn `i` even and flip `j` so `on_top_v`
+        // stops strictly at `def_win`!
+        if (n_odd & 1) != 0 {
+            let mut best_cand: Option<CrossCand> = None;
+            let mut best_score = u32::MAX;
+            let mut best_i = 0usize;
+            let mut best_j = 0usize;
+
+            for &ei in &even_indices[..n_even] {
+                if (def_win & cols[ei].above) == 0 {
+                    continue;
+                }
+                let base_att_wo_j = total_att & !even_base_att[ei];
+                let base_def_wo_j = total_def_ce & !even_base_def[ei];
+                for &oi in &odd_indices[..n_odd] {
+                    let max_d = cols[oi].rem.min(cols[ei].rem).min(5);
+                    let mut d = 1u32;
+                    while d <= max_d {
+                        if let Some(cand) = build_cross_cand(
+                            h,
+                            full,
+                            top_row,
+                            go_mask,
+                            def_win,
+                            &cols[oi],
+                            &cols[ei],
+                            d,
+                        ) {
+                            let cur_att = base_att_wo_j | cand.att_bits;
+                            if lines_in(1, cur_att) == 0 {
+                                let eval_att = cur_att | (unpaired_odd_bits ^ cols[oi].above);
+                                let ae_ab = ae_above_of(base_def_wo_j | cand.def_ce_bits);
+                                let kh = cand.kill_h | lines_at(stride, ae_ab);
+                                let ku = cand.kill_u | lines_at(stride + 1, ae_ab);
+                                let kd = cand.kill_d | lines_at(h, ae_ab);
+                                let surv = (lines_in(stride, eval_att) & !kh).count_ones()
+                                    + (lines_in(stride + 1, eval_att) & !ku).count_ones()
+                                    + (lines_in(h, eval_att) & !kd).count_ones();
+                                let sc = surv * 8 + d;
+                                if sc < best_score {
+                                    best_score = sc;
+                                    best_cand = Some(cand);
+                                    best_i = oi;
+                                    best_j = ei;
+                                }
+                            }
+                        }
+                        d += 2;
+                    }
+                }
+            }
+
+            let Some(cand) = best_cand else {
+                return (false, false);
+            };
+            odd_remaining_mask ^= 1u32 << best_i;
+            unpaired_odd_bits ^= cols[best_i].above;
+            used_mask |= (1u32 << best_i) | (1u32 << best_j);
+            total_att = (total_att & !even_base_att[best_j]) | cand.att_bits;
+            total_def_ce = (total_def_ce & !even_base_def[best_j]) | cand.def_ce_bits;
+            total_kill_h |= cand.kill_h;
+            total_kill_u |= cand.kill_u;
+            total_kill_d |= cand.kill_d;
+            if cand.pair_opt_a != 0 && n_pair_opts < 4 {
+                pair_opts[n_pair_opts] = (cand.pair_opt_a, cand.pair_opt_b);
+                n_pair_opts += 1;
+            }
         }
 
         while odd_remaining_mask != 0 {
@@ -315,9 +400,10 @@ pub fn fast_victor_set_cover_h4(
                         let cur_att = total_att | cand.att_bits;
                         if lines_in(1, cur_att) == 0 {
                             let eval_att = cur_att | (unpaired_odd_bits ^ cols[j].above);
-                            let kh = total_kill_h | cand.kill_h;
-                            let ku = total_kill_u | cand.kill_u;
-                            let kd = total_kill_d | cand.kill_d;
+                            let ae_ab = ae_above_of(total_def_ce | cand.def_ce_bits);
+                            let kh = total_kill_h | cand.kill_h | lines_at(stride, ae_ab);
+                            let ku = total_kill_u | cand.kill_u | lines_at(stride + 1, ae_ab);
+                            let kd = total_kill_d | cand.kill_d | lines_at(h, ae_ab);
                             let surv = (lines_in(stride, eval_att) & !kh).count_ones()
                                 + (lines_in(stride + 1, eval_att) & !ku).count_ones()
                                 + (lines_in(h, eval_att) & !kd).count_ones();
@@ -385,7 +471,11 @@ pub fn fast_victor_set_cover_h4(
         if (rem_v | rem_h | rem_u | rem_d) == 0 {
             break;
         }
-        let cur_surv = rem_h.count_ones() + rem_u.count_ones() + rem_d.count_ones();
+        let cur_ae_ab = ae_above_of(total_def_ce);
+        let cur_live_h = rem_h & !lines_at(stride, cur_ae_ab);
+        let cur_live_u = rem_u & !lines_at(stride + 1, cur_ae_ab);
+        let cur_live_d = rem_d & !lines_at(h, cur_ae_ab);
+        let cur_surv = cur_live_h.count_ones() + cur_live_u.count_ones() + cur_live_d.count_ones();
         if rem_v != 0 || cur_surv == 0 {
             break;
         }
@@ -399,9 +489,9 @@ pub fn fast_victor_set_cover_h4(
             if ((used_mask >> i) & 1) != 0 || cols[i].rem < 2 {
                 continue;
             }
-            let col_touch = (rem_h & lines_at(stride, cols[i].above))
-                | (rem_u & lines_at(stride + 1, cols[i].above))
-                | (rem_d & lines_at(h, cols[i].above));
+            let col_touch = (cur_live_h & lines_at(stride, cols[i].above))
+                | (cur_live_u & lines_at(stride + 1, cols[i].above))
+                | (cur_live_d & lines_at(h, cols[i].above));
             if col_touch == 0 {
                 continue;
             }
@@ -428,9 +518,11 @@ pub fn fast_victor_set_cover_h4(
                     ) {
                         let new_att = (total_att & !(even_base_att[i] | even_base_att[j])) | cand.att_bits;
                         if lines_in(1, new_att) == 0 {
-                            let kh = total_kill_h | cand.kill_h;
-                            let ku = total_kill_u | cand.kill_u;
-                            let kd = total_kill_d | cand.kill_d;
+                            let new_def_ce = (total_def_ce & !(even_base_def[i] | even_base_def[j])) | cand.def_ce_bits;
+                            let ae_ab = ae_above_of(new_def_ce);
+                            let kh = total_kill_h | cand.kill_h | lines_at(stride, ae_ab);
+                            let ku = total_kill_u | cand.kill_u | lines_at(stride + 1, ae_ab);
+                            let kd = total_kill_d | cand.kill_d | lines_at(h, ae_ab);
                             let ns = (lines_in(stride, new_att) & !kh).count_ones()
                                 + (lines_in(stride + 1, new_att) & !ku).count_ones()
                                 + (lines_in(h, new_att) & !kd).count_ones();
@@ -460,6 +552,12 @@ pub fn fast_victor_set_cover_h4(
         rem_h = lines_in(stride, total_att) & !total_kill_h;
         rem_u = lines_in(stride + 1, total_att) & !total_kill_u;
         rem_d = lines_in(h, total_att) & !total_kill_d;
+        if rem_v == 0
+            && four(h, def_m | total_def_ce)
+            && aftereven_kills_all(h, def_m, total_def_ce, rem_v, rem_h, rem_u, rem_d)
+        {
+            return (true, true);
+        }
     }
 
     if (rem_v | rem_h | rem_u | rem_d) == 0 {

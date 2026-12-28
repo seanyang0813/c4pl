@@ -1587,7 +1587,7 @@ impl DfpnBigSolver {
         if mu || (check_nu && nu) {
             return (mu, nu);
         }
-        if rem_sub >= 6 && (rem_sub & 1) == 0 {
+        if rem_sub >= 6 && ((rem_sub & 1) == 0 || dw != 0) {
             let (v_mu, v_nu) = crate::victor::fast_victor_set_cover_h4(
                 self.h, sub_full, top, go, &self.col_masks, dm, am, nx, dw, true,
             );
@@ -1601,9 +1601,12 @@ impl DfpnBigSolver {
         (false, false)
     }
 
-    /// O(1) Compositional `Frame(Leaf_L, Leaf_R)` oracle (`rem` even >= 8, `att_m` to move):
+    /// O(1) Compositional `Frame(Leaf_L, Leaf_R)` oracle (`rem >= 8`, even OR odd!, `att_m` to move):
     /// Splits at any zero-crossing cut `s` and checks if Defender (`def_m`) settles `L` and `R`
-    /// independently via `TooLate` / `EqualColPair` / `Victor`!
+    /// independently via `TooLate` / `EqualColPair` / `Victor`:
+    /// - Both even: `(mu_l && (mu_r || nu_r)) || (mu_r && (mu_l || nu_l))` -> `Mu`; `nu_l && nu_r` -> `Nu`.
+    /// - One even (`E`), one odd (`O`): `(mu_e || nu_e) && mu_o` -> `Mu` (`def` wins strictly before `O` fills!).
+    /// - Both odd: `mu_l && mu_r` -> `Mu`.
     #[inline]
     fn fast_frame_leaf_h4(
         &self,
@@ -1626,18 +1629,20 @@ impl DfpnBigSolver {
             let r_full = self.full ^ l_full;
             let rem_l = (empty & l_full).count_ones();
             let rem_r = rem - rem_l;
-            if rem_l < 2 || rem_r < 2 || (rem_l & 1) != 0 {
+            if rem_l < 2 || rem_r < 2 {
                 continue;
             }
-            let (mu_l, nu_l) = self.fast_sub_leaf_h4(l_full, def_m, att_m, next, rem_l, true);
-            if !mu_l && !nu_l {
+            let l_even = (rem_l & 1) == 0;
+            let r_even = (rem_r & 1) == 0;
+            let (mu_l, nu_l) = self.fast_sub_leaf_h4(l_full, def_m, att_m, next, rem_l, l_even);
+            if !mu_l && !(l_even && nu_l) {
                 continue;
             }
-            let (mu_r, nu_r) = self.fast_sub_leaf_h4(r_full, def_m, att_m, next, rem_r, true);
-            if (mu_l && (mu_r || nu_r)) || (mu_r && (mu_l || nu_l)) {
+            let (mu_r, nu_r) = self.fast_sub_leaf_h4(r_full, def_m, att_m, next, rem_r, r_even);
+            if (mu_l && (mu_r || (r_even && nu_r))) || (mu_r && (mu_l || (l_even && nu_l))) {
                 return (true, true);
             }
-            if check_nu && nu_l && nu_r {
+            if check_nu && l_even && r_even && nu_l && nu_r {
                 return (false, true);
             }
         }
@@ -1734,7 +1739,7 @@ impl DfpnBigSolver {
                     let att_holds = if self.h <= 3 {
                         fast_col_pairs_nu_h3(self.w, self.h, self.full, att_m, def_m, next)
                     } else {
-                        let (_, nu_hit) = fast_c4lang_mu_nu_oracle_h4(
+                        let (mu_hit, nu_hit) = fast_c4lang_mu_nu_oracle_h4(
                             self.h,
                             self.full,
                             self.top_row,
@@ -1746,10 +1751,10 @@ impl DfpnBigSolver {
                             att_wins_all,
                             true,
                         );
-                        if nu_hit {
+                        if mu_hit || nu_hit {
                             true
-                        } else if rem >= 10 && (rem & 1) == 0 {
-                            let (_, v_nu) = crate::victor::fast_victor_set_cover_h4(
+                        } else if rem >= 6 && ((rem & 1) == 0 || att_wins_all != 0) {
+                            let (v_mu, v_nu) = crate::victor::fast_victor_set_cover_h4(
                                 self.h,
                                 self.full,
                                 self.top_row,
@@ -1761,11 +1766,13 @@ impl DfpnBigSolver {
                                 att_wins_all,
                                 true,
                             );
-                            if v_nu {
+                            if v_mu || v_nu {
                                 true
+                            } else if rem >= 8 {
+                                let (f_mu, f_nu) = self.fast_frame_leaf_h4(att_m, def_m, next, rem, true);
+                                f_mu || f_nu
                             } else {
-                                let (_, f_nu) = self.fast_frame_leaf_h4(att_m, def_m, next, rem, true);
-                                f_nu
+                                false
                             }
                         } else {
                             false
@@ -1807,7 +1814,7 @@ impl DfpnBigSolver {
                     );
                     if mu_hit || (!self.win_goal && nu_hit) {
                         true
-                    } else if rem >= 10 && (rem & 1) == 0 {
+                    } else if rem >= 6 && ((rem & 1) == 0 || def_wins_all != 0) {
                         let (v_mu, v_nu) = crate::victor::fast_victor_set_cover_h4(
                             self.h,
                             self.full,
@@ -1822,9 +1829,11 @@ impl DfpnBigSolver {
                         );
                         if v_mu || (!self.win_goal && v_nu) {
                             true
-                        } else {
+                        } else if rem >= 8 {
                             let (f_mu, f_nu) = self.fast_frame_leaf_h4(def_m, att_m, next, rem, !self.win_goal);
                             f_mu || (!self.win_goal && f_nu)
+                        } else {
+                            false
                         }
                     } else {
                         false
@@ -1833,6 +1842,13 @@ impl DfpnBigSolver {
                 if ok {
                     self.oracle_hits += 1;
                     self.tt.insert(key, INF, 0);
+                    return;
+                }
+                if self.h >= 4 && rem >= 8 && att_m.count_ones() >= 3
+                    && self.fast_frame_tss_win_h4(att_m, def_m, next, rem)
+                {
+                    self.refute_hits += 1;
+                    self.tt.insert(key, 0, INF);
                     return;
                 }
             }
@@ -1874,7 +1890,11 @@ impl DfpnBigSolver {
                 self.forced_hits += 1;
             } else {
                 let non_suicidal = play & !(att_wins_all >> 1);
-                let cand = if non_suicidal != 0 { non_suicidal } else { play };
+                if non_suicidal == 0 {
+                    self.tt.insert(key, INF, 0);
+                    return;
+                }
+                let cand = non_suicidal;
                 let center2 = self.w - 1;
                 let stride = self.h + 1;
                 if first_visit {
@@ -1910,6 +1930,31 @@ impl DfpnBigSolver {
                                     || (tss_b > 0
                                         && tss_can_win(self.h, self.full, nd, att_m | f_th, nx2, 10, &mut tss_b))
                                 {
+                                    self.oracle_hits += 1;
+                                    self.tt.insert(key, 0, INF);
+                                    return;
+                                }
+                            }
+                        } else if self.h >= 4 && imm_th == 0 && play1 != 0 {
+                            let low1 = on_top_fast(self.go_mask, self.h, nw, play1);
+                            if (low1 & self.top_row) == 0 {
+                                let theirs = att_m | low1;
+                                let win1 = four(self.h, nd | (low1 << 1));
+                                let ok1 = if !four(self.h, theirs) {
+                                    !self.win_goal || win1
+                                } else {
+                                    win1
+                                        && lines_in(1, theirs) == 0
+                                        && threats_safe_late_fast(
+                                            self.h,
+                                            nd,
+                                            low1,
+                                            lines_in(self.h + 1, theirs),
+                                            lines_in(self.h + 2, theirs),
+                                            lines_in(self.h, theirs),
+                                        )
+                                };
+                                if ok1 {
                                     self.oracle_hits += 1;
                                     self.tt.insert(key, 0, INF);
                                     return;
@@ -1982,7 +2027,11 @@ impl DfpnBigSolver {
                 self.forced_hits += 1;
             } else {
                 let non_suicidal = play & !(def_wins_all >> 1);
-                let cand = if non_suicidal != 0 { non_suicidal } else { play };
+                if non_suicidal == 0 {
+                    self.tt.insert(key, INF, 0);
+                    return;
+                }
+                let cand = non_suicidal;
                 let center2 = self.w - 1;
                 let stride = self.h + 1;
                 if first_visit {
@@ -2013,6 +2062,27 @@ impl DfpnBigSolver {
                                     || (tss_b > 0
                                         && tss_can_win(self.h, self.full, na, def_m | f_th, nx2, 10, &mut tss_b))
                                 {
+                                    self.refute_hits += 1;
+                                    self.tt.insert(key, 0, INF);
+                                    return;
+                                }
+                            }
+                        } else if self.h >= 4 && self.win_goal && imm_th == 0 && play1 != 0 {
+                            let low1 = on_top_fast(self.go_mask, self.h, nw, play1);
+                            if (low1 & self.top_row) == 0 {
+                                let theirs = def_m | low1;
+                                let holds = !four(self.h, theirs)
+                                    || (lines_in(1, theirs) == 0
+                                        && four(self.h, na | (low1 << 1))
+                                        && threats_safe_late_fast(
+                                            self.h,
+                                            na,
+                                            low1,
+                                            lines_in(self.h + 1, theirs),
+                                            lines_in(self.h + 2, theirs),
+                                            lines_in(self.h, theirs),
+                                        ));
+                                if holds {
                                     self.refute_hits += 1;
                                     self.tt.insert(key, 0, INF);
                                     return;
@@ -2117,7 +2187,7 @@ impl DfpnBigSolver {
 
             let c_th_phi = (th_delta as u64 + best_phi as u64 - sum_phi).min(INF as u64) as u32;
             let base_cd = min2_delta.max(best_cd);
-            let c_th_delta = th_phi.min(base_cd.saturating_add((base_cd / 4).max(1)));
+            let c_th_delta = th_phi.min(base_cd.saturating_add((base_cd / 2).max(1)));
 
             let bit = child_bits[best_i];
             let mbit = child_mbits[best_i];

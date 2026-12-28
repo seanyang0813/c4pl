@@ -139,3 +139,31 @@ Following Wave 1, we paused cloud spend (~\$0.59 / \$10.00 spent total; 0 active
 ### C. `8×(2+2m+2)` 200M-Node Genoa Band Probe (`Exact MidLoose Parity`)
 - After adding exact `MidLoose/MidUsed` parity (`quiet_lo2_exact`/`quiet_top2_exact` + `p_sure`), `8×(2+2m+2)` `c3` survived **7.1× deeper** (`6.16M → 43.55M` nodes) before disproving (`c2` @ `148.8M`, `c1` @ `161.1M`, `c0` `BUDGET` `dn=31` @ `200M`), definitively establishing **`K = 4, T = 2` (`8×(4+2m+2)`)** as the minimal viable Band geometry for `w = 8`.
 
+---
+
+## 9. Wave 3 Genoa Spot `df-pn + TSS + Victor + Frame` Litmus Ladder (`ae39d38`, ~\$0.145 / 29.3 min) & Post-Wave-3 `ClaimOdd` Breakthrough
+
+**Hardware:** Single `c3d-highmem-16` Spot VM (`us-central1-a`, 16 AMD Genoa vCPUs + 128 GiB RAM, `29m 19s` total wall time, **~\$0.145**, cumulative spend **~\$0.86 / \$10.00**, clean `poweroff` + auto-delete).
+
+### A. Wave 3 Genoa Spot `df-pn` Litmus Results (`ae39d38`, 4+4 8B `PackedTT`, pre-`ClaimOdd`)
+
+| Target | Mode | TT Size | Nodes | Wall Time | Throughput | TT Used | `or` / `ref` Hits | Verdict & Comparison vs Wave 2 Alpha-Beta |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`7×6`** | `FirstWins` (`open col 3`) | 512 MB (`2^26`) | **26.36M** | **4.00s** | 6.59M n/s | 15.27M | 1.13M / 1.03M | **PROVED!!** (**8.75× faster, 32.9× fewer nodes** vs Wave 2 `35.0s / 867.3M`) |
+| **`10×4`** | `SecondWins` | 8 GB (`2^30`) | **309.1M** | **63.01s** | 4.91M n/s | 194.2M | 13.32M / 14.20M | **PROVED!!** (**4.16× faster, 23.4× fewer nodes** vs Wave 2 `262.0s / 7.22B`) |
+| **`8×7`** | `FirstWins` (`open col 3`) | 8 GB (`2^30`) | 640.0M | 109.01s | 5.87M n/s | 408.4M | 29.26M / 28.97M | `BUDGET` (`pn=12,288` dropping, `dn=90,496` — ~800M–1B pre-`ClaimOdd`) |
+| **`9×8`** | `FirstWins` (`open col 4`) | 32 GB (`2^32`) | 2.400B | 554.05s | 4.33M n/s | 1.665B | 129.9M / 117.6M | `BUDGET` (`pn=276,480, dn=104,064`) |
+| **`10×8`** (OPEN) | `FirstWins` (`open col 4`) | **64 GB (`2^33`)** | **3.200B** | 973.09s | 3.29M n/s | **2.333B** | **180.9M / 178.7M** | `BUDGET` (`pn=214,784 < dn=247,296`) |
+
+### B. Post-Wave-3 \$0 Local Algorithmic Breakthrough: Allis `ClaimOdd` + `Aftereven`-Aware `Victor` + 1-Ply Lookahead + `50%` `1+ε`
+- **Root-Cause Diagnosis from Wave 3:** On even-cell `FirstWins` boards (`7×6 = 42`, `8×7 = 56`, `9×8 = 72`, `10×8 = 80`), every Attacker-to-move node has **odd** remaining cells (`rem`), so our `(rem & 1) == 0` guard completely disabled `Victor` and `Frame` on 100% of `FirstWins` leaves — and `victor.rs` rejected odd `k_odd` (`ClaimOdd`, pairing one odd-remaining column with a `def_win`-containing even-remaining column at `d ∈ {1, 3, 5}`).
+- **Fixes Verified Sound (`14/14` workspace tests vs `ExactSolver`, 0 warnings):**
+  1. Implemented **Allis `ClaimOdd`** (odd `k_odd` parity-flip pairing) and **upfront `Aftereven`-aware `CrossPair` scoring** in `victor.rs`.
+  2. Enabled odd-`rem` `Victor` (gated by 1-cycle `(rem & 1) == 0 || wins != 0`) and generalized odd-`rem` `Frame(Nu_E, Mu_O)` / `Frame(Mu_L, Mu_R)` in `dfpn.rs`.
+  3. Added 10ns **1-ply `TooLate`/`ClaimEven` child lookahead** inside `first_visit`, instant `non_suicidal == 0` pruning, and tuned `1+ε` hysteresis (`0%` → `18.53M`, `25%` → `13.45M`, **`50%` → `12.56M`** on `7×6`).
+- **Measured Local 4-Core Wins (vs `ae39d38` pre-`ClaimOdd` baseline):**
+  - **`7×6` `FirstWins` (`open col 3`):** `21.95M (30.0s)` → **`12.56M` nodes (`22.01s`, `8.75M` TT)** — **−42.8% nodes** (**69.1× fewer nodes** than Wave 2 Alpha-Beta's `867.3M`!).
+  - **`9×4` `SecondWins`:** `33.01M (50.0s)` → **`19.48M` nodes (`43.02s`, `12.94M` TT)** — **−41.0% nodes** (**54.2× fewer** than Wave 1 Genoa's `1.056B`!).
+  - **`8×7` `FirstWins` (`open col 3`, `100M` nodes):** `pn` dropped **−33.0%** (`19,264 → 12,912`, nearly matching pre-`ClaimOdd` Wave 3's `640M`-node `pn = 12,288` at **6.4× fewer nodes**!).
+
+
