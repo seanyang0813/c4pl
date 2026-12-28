@@ -472,7 +472,13 @@ impl FastABWorker {
                     alpha = best_val;
                 }
                 if alpha >= beta {
-                    let store_bound = if best_val >= orig_beta { BOUND_LOWER } else { BOUND_EXACT };
+                    let store_bound = if best_val == 1 || best_val == -1 {
+                        BOUND_EXACT
+                    } else if best_val >= orig_beta {
+                        BOUND_LOWER
+                    } else {
+                        BOUND_EXACT
+                    };
                     let store_col = if mirrored { self.w - 1 - best_c } else { best_c };
                     self.tt.store(key, store_bound, best_val, store_col, rem);
                     return best_val;
@@ -480,7 +486,7 @@ impl FastABWorker {
             }
         }
 
-        // 8. Score remaining moves + immediate double-threat win cutoff + exact `rem == 3` cutoff!
+        // 8. Score remaining moves + immediate double-threat / stacked-threat win-in-3 + exact `rem == 3` cutoff!
         let empty = self.full ^ (cur | opp);
         let pref_rows = if cur.count_ones() == opp.count_ones() {
             self.odd_rows_mask
@@ -488,6 +494,8 @@ impl FastABWorker {
             self.even_rows_mask
         };
         let half_w = (self.w + 1) / 2;
+        let ply = (self.w * self.h).saturating_sub(rem);
+        let is_and_node = beta <= 0; // trying to refute ALL children (vs OR-node needing ONE winning child)
         let mut moves = [(0i32, 0u32, 0u128); 32];
         let mut nm = 0usize;
         for idx in 0..self.w as usize {
@@ -501,25 +509,34 @@ impl FastABWorker {
                 let live_empty = empty ^ b;
                 let nw = winning(self.h, nc) & live_empty;
                 let nx_a = after(next, b) & self.full;
-                if rem >= 3 && (nw & nx_a).count_ones() >= 2 {
+                let imm_threats = nw & nx_a;
+                if rem >= 3
+                    && ((imm_threats & imm_threats.wrapping_sub(1)) != 0
+                        || ((imm_threats << 1) & nw) != 0
+                        || (nx_a & !(nw >> 1)) == 0)
+                {
+                    // Sound win-in-3: `forced == 0` and `b` is non-losing, so `opp` has no immediate win on `nx_a`.
+                    // `cur` wins if `cur` has >= 2 immediate threats, a vertical stacked threat (`t` & `t<<1`),
+                    // OR zugzwang (every legal `opp` reply in `nx_a` is directly below a `cur` winning cell in `nw`)!
                     let store_col = if mirrored { self.w - 1 - c } else { c };
                     self.tt.store(key, BOUND_EXACT, 1, store_col, rem);
                     return 1;
                 }
                 let total_th = nw.count_ones() as i32;
                 let parity_th = (nw & pref_rows).count_ones() as i32;
-                let jitter = if self.tid == 0 {
+                // Keep OR-node top plies (`ply <= 2`) deterministic so helper threads stay on winning center moves!
+                let jitter = if self.tid == 0 || (!is_and_node && ply <= 2) {
                     0
                 } else {
-                    ((((key as u32) ^ (c.wrapping_mul(2654435761)) ^ (self.tid << 5)) & 3) as i32) - 1
+                    (((key as u32) ^ (c.wrapping_mul(2654435761)) ^ (self.tid << 5)) & 1) as i32
                 };
-                let score = -(total_th + 2 * parity_th) + jitter;
+                let score = -(total_th + 2 * parity_th) * 2 + jitter;
                 moves[nm] = (score, c, b);
                 nm += 1;
             }
         }
 
-        // Exact `rem == 3` cutoff: no move creates a double immediate threat, so `cur` CANNOT win (`score <= 0`)!
+        // Exact `rem == 3` cutoff: no move creates a double/stacked threat, so `cur` CANNOT win (`score <= 0`)!
         if rem == 3 && alpha >= 0 {
             self.tt.store(key, BOUND_UPPER, 0, 31, rem);
             return 0;
@@ -540,18 +557,18 @@ impl FastABWorker {
             best_c = moves[0].1;
         }
 
-        // Cooperative multi-core fan-out at top plies (`ply <= 6`):
-        // Each thread starts on a distinct child move so threads never pile onto one slow branch,
-        // and re-checks the shared `ABTT` before each child to immediately abort if a sibling solved this node!
-        let ply = (self.w * self.h).saturating_sub(rem);
-        let rot = if self.tid == 0 || nm <= 1 || ply > 6 {
+        // AND-node-only cooperative multi-core fan-out (`beta <= 0`, `ply <= 8`):
+        // - At AND-nodes (opponent to move, ALL children must be refuted), fan threads across distinct children.
+        // - At OR-nodes (prover to move, ONLY ONE child needs to win), keep threads focused on the best move
+        //   instead of wasting 15/16 cores proving losing opening moves!
+        let rot = if self.tid == 0 || nm <= 1 || !is_and_node || ply > 8 {
             0usize
         } else {
             ((self.tid as usize).wrapping_add((ply as usize).wrapping_mul(3))) % nm
         };
 
         for step in 0..nm {
-            if ply <= 8 && step > 0 {
+            if ply <= 10 && step > 0 {
                 if let Some((bound, val, _)) = self.tt.get(key) {
                     if bound == BOUND_EXACT
                         || (bound == BOUND_LOWER && val >= beta)
@@ -590,7 +607,11 @@ impl FastABWorker {
             }
         }
 
-        let store_bound = if best_val <= orig_alpha {
+        let store_bound = if best_val == 1 && best_val >= orig_beta {
+            BOUND_EXACT
+        } else if best_val == -1 && best_val <= orig_alpha {
+            BOUND_EXACT
+        } else if best_val <= orig_alpha {
             BOUND_UPPER
         } else if best_val >= orig_beta {
             BOUND_LOWER
@@ -770,16 +791,60 @@ pub fn extract_ab_dag(
     let stop = Arc::new(AtomicBool::new(false));
     let mut worker = FastABWorker::new(w, h, true, Arc::clone(&tt), stop, 0, 50_000_000);
 
-    // Helper: pick winning reply `d` for `def` to move at `(def_m, att_m, next)` (cur=def, opp=att)
-    let pick_win_move = |wk: &mut FastABWorker, def_m: Mask, att_m: Mask, next: Mask| -> u32 {
+    let cfg = PlanConfig {
+        try_steady: true,
+        try_safe_pairs: true,
+        try_pair_switch: true,
+        try_duel_groups: false,
+        try_handoff_exchange: false,
+        max_duel_cols: 0,
+        duel_cfg: DuelSolveConfig::default(),
+    };
+
+    // Helper: pick the MOST COMPACT winning reply `d` for `def` to move at `(def_m, att_m, next)`.
+    // Priority:
+    //  0) immediate 4-in-a-row win (`four`)
+    //  1) `TooLate` static leaf (0 table entries!)
+    //  2) `synthesize_plan` leaf (0 table entries!)
+    //  3) already in `visited` or mirror already in `visited` (0 new table entries!)
+    //  4) `tt_best_col` / fallback verified winning move
+    let pick_win_move = |wk: &mut FastABWorker,
+                         visited: &HashSet<(Mask, Mask)>,
+                         def_m: Mask,
+                         att_m: Mask,
+                         next: Mask|
+     -> (u32, Option<C4Expr>) {
         let play = next & full;
         let dw = winning(h, def_m) & play;
         if dw != 0 {
-            return dw.trailing_zeros() / (h + 1);
+            return (dw.trailing_zeros() / (h + 1), Some(C4Expr::StaticThreat(StaticTag::TooLate)));
         }
         let aw = winning(h, att_m) & play;
         if aw != 0 {
-            return aw.trailing_zeros() / (h + 1);
+            let c = aw.trailing_zeros() / (h + 1);
+            let m = landing(h, next, c);
+            let def2 = def_m | m;
+            let nx2 = after(next, m);
+            let g2 = Goal {
+                w,
+                h,
+                mine0: def2,
+                opp0: att_m,
+                next0: nx2,
+                footprint: all_cols(w),
+                threats: ThreatMask::all(w, h),
+                tempo: TempoKind::ZERO,
+                kappa: Polarity::Mu,
+            };
+            if typecheck(&C4Expr::StaticThreat(StaticTag::TooLate), &g2) {
+                return (c, Some(C4Expr::StaticThreat(StaticTag::TooLate)));
+            }
+            if let Some(plan) = synthesize_plan(&g2, cfg) {
+                if typecheck(&plan, &g2) {
+                    return (c, Some(plan));
+                }
+            }
+            return (c, None);
         }
         let k1 = def_m.wrapping_add(next);
         let k2 = mirror_mask(h, w, def_m).wrapping_add(mirror_mask(h, w, next));
@@ -799,37 +864,65 @@ pub fn extract_ab_dag(
                 order.push(c);
             }
         }
+        // Pass 1: instant `TooLate` / `synthesize_plan` / `visited` reuse (0 new DAG entries!)
+        let mut reuse_cand: Option<u32> = None;
+        for &c in &order {
+            let m = landing(h, next, c);
+            let def2 = def_m | m;
+            let nx2 = after(next, m);
+            let g2 = Goal {
+                w,
+                h,
+                mine0: def2,
+                opp0: att_m,
+                next0: nx2,
+                footprint: all_cols(w),
+                threats: ThreatMask::all(w, h),
+                tempo: TempoKind::ZERO,
+                kappa: Polarity::Mu,
+            };
+            if typecheck(&C4Expr::StaticThreat(StaticTag::TooLate), &g2) {
+                return (c, Some(C4Expr::StaticThreat(StaticTag::TooLate)));
+            }
+            if let Some(plan) = synthesize_plan(&g2, cfg) {
+                if typecheck(&plan, &g2) {
+                    return (c, Some(plan));
+                }
+            }
+            if reuse_cand.is_none() {
+                let mdef2 = mirror_mask(h, w, def2);
+                let matt1 = mirror_mask(h, w, att_m);
+                if visited.contains(&(def2, att_m)) || visited.contains(&(mdef2, matt1)) {
+                    reuse_cand = Some(c);
+                }
+            }
+        }
+        if let Some(c) = reuse_cand {
+            return (c, None);
+        }
+        // Pass 2: verified winning move via TT / negamax
         let rem_cur = (full ^ (def_m | att_m)).count_ones();
         for c in order {
             let m = landing(h, next, c);
             let nx2 = after(next, m);
             let sc = -wk.negamax_entry(att_m, def_m | m, nx2, rem_cur - 1, -1, 0);
             if sc == 1 {
-                return c;
+                return (c, None);
             }
         }
         panic!("extract_ab_dag: no winning reply found at def={:#x} att={:#x}", def_m, att_m);
     };
 
+    let mut visited: HashSet<(Mask, Mask)> = HashSet::new();
     let (open_opt, root_m, root_o, root_nx) = if first_wins {
-        let c0 = pick_win_move(&mut worker, 0, 0, next0);
+        let (c0, _) = pick_win_move(&mut worker, &visited, 0, 0, next0);
         let b0 = landing(h, next0, c0);
         (Some(c0), b0, 0u128, after(next0, b0))
     } else {
         (None, 0u128, 0u128, next0)
     };
 
-    let cfg = PlanConfig {
-        try_steady: true,
-        try_safe_pairs: true,
-        try_pair_switch: true,
-        try_duel_groups: false,
-        try_handoff_exchange: false,
-        max_duel_cols: 0,
-        duel_cfg: DuelSolveConfig::default(),
-    };
     let mut raw_entries: Vec<(Mask, Mask, Mask, Vec<(u32, DagReply)>)> = Vec::new();
-    let mut visited: HashSet<(Mask, Mask)> = HashSet::new();
     let mut stack = vec![(root_m, root_o, root_nx)];
 
     while let Some((def_m, att_m, next)) = stack.pop() {
@@ -849,35 +942,14 @@ pub fn extract_ab_dag(
             if (def_wins & nx1) != 0 {
                 continue;
             }
-            let d = pick_win_move(&mut worker, def_m, att1, nx1);
+            let (d, direct_expr) = pick_win_move(&mut worker, &visited, def_m, att1, nx1);
+            if let Some(expr) = direct_expr {
+                replies.push((c, DagReply::ToExpr(d, Box::new(expr))));
+                continue;
+            }
             let md = landing(h, nx1, d);
             let def2 = def_m | md;
             let nx2 = after(nx1, md);
-            if four(h, def2) {
-                replies.push((c, DagReply::ToExpr(d, Box::new(C4Expr::StaticThreat(StaticTag::TooLate)))));
-                continue;
-            }
-            let g2 = Goal {
-                w,
-                h,
-                mine0: def2,
-                opp0: att1,
-                next0: nx2,
-                footprint: all_cols(w),
-                threats: ThreatMask::all(w, h),
-                tempo: TempoKind::ZERO,
-                kappa: Polarity::Mu,
-            };
-            if typecheck(&C4Expr::StaticThreat(StaticTag::TooLate), &g2) {
-                replies.push((c, DagReply::ToExpr(d, Box::new(C4Expr::StaticThreat(StaticTag::TooLate)))));
-                continue;
-            }
-            if let Some(plan) = synthesize_plan(&g2, cfg) {
-                if typecheck(&plan, &g2) {
-                    replies.push((c, DagReply::ToExpr(d, Box::new(plan))));
-                    continue;
-                }
-            }
             // Reuse visited table entry or mirrored entry
             let mdef2 = mirror_mask(h, w, def2);
             let matt1 = mirror_mask(h, w, att1);
@@ -1005,3 +1077,102 @@ pub fn run_ab_frontier(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use c4pl_oracle::exact::ExactSolver;
+
+    #[test]
+    fn fast_ab_sound_against_exact() {
+        let mut seed: u64 = 0x5EED_F457_AB01_2345;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for &(w, h, n_pos) in &[(5u32, 4u32, 120usize), (6, 4, 120), (7, 4, 60), (5, 5, 60)] {
+            let full = rows(h, h, w);
+            let mut exact = ExactSolver::new(w, h, 2_000_000);
+            let tt_nopl = Arc::new(ABTT::new(18));
+            let tt_pl = Arc::new(ABTT::new(18));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut wk_nopl = FastABWorker::new(w, h, false, tt_nopl, stop.clone(), 0, 5_000_000);
+            let mut wk_pl = FastABWorker::new(w, h, true, tt_pl, stop.clone(), 0, 5_000_000);
+
+            for _ in 0..n_pos {
+                let mut cur = 0u128;
+                let mut opp = 0u128;
+                let mut nx = bottom(h, w);
+                let plies = (4 + (next_u64() % (w * h - 8) as u64)) as u32;
+                let mut ok = true;
+                for _ in 0..plies {
+                    let play = nx & full;
+                    if play == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let mut legal = [0u32; 16];
+                    let mut nl = 0usize;
+                    for c in 0..w {
+                        if landing(h, nx, c) != 0 {
+                            legal[nl] = c;
+                            nl += 1;
+                        }
+                    }
+                    if nl == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let c = legal[(next_u64() as usize) % nl];
+                    let m = landing(h, nx, c);
+                    let nc = cur | m;
+                    if four(h, nc) {
+                        ok = false;
+                        break;
+                    }
+                    nx = after(nx, m);
+                    cur = opp;
+                    opp = nc;
+                }
+                if !ok {
+                    continue;
+                }
+                let rem = (full ^ (cur | opp)).count_ones();
+                let Some(truth) = exact.solve(cur, opp, nx) else {
+                    continue;
+                };
+                let got_nopl = wk_nopl.negamax_entry(cur, opp, nx, rem, -1, 1);
+                let got_pl = wk_pl.negamax_entry(cur, opp, nx, rem, -1, 1);
+                assert_eq!(
+                    got_nopl, truth,
+                    "FastAB (NoPL) MISMATCH on {}x{} cur={:#x} opp={:#x} rem={}: got={} truth={}",
+                    w, h, cur, opp, rem, got_nopl, truth
+                );
+                assert_eq!(
+                    got_pl, truth,
+                    "FastAB (+C4PL) MISMATCH on {}x{} cur={:#x} opp={:#x} rem={}: got={} truth={}",
+                    w, h, cur, opp, rem, got_pl, truth
+                );
+                // Also test zero-window calls [0, 1] and [-1, 0]
+                let z_hi = wk_pl.negamax_entry(cur, opp, nx, rem, 0, 1);
+                assert_eq!(
+                    z_hi >= 1,
+                    truth >= 1,
+                    "FastAB [0,1] MISMATCH on {}x{} cur={:#x} opp={:#x}: z_hi={} truth={}",
+                    w, h, cur, opp, z_hi, truth
+                );
+                let z_lo = wk_pl.negamax_entry(cur, opp, nx, rem, -1, 0);
+                assert_eq!(
+                    z_lo <= -1,
+                    truth <= -1,
+                    "FastAB [-1,0] MISMATCH on {}x{} cur={:#x} opp={:#x}: z_lo={} truth={}",
+                    w, h, cur, opp, z_lo, truth
+                );
+            }
+        }
+    }
+}
+

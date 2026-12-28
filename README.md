@@ -24,6 +24,9 @@ Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v
   - **`7×4` Exact Draw:** `49.5M → 3.24M` nodes (**15.3× fewer nodes**), `15.4M → 1.14M` TT entries (**13.4× less RAM**), `13.73s → 2.00s` (**6.9× faster**).
   - **`6×5` Exact Draw:** `36.6M → 4.27M` nodes (**8.6× fewer nodes**), `14.0M → 1.43M` TT entries (**9.8× less RAM**), `8.78s → 2.00s` (**4.4× faster**).
   - **`8×4` `SecondWins`:** `NoPL` hit `160M`-node `BUDGET` (`40.0s`), while `+C4PL` **PROVED `SecondWins`** in **`8.01s`** (`27.3M` nodes, `3.40M n/s`, `1.26M` PL leaf hits) and extracted a `C4Lang`-typechecked `DagTree` proof end-to-end.
+- **16-Core AMD Genoa Cloud Spot Wave 1 (`PARETO_REPORT.md`, 72B+ nodes on 64 GB `ABTT`, ~\$0.41 combined):**
+  - Sustained **`29.3M–35.6M` nodes/sec** (~400B nodes/\$1 on Spot), proving **`8×4` `SecondWins` in `4.00s`** (`98.6M` nodes) and **`9×4` `SecondWins` in `33.00s`** (`1.056B` nodes, `32.0M n/s`, `44.4M` PL hits).
+  - Pushed two open finite frontier boards through **72.0 BILLION nodes** (`14×4`: `32B` nodes / `8.29B` TT slots / `1.30B` PL hits in `18.2m`; `10×8`: `40B` nodes / `8.15B` TT slots / `1.82B` PL hits in `21.4m`), directly surfacing the AND-node-only Lazy-SMP & `rem == 3` zugzwang fixes.
 - **Compact Certified `7×6` Proof (`LeanC4PL/Exports/B7x6CompactCert.lean`):** Compresses `FirstWins 7 6` from **2,562** raw DAG entries to **1,512** verified DAG entries (**−41.0%** smaller Lean proof).
 - **Automated Midgame Rule Discovery (`GATE3_REPORT.md`, `LeanC4PL/Exports/DiscoveredRules.lean`):** Across 600 sampled midgame positions from 6 corpora (`7x6`, `8x7`, `8x8`, `10x4`, `6x5`, `7x4`):
   - Reconstructed 3-col baseline (20k nodes, 300 states): **239 / 600** (39.8%) settled.

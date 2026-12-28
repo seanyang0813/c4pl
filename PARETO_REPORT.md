@@ -65,3 +65,25 @@
 - **Both `7×(5+2m+2)` (open odd $H \ge 15$) and `8×(4+2m+2)` (open 8-col even $H \ge 10$) survived 2.00 BILLION nodes each without a single disproof**, with `7×(5+2m+2)` showing much stronger center-column defense (`c3 dn = 26,612` vs `3,454` on `8×(4+2m+2)`).
 - **PL takeaway:** Even at **2.45M nodes/sec** and **82 B/state**, `df-pn` still generates ~25% unique states/node (`513M` states in `2B` nodes), demonstrating that cracking these open infinite-height conjectures efficiently requires additional **PL-level pruning abstractions** (`TEMPO` taking turns, `stuck` threat-blocking, and state dominance subsumption) rather than pure hardware scaling alone.
 
+---
+
+## 6. Wave 1 Finite-Frontier Genoa Push (`be06fab`, 72B+ Nodes on 8B `ABTT`)
+
+**Hardware:** Two parallel `c3d-highmem-16` Spot VMs (`us-central1-a` + `us-east1-b`, 16 AMD Genoa vCPUs + 128 GiB RAM each, ~44 min total wall time, **~\$0.41 combined cost**, clean `poweroff`).
+
+| Target | Mode | TT Size | Nodes | Wall Time | Throughput | TT Used | PL Hits (`mu` / `nu`) | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`8×4`** (calib) | `SecondWins` | 1 GB (`2^27`) | 98.58M | **4.00s** | 24.64M n/s | 25.3M | 4.33M / 0 | **PROVED SecondWins!!** |
+| **`9×4`** (calib) | `SecondWins` | 4 GB (`2^29`) | 1.056B | **33.00s** | **32.00M n/s** | 417.5M | 44.43M / 0 | **PROVED SecondWins!!** |
+| **`10×4`** (calib) | `SecondWins` | 16 GB (`2^31`) | 6.40B | 210.02s | 30.47M n/s | 1.71B | 277.99M / 0 | `BUDGET` |
+| **`14×4`** (OPEN) | `SecondWins` | **64 GB (`2^33`)** | **32.00B** | 1,091.09s (18.2m) | 29.33M n/s | **8.29B / 8.59B** | **1.303B** / 0 | `BUDGET` |
+| **`7×6`** (calib) | `FirstWins` | 2 GB (`2^28`) | 1.60B | 45.00s | **35.55M n/s** | 268.4M | 79.93M / 19.12M | `BUDGET` |
+| **`10×8`** (OPEN) | `FirstWins` | **64 GB (`2^33`)** | **40.00B** | 1,282.12s (21.4m) | **31.20M n/s** | **8.15B / 8.59B** | **1.707B / 110.0M** | `BUDGET` |
+
+### Key Takeaways & Immediate Engine Fixes Found
+1. **Peak Genoa Finite Speed:** `FastABWorker` sustained **29.3M–35.6M nodes/sec** on 16 Genoa cores (~**110B–128B nodes/hr**, ~**400B nodes/\$1** on Spot), proving `8×4` in `4.00s` and **`9×4` in `33.00s`** with **3.12 BILLION** sound `C4Lang` PL leaf prunings across the two open attacks.
+2. **Root Cause of `7×6` / `10×4` / `10×8` Overhead Identified:** Reviewing `be06fab` immediately surfaced two high-impact local fixes to land before Wave 2:
+   - **AND-node-only Lazy-SMP rotation:** `be06fab` rotated move order across helper threads at BOTH AND-nodes and OR-nodes (`ply <= 6`), causing 13–15 of 16 threads to search losing opening moves at OR-nodes (like `col 0/1/2` on `7×6` instead of center `col 3`).
+   - **Exact `rem == 3` Zugzwang + stacked-threat win-in-3:** Caught via randomized `ExactSolver` testing (`fast_ab_sound_against_exact`) that `rem == 3` must also check zugzwang (`(nx_a & !(nw >> 1)) == 0`) and vertical stacked double threats (`(imm_threats << 1) & nw != 0`).
+
+
