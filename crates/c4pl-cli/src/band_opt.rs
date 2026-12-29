@@ -8746,6 +8746,28 @@ impl<'a> SharedBandWorker<'a> {
         if self.all_full(&key.cols) {
             return Some(if self.win { (0, INF) } else { (INF, 0) });
         }
+        // Lossless 1-ply opponent immediate-win check on playable Low(r) and Top(tt) squares.
+        // Since p_sure_basic already ran above, if opponent can immediately complete a 4-in-a-row
+        // on their turn, no Band strategy can save `key`, so reject it before leaf checks or TT insert.
+        let mut playable_lo = 0u128;
+        let mut playable_top = 0u128;
+        for c in 0..self.w {
+            match key.cols[c as usize] {
+                ColBand2::Low(r) if (r as u32) < self.k => {
+                    playable_lo |= 1u128 << bit(self.h_lo, c, r as u32);
+                }
+                ColBand2::Top(tt) if (tt as u32) < self.t => {
+                    playable_top |= 1u128 << bit(self.t + 3, c, 3 + tt as u32);
+                }
+                _ => {}
+            }
+        }
+        if playable_lo != 0 && (winning_squares(self.h_lo, key.opp_lo) & playable_lo) != 0 {
+            return Some((0, INF));
+        }
+        if playable_top != 0 && (winning_squares(self.t + 3, key.opp_top) & playable_top) != 0 {
+            return Some((0, INF));
+        }
         let (n_odd, n_even_cross) = self.count_parity_cols(&key.cols);
         let settled = if n_odd == 0 {
             self.fast_top_claim_even_nu(key) || self.fast_top_claim_even_mu(key)
@@ -8845,6 +8867,44 @@ impl<'a> SharedBandWorker<'a> {
         }
         if self.all_full(&st.cols) {
             return Some(if self.win { (INF, 0) } else { (0, INF) });
+        }
+        // Lossless double-threat pruning: if opponent has >= 2 distinct immediate winning columns
+        // on playable Low(r)/Top(tt) squares, `p` can block at most one, so `st` is immediately
+        // disproved (unless a MidOdd/MidEvenShifted exit could win immediately via p_sure_basic).
+        let mut playable_lo = 0u128;
+        let mut playable_top = 0u128;
+        for c in 0..self.w {
+            match st.cols[c as usize] {
+                ColBand2::Low(r) if (r as u32) < self.k => {
+                    playable_lo |= 1u128 << bit(self.h_lo, c, r as u32);
+                }
+                ColBand2::Top(tt) if (tt as u32) < self.t => {
+                    playable_top |= 1u128 << bit(self.t + 3, c, 3 + tt as u32);
+                }
+                _ => {}
+            }
+        }
+        let threats_lo = if playable_lo != 0 { winning_squares(self.h_lo, st.opp_lo) & playable_lo } else { 0 };
+        let threats_top = if playable_top != 0 { winning_squares(self.t + 3, st.opp_top) & playable_top } else { 0 };
+        if threats_lo.count_ones() + threats_top.count_ones() >= 2 {
+            let mut has_mid_psure = false;
+            if self.allow_even_free {
+                for c in 0..self.w {
+                    if matches!(st.cols[c as usize], ColBand2::MidOdd | ColBand2::MidEvenShifted) {
+                        if ((st.opp_lo >> bit(self.h_lo, c, self.k - 1)) & 1) != 0 {
+                            let is_lo = ((st.loose >> c) & 1) != 0;
+                            let b = 1u128 << bit(self.h_lo, c, if is_lo { self.k + 1 } else { self.k });
+                            if four(self.h_lo, plo | b) {
+                                has_mid_psure = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !has_mid_psure {
+                return Some((INF, 0));
+            }
         }
         None
     }
