@@ -11,6 +11,8 @@ import LeanC4PL.Exports.Band5x2m2Cert
 import LeanC4PL.Exports.Band6x2m2Cert
 import LeanC4PL.Exports.Band4xOddDrawCert
 import LeanC4PL.BandV2Sound
+import LeanC4PL.Exports.Band4x4m0FirstCert
+import LeanC4PL.Exports.Band4xAllDrawCert
 import LeanC4PL.Exports.Band5x3m0FirstCert
 import LeanC4PL.Exports.Band6x3m0FirstCert
 import LeanC4PL.Exports.Band7x3m0FirstCert
@@ -64,6 +66,9 @@ with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
 #print axioms LeanC4PL.Exports.Band6x2m2Cert.not_firstWins_6_even_band
 #print axioms LeanC4PL.Exports.Band4x3m0FirstCert.not_secondWins_4_odd_all
 #print axioms LeanC4PL.Exports.Band4xOddDrawCert.draw_4_odd_band
+#print axioms LeanC4PL.Exports.Band4x4m0FirstCert.not_secondWins_4_even_band
+#print axioms LeanC4PL.Exports.Band4xAllDrawCert.draw_4_even_band
+#print axioms LeanC4PL.Exports.Band4xAllDrawCert.draw_4_all_ge_8
 #print axioms LeanC4PL.Exports.Band5x3m0FirstCert.not_secondWins_5_odd_band
 #print axioms LeanC4PL.Exports.Band6x3m0FirstCert.not_secondWins_6_odd_band
 #print axioms LeanC4PL.Exports.Band7x3m0FirstCert.not_secondWins_7_odd_band

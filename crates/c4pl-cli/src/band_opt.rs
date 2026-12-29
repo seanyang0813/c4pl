@@ -4652,6 +4652,9 @@ pub fn run_band_export_v2(which: &str, exports_dir: &str) {
     let dir = std::path::Path::new(exports_dir);
     // (w, k, t, open_col, fr1, use_bi, budget, shard_bits, max_sub_d, stem, thm)
     let mut specs: Vec<(u32, u32, u32, Option<u32>, bool, bool, u64, u32, u32, &str, &str)> = Vec::new();
+    if which == "4even" || which == "all" {
+        specs.push((4, 4, 0, Some(0), true, true, 2_000_000, 1, 4, "Band4x4m0First", "not_secondWins_4_even_band"));
+    }
     if which == "5" || which == "56" || which == "all" {
         specs.push((5, 3, 0, Some(0), false, true, 2_000_000, 1, 4, "Band5x3m0First", "not_secondWins_5_odd_band"));
     }

@@ -240,14 +240,17 @@ Following Wave 1, we paused cloud spend (~\$0.59 / \$10.00 spent total; 0 active
 
 | Certified Theorem (`AuditAll.lean`) | Opening / Rules | States (`branch / pSure / tqa / tce / bi`) | Shards | Build Time | Dual-Kernel Verification |
 |---|---|---:|---:|---|---|
+| **`Band4x4m0FirstCert` + `Band4xAllDrawCert.draw_4_all_ge_8`** ($\forall h \ge 8,\; \text{Draw}\; 4\; h$ — **ALL even & odd heights!**) | `open=0`, `FR=1`, `+EF +BI` | **2,025** (`1,677 / 0 / 348 / 0 / 0`) | 2 | **1.08s** Rust / local Lean | **PASS** (`leanchecker` + `slean`) |
 | **`Band5x3m0FirstCert.not_secondWins_5_odd_band`** ($\forall m \ge 2, \neg\text{SecondWins}\; 5\; (3+2m+0)$) | `open=0`, `FR=0`, `+EF +BI` | **1,430** (`572 / 98 / 0 / 138 / 622`) | 2 | 65s (4c local) | **PASS** (`leanchecker` + `slean`) |
 | **`Band6x3m0FirstCert.not_secondWins_6_odd_band`** ($\forall m \ge 2, \neg\text{SecondWins}\; 6\; (3+2m+0)$) | `open=2`, `FR=0`, `+EF +TQA` | **17,837** (`13,755 / 1,079 / 3,003 / 0 / 0`) | 8 | 8.5m (4c local) | **PASS** (`leanchecker` + `slean`) |
 | **OPEN `Band7x3m0FirstCert.not_secondWins_7_odd_band`** ($\forall m \ge 2, \neg\text{SecondWins}\; 7\; (3+2m+0)$) | `open=3`, **`FR=1`, `+EF +BI`** | **82,102** (`47,542 / 158 / 0 / 5,111 / 29,291`) | 32 | **254s** (`c2d-highcpu-32` Spot, ~\$0.05) | **PASS ALL 71 MODULES** (`leanchecker` **84s** + `slean` **58s**) |
 
-- **Next Local \$0 Frontier Probes (`+EF +FR=1 +TQA +BI`, 4 local cores):**
-  - **`7×(4+2m+0) ¬SecondWins` (`open=3`, all even heights ≥ 8: `7×8, 7×10, 7×12, ...`):** Survived `10.0M` nodes (`48.0s`, `3.00M` states, `262 MB` RSS) with **0 disproofs** and **strong `dn >> pn` across all 4 replies** (`r0: 1105/11852` [10.7×], `r1: 1778/8461` [4.8×], `r2: 3116/6936` [2.2×], `r3: 2455/6866` [2.8×]). (By contrast, `7×(2+2m+0)` disproved in `4.0s` and `7×(2+2m+2)` had `pn=90.9k >> dn=654`.)
-  - **`8×(3+2m+0) ¬SecondWins` (`open=3`, all odd heights ≥ 7: `8×7, 8×9, 8×11, ...`):** Survived `8.00M` nodes (`55.5s`, `1.94M` states, `262 MB` RSS) with **0 disproofs** and strong `dn >> pn` across all active replies (`r0: 1296/8334`, `r1: 2081/7391`, `r2: 3518/4523`, `r3: 1928/3745`).
-  - **`5×(5+2m+0) ¬FirstWins` (for full infinite `5×(odd) = Draw`):** Survived `10.0M` nodes (`39.6s`, `2.77M` states, `262 MB` RSS) with **0 disproofs** (`c0: 3935/3292`, `c1: 2169/1499`, `c2: 3574/2649`). (At `K=3`, `5×(3+2m+0)` proved `c0` & `c2` in `1.2s` and disproved `c1`.)
+- **Local \$0 Width 7–12 Scaling & Even-Height Frontier Probes (`+Exact n_odd≤12 BaseInverse + T=0 Fast-Zero + MAX_BAND_W=12`, 4 local cores):**
+  - **`7×(3+2m+0)` A/B speedup:** `38.04s → 33.02s` (**−13.2%**); **`8×(3+2m+0)` throughput:** `144.1k → 201.9k n/s` (**+40.1%**).
+  - **Center-First Truth Test (`W = 9..12`, `K=3, T=0`, `6M` local nodes each):** **0 disproofs across EVERY width up to 12**, with strong `dn >> pn` on the hardest center reply: `9×` (`r4: 1930/7749` [4.0×]), `10×` (`r4: 858/9875` [11.5×]), `11×` (`r5: 1190/15795` [13.3×]), `12×` (`r5: 239/15403` [64.4×, `pn` dropped `525 → 239`!]).
+  - **EVEN `7×(4+2m+0) ¬SecondWins` (`open=3`, `100M` local nodes, `418.7s`, `27.6M` states, `101.2 B/state`):** **0 disproofs** (`r0: 5601/9884`, `r1: 9163/16034`, `r2: 20337/7176`, `r3: 26274/463`).
+  - **EVEN `5×(6+2m+0) ¬SecondWins` (`open=1, 2`, `10M` local nodes):** **0 disproofs**, `dn > pn` across all replies (`open=2`: `r0: 1675/8305`, `r1: 2681/4992`, `r2: 4020/5327`).
+  - **`5×(5+2m+0) ¬FirstWins` (`10M` local nodes):** **0 disproofs** (`c0: 3935/3292`, `c1: 2169/1499`, `c2: 3574/2649`).
 
 
 
