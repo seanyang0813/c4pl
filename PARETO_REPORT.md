@@ -205,6 +205,31 @@ Following Wave 1, we paused cloud spend (~\$0.59 / \$10.00 spent total; 0 active
 | **`7×(5+2m+2)`** | `¬FirstWins` (open odd $H \ge 15$) | **1.50B** | 2.03M n/s | 34.2 GB (`88.7 B/state`) | **ALIVE** across all 4 openings (`385.5M` unique states, `c0..c3 dn = 65.5k / 40.7k / 25.2k / 5.2k`, peak `c3 dn = 28.6k`) |
 | **`8×(4+2m+2)`** | `¬FirstWins` (open 8-col even $H \ge 10$) | **1.50B** | 1.75M n/s | 34.2 GB | **ALIVE** across all 4 openings (`237M+` states, **peak `c3 dn = 11,051` — 3.20× stronger** than pre-upgrade `2.00B`-node Genoa `3,454`!) |
 
+---
+
+## 12. Local \$0 Infinite-Height Breakthroughs: Lean 4 `Draw 4 (3+2m+2)` + Proved Open `7×(3+2m+0) ¬SecondWins`
+
+**Cost:** **\$0.00** (4 local devbox cores; cumulative GCP Spot spend remains **~\$1.29 / \$10.00**, **~\$8.71 remaining**).
+
+### A. Formal Lean 4 `checkTopQuietAll` & First Certified Infinite-Height `Draw` Theorem (`151/151` dual-verified jobs)
+- Added kernel-verified parity-free `checkTopQuietAll` (`quietLoAll`, `quietTopAll`, `topQuietAll_sound`) and cross-table combiner `band_draw_of_tables` to `lean/LeanC4PL/Band.lean` (zero changes to `Connect4/Rules.lean`, `ColBand`, `BandState`, or existing certificates).
+- Certified and dual-verified (both official `leanprover/lean4:v4.36.0` `leanchecker` and independent `vjeux/slean:v4.36.0-slean.1.22.0` `leanchecker`, axioms strictly `{propext, Classical.choice, Quot.sound}`):
+  - **`LeanC4PL.Exports.Band4x3m0FirstCert.not_secondWins_4_odd_all`**: `∀ m, 2 ≤ m → ¬SecondWins 4 (3 + 2 * m + 0)` (**521** states, solved in `0.14s`, 2 shards).
+  - **`LeanC4PL.Exports.Band4xOddDrawCert.draw_4_odd_band`**: `∀ m, 2 ≤ m → Draw 4 (3 + 2 * m + 2)` — complete exact **`Draw`** for all odd heights $H \ge 9$ on width 4!
+
+### B. Generalized `BandBaseInverse` + Proved Open `7×(3+2m+0) ¬SecondWins` (`band-first-attack`, `band-verify-first`)
+- Upgraded `band_opt.rs` with `MidLoose` support in `TopClaimEven` ($\nu$/$\mu$) and unified precomputed-line `band_base_inverse_mate` (`Low(odd)` + `Top(odd)` + `MidOdd` + `MidEvenShifted`, killed horizontal/diagonal lines across paired trigger squares with all 3 matchings for `n_odd == 4`, plus `SecondWins` $\mu$-mode with double-threat forks). All **15/15** Rust unit tests and **14/14** `band-verify-fr1` checks pass (with `4×(3+2m+2)` leaf oracle hits jumping `140 → 285.7k`).
+- Added 4-core `SharedBandTT` First-player attack (`band-first-attack`) and exhaustive First-player concrete-board adversary replay (`band-verify-first`):
+
+| Target | Mode & Opening | 4-Core Wall Time | Nodes / Unique States | Exhaustive Concrete Replay (`band-verify-first`) | Verdict |
+|---|---|---:|---:|---|---|
+| **`4×(3+2m+0)`** | `¬SecondWins` (`open=1`, `Band.lean +TQA`) | **0.14s** (1c) | `14.3k` / `521` Lean states | `4×7, 4×9` (`2,083` concrete) + **Lean 4 Dual-Verified** | **PROVED + LEAN CERTIFIED!!** |
+| **`5×(3+2m+0)`** | `¬SecondWins` (`open=0`, `+EF`, `FR=0`) | **0.25s** (1c) | `24.3k` / `6.2k` AND | `5×7, 5×9` (**`2.51M`** paths, `668.9k` wins, 0 bugs) | **ALL PROVED!!** |
+| **`6×(3+2m+0)`** | `¬SecondWins` (`open=2`, `+EF`, `FR=0`) | **8.02s** (4c) | `1.92M` / `547k` AND | `6×7` (`168k` concrete, `10.8k` `EF`, `95.0k` wins, 0 bugs) | **ALL PROVED!!** |
+| **`7×(3+2m+0)`** | `¬SecondWins` (`open=3`, **`+EF +FR=1 +TQA +BI`**) | **38.04s** (4c) | **`8.03M` / `1.90M` AND** (`250 MB`) | **`7×7` (`163.1M` paths, `77.9M` wins, `47.5k` `MidLoose`, 0 bugs!)** | **ALL PROVED!! (OPEN $H \ge 15$!)** |
+| **`8×(3+2m+0)`** | `¬SecondWins` (`open=3`, `+EF`, `FR=0`) | 126.59s (4c) | `20.0M` / `4.51M` AND | — | `BUDGET` (`0` disproofs, `FR=1` next!) |
+
+
 
 
 

@@ -45,6 +45,7 @@ fn main() {
         "band-discover" => cmd_band_discover(&args[2..]),
         "band-opt-probe" => band_opt::run_band_opt_probe(),
         "band-verify-fr1" => band_opt::run_band_verify_fr1(),
+        "band-verify-first" => band_opt::run_band_verify_first(),
         "band-8-attack" => {
             let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8);
             let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2);
@@ -65,6 +66,21 @@ fn main() {
         "band-ablation" => band_opt::run_band_ablation(),
         "band-gap-mine" => band_opt::run_band_gap_mine(),
         "band-export-opt" => band_opt::run_band_export_opt(
+            args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
+        ),
+        "band-first-probe" => band_opt::run_band_first_probe(),
+        "band-first-attack" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(6);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let oc = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(w / 2);
+            let budget = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(20_000_000);
+            let fr1 = args.get(7).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            let threads = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let win = args.get(9).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            band_opt::run_band_first_attack(w, k, t, oc, budget, fr1, threads, win);
+        }
+        "band-export-draw" => band_opt::run_band_export_draw(
             args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
         ),
         "dfpn-probe" => dfpn::run_probe_big(),

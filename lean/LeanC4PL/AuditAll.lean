@@ -9,6 +9,7 @@ import LeanC4PL.Exports.InfiniteHeights
 import LeanC4PL.Exports.Band4x3m2Cert
 import LeanC4PL.Exports.Band5x2m2Cert
 import LeanC4PL.Exports.Band6x2m2Cert
+import LeanC4PL.Exports.Band4xOddDrawCert
 
 /-!
 # Complete Axiom & Kernel Audit (`LeanC4PL.AuditAll`)
@@ -32,6 +33,7 @@ with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
 #print axioms LeanC4PL.Band.band_not_firstWins_all
 #print axioms LeanC4PL.Band.band_not_secondWins_all
 #print axioms LeanC4PL.Band.band_draw_all
+#print axioms LeanC4PL.Band.band_draw_of_tables
 
 -- 3. Gate 1 & Gate 4A Certified Board Proofs
 #print axioms LeanC4PL.Exports.B7x4.board_7x4
@@ -50,3 +52,5 @@ with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
 #print axioms LeanC4PL.Exports.Band4x3m2Cert.not_firstWins_4_odd_band
 #print axioms LeanC4PL.Exports.Band5x2m2Cert.not_firstWins_5_even_band
 #print axioms LeanC4PL.Exports.Band6x2m2Cert.not_firstWins_6_even_band
+#print axioms LeanC4PL.Exports.Band4x3m0FirstCert.not_secondWins_4_odd_all
+#print axioms LeanC4PL.Exports.Band4xOddDrawCert.draw_4_odd_band
