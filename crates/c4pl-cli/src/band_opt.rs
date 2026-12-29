@@ -8341,6 +8341,7 @@ struct SharedBandWorker<'a> {
     tt_and: &'a SharedBandTT,
     tt_or: FxHashMap<AfterOppKey, (u32, u32)>,
     total_nodes: &'a std::sync::atomic::AtomicU64,
+    abort: Option<&'a std::sync::atomic::AtomicBool>,
     max_total_nodes: u64,
     local_nodes: u64,
 }
@@ -8350,6 +8351,9 @@ impl<'a> SharedBandWorker<'a> {
     fn bump_node(&mut self) -> bool {
         self.local_nodes += 1;
         if (self.local_nodes & 1023) == 0 {
+            if self.abort.is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed)) {
+                return false;
+            }
             let prev = self.total_nodes.fetch_add(1024, std::sync::atomic::Ordering::Relaxed);
             return prev + 1024 < self.max_total_nodes;
         }
@@ -8358,7 +8362,8 @@ impl<'a> SharedBandWorker<'a> {
 
     #[inline]
     fn over_budget(&self) -> bool {
-        self.total_nodes.load(std::sync::atomic::Ordering::Relaxed) >= self.max_total_nodes
+        self.abort.is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            || self.total_nodes.load(std::sync::atomic::Ordering::Relaxed) >= self.max_total_nodes
     }
 
     #[inline]
@@ -9311,9 +9316,9 @@ impl<'a> SharedBandWorker<'a> {
                 } else {
                     let h = h_base ^ (i as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
                     let jitter = match self.tid % 3 {
-                        1 => ((h & 3) * ((cdn as u64) >> 4)),
-                        2 => ((h & 7) * ((cdn as u64) >> 4)),
-                        _ => ((h & 3) * ((cdn as u64) >> 5)),
+                        1 => (h & 3) * ((cdn as u64) >> 4),
+                        2 => (h & 7) * ((cdn as u64) >> 4),
+                        _ => (h & 3) * ((cdn as u64) >> 5),
                     };
                     (cdn as u64).saturating_add(jitter)
                 };
@@ -9530,6 +9535,7 @@ fn run_band8_attack_win_ae_impl(
             tt_and: tt_ref,
             tt_or: FxHashMap::default(),
             total_nodes: nodes_ref,
+            abort: None,
             max_total_nodes,
             local_nodes: 0,
         };
@@ -9588,6 +9594,7 @@ fn run_band8_attack_win_ae_impl(
                         tt_and: tt_ref,
                         tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
                         total_nodes: nodes_ref,
+                        abort: Some(disp_ref),
                         max_total_nodes,
                         local_nodes: 0,
                     };
@@ -10047,7 +10054,7 @@ pub fn run_band_v4_diag(
                     use_cross, use_aftereven: false, use_aftereven_ext: true, use_claim_odd: true,
                     tid, center_order, tt_and: tt_r,
                     tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
-                    total_nodes: n_r, max_total_nodes, local_nodes: 0,
+                    total_nodes: n_r, abort: Some(d_r), max_total_nodes, local_nodes: 0,
                 };
                 if !d_r.load(Ordering::Relaxed) {
                     wk.mid_or(&st_c, INF, INF);
@@ -10064,7 +10071,7 @@ pub fn run_band_v4_diag(
         allow_even_free: true, allow_loose_fr: true, allow_tqa_low: true,
         use_cross, use_aftereven: false, use_aftereven_ext: true, use_claim_odd: true,
         tid: 0, center_order, tt_and: &tt_and,
-        tt_or: FxHashMap::default(), total_nodes: &total_nodes, max_total_nodes, local_nodes: 0,
+        tt_or: FxHashMap::default(), total_nodes: &total_nodes, abort: None, max_total_nodes, local_nodes: 0,
     };
     let (pn, dn) = probe.eval_or_from_tt(&st0);
     println!(
@@ -10400,6 +10407,7 @@ fn run_band_first_attack_impl(
             tt_and: tt_ref,
             tt_or: FxHashMap::default(),
             total_nodes: nodes_ref,
+            abort: None,
             max_total_nodes,
             local_nodes: 0,
         };
@@ -10460,6 +10468,7 @@ fn run_band_first_attack_impl(
                         tt_and: tt_ref,
                         tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
                         total_nodes: nodes_ref,
+                        abort: Some(disp_ref),
                         max_total_nodes,
                         local_nodes: 0,
                     };
@@ -13973,7 +13982,7 @@ pub fn run_band_first_export_v3(
         let probe = SharedBandWorker {
             w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
             use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: false, tid: 0, center_order,
-            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, abort: None, max_total_nodes, local_nodes: 0,
         };
         probe.eval_or_from_tt(&make_resp_or(opp_c))
     };
@@ -14008,7 +14017,7 @@ pub fn run_band_first_export_v3(
                         w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
                         use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: false, tid, center_order, tt_and: tt_ref,
                         tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
-                        total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+                        total_nodes: nodes_ref, abort: Some(disp_ref), max_total_nodes, local_nodes: 0,
                     };
                     for pass in 0..n_resp {
                         let c_idx = ro_ref[(tid + pass) % n_resp];
@@ -14102,7 +14111,7 @@ pub fn run_band_second_export_v3(
         let probe = SharedBandWorker {
             w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
             use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: false, tid: 0, center_order,
-            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, abort: None, max_total_nodes, local_nodes: 0,
         };
         probe.eval_or_from_tt(&make_open_or(oc))
     };
@@ -14135,7 +14144,7 @@ pub fn run_band_second_export_v3(
                         w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
                         use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: false, tid, center_order, tt_and: tt_ref,
                         tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
-                        total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+                        total_nodes: nodes_ref, abort: Some(disp_ref), max_total_nodes, local_nodes: 0,
                     };
                     for pass in 0..half {
                         let c_idx = (tid + pass) % half;
@@ -15480,7 +15489,7 @@ pub fn run_band_first_export_v4(
         let probe = SharedBandWorker {
             w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
             use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: true, tid: 0, center_order,
-            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, abort: None, max_total_nodes, local_nodes: 0,
         };
         probe.eval_or_from_tt(&make_resp_or(opp_c))
     };
@@ -15515,7 +15524,7 @@ pub fn run_band_first_export_v4(
                         w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
                         use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: true, tid, center_order, tt_and: tt_ref,
                         tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
-                        total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+                        total_nodes: nodes_ref, abort: Some(disp_ref), max_total_nodes, local_nodes: 0,
                     };
                     for pass in 0..n_resp {
                         let c_idx = ro_ref[(tid + pass) % n_resp];
@@ -15609,7 +15618,7 @@ pub fn run_band_second_export_v4(
         let probe = SharedBandWorker {
             w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
             use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: true, tid: 0, center_order,
-            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, abort: None, max_total_nodes, local_nodes: 0,
         };
         probe.eval_or_from_tt(&make_open_or(oc))
     };
@@ -15642,7 +15651,7 @@ pub fn run_band_second_export_v4(
                         w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
                         use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: true, tid, center_order, tt_and: tt_ref,
                         tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
-                        total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+                        total_nodes: nodes_ref, abort: Some(disp_ref), max_total_nodes, local_nodes: 0,
                     };
                     for pass in 0..half {
                         let c_idx = (tid + pass) % half;
