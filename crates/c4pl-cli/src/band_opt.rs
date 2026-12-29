@@ -9058,7 +9058,16 @@ impl<'a> SharedBandWorker<'a> {
             let mut min2_pn = INF;
             let mut sum_dn: u64 = 0;
             let mut best_i = 0usize;
+            let mut best_pn = INF;
             let mut best_dn = 0u32;
+            let mut best_score = u64::MAX;
+            let h_base = if self.tid > 0 {
+                (st.mine_lo as u64 ^ (st.mine_lo >> 64) as u64 ^ st.opp_lo as u64 ^ (st.opp_lo >> 64) as u64)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ (self.tid as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            } else {
+                0
+            };
 
             for i in 0..n_rep {
                 let (cpn, cdn) = match &replies[i] {
@@ -9077,10 +9086,28 @@ impl<'a> SharedBandWorker<'a> {
                 if cpn < min_pn {
                     min2_pn = min_pn;
                     min_pn = cpn;
-                    best_i = i;
-                    best_dn = cdn;
                 } else if cpn < min2_pn {
                     min2_pn = cpn;
+                }
+                let score = if self.tid == 0 || cpn == 0 || cpn >= th_phi {
+                    cpn as u64
+                } else {
+                    let h = h_base ^ (i as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    let jitter = match self.tid % 3 {
+                        1 => (h & 3) * ((cpn as u64) >> 4),
+                        2 => (h & 7) * ((cpn as u64) >> 4),
+                        _ => (h & 3) * ((cpn as u64) >> 5),
+                    };
+                    (cpn as u64).saturating_add(jitter)
+                };
+                let eligible = cpn < th_phi;
+                if (eligible && (best_pn >= th_phi || score < best_score))
+                    || (!eligible && best_pn >= th_phi && cpn < best_pn)
+                {
+                    best_score = score;
+                    best_i = i;
+                    best_pn = cpn;
+                    best_dn = cdn;
                 }
             }
 
@@ -9093,9 +9120,9 @@ impl<'a> SharedBandWorker<'a> {
             }
 
             let c_th_dn = (th_delta as u64 + best_dn as u64 - sum_dn).min(INF as u64) as u32;
-            let base_pn = min2_pn.max(cur_phi);
-            let step_pn = (base_pn / 4).max(1);
-            let c_th_pn = th_phi.min(base_pn.saturating_add(step_pn));
+            let base_pn = min2_pn.max(best_pn);
+            let step_pn = if (self.tid & 1) == 1 { (base_pn / 2).max(1) } else { (base_pn / 4).max(1) };
+            let c_th_pn = th_phi.min(base_pn.saturating_add(step_pn)).max(best_pn.saturating_add(1)).min(th_phi);
 
             match &replies[best_i] {
                 ActiveRep::Single(ck1) => {
@@ -9143,7 +9170,8 @@ impl<'a> SharedBandWorker<'a> {
         let mut branches: [OppBr; MAX_BAND_W] = std::array::from_fn(|_| OppBr::None);
         let mut n_br = 0usize;
 
-        for c in 0..self.w {
+        for idx in 0..self.w as usize {
+            let c = ((idx + self.tid) % (self.w as usize)) as u32;
             let ci = c as usize;
             let cand = match ck.cols[ci] {
                 ColBand2::Top(tt) if (tt as u32) < self.t => {
@@ -9242,6 +9270,14 @@ impl<'a> SharedBandWorker<'a> {
             return;
         }
 
+        let h_base = if self.tid > 0 {
+            (ck.mine_lo as u64 ^ (ck.mine_lo >> 64) as u64 ^ ck.opp_lo as u64 ^ (ck.opp_lo >> 64) as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (self.tid as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        } else {
+            0
+        };
+
         loop {
             if self.over_budget() {
                 return;
@@ -9250,7 +9286,9 @@ impl<'a> SharedBandWorker<'a> {
             let mut min2_dn = INF;
             let mut sum_pn: u64 = 0;
             let mut best_i = 0usize;
+            let mut best_dn = INF;
             let mut best_pn = 0u32;
+            let mut best_score = u64::MAX;
 
             for i in 0..n_br {
                 let (cpn, cdn) = match &branches[i] {
@@ -9265,10 +9303,28 @@ impl<'a> SharedBandWorker<'a> {
                 if cdn < min_dn {
                     min2_dn = min_dn;
                     min_dn = cdn;
-                    best_i = i;
-                    best_pn = cpn;
                 } else if cdn < min2_dn {
                     min2_dn = cdn;
+                }
+                let score = if self.tid == 0 || cdn == 0 || cdn >= th_phi {
+                    cdn as u64
+                } else {
+                    let h = h_base ^ (i as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    let jitter = match self.tid % 3 {
+                        1 => ((h & 3) * ((cdn as u64) >> 4)),
+                        2 => ((h & 7) * ((cdn as u64) >> 4)),
+                        _ => ((h & 3) * ((cdn as u64) >> 5)),
+                    };
+                    (cdn as u64).saturating_add(jitter)
+                };
+                let eligible = cdn < th_phi;
+                if (eligible && (best_dn >= th_phi || score < best_score))
+                    || (!eligible && best_dn >= th_phi && cdn < best_dn)
+                {
+                    best_score = score;
+                    best_i = i;
+                    best_dn = cdn;
+                    best_pn = cpn;
                 }
             }
 
@@ -9281,9 +9337,9 @@ impl<'a> SharedBandWorker<'a> {
             }
 
             let c_th_pn = (th_delta as u64 + best_pn as u64 - sum_pn).min(INF as u64) as u32;
-            let base_dn = min2_dn.max(cur_phi);
-            let step_dn = (base_dn / 4).max(1);
-            let c_th_dn = th_phi.min(base_dn.saturating_add(step_dn));
+            let base_dn = min2_dn.max(best_dn);
+            let step_dn = if (self.tid & 1) == 1 { (base_dn / 2).max(1) } else { (base_dn / 4).max(1) };
+            let c_th_dn = th_phi.min(base_dn.saturating_add(step_dn)).max(best_dn.saturating_add(1)).min(th_phi);
 
             match &branches[best_i] {
                 OppBr::Or(st) => {
@@ -9299,7 +9355,7 @@ impl<'a> SharedBandWorker<'a> {
         }
     }
     fn mid_or_bounded_insert(&mut self, st: AfterOppKey, val: (u32, u32)) {
-        if self.tt_or.len() >= 250_000 {
+        if self.tt_or.len() >= 1_000_000 {
             self.tt_or.clear();
         }
         self.tt_or.insert(st, val);
