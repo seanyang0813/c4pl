@@ -1316,6 +1316,7 @@ pub struct DfpnBigSolver {
     pub h: u32,
     pub win_goal: bool,
     pub use_mirror: bool,
+    pub use_or_tss: bool,
     pub full: Mask,
     pub top_row: Mask,
     pub go_mask: Mask,
@@ -1400,6 +1401,7 @@ impl DfpnBigSolver {
             h,
             win_goal,
             use_mirror,
+            use_or_tss: true,
             full: rows(h, h, w),
             top_row: r0 << h.saturating_sub(1),
             go_mask: rows(h, h.saturating_sub(2), w),
@@ -1789,7 +1791,10 @@ impl DfpnBigSolver {
                         self.tt.insert(key, INF, 0);
                         return;
                     }
-                    if self.h >= 4 && rem >= 8 && def_m.count_ones() >= 3
+                    if self.use_or_tss
+                        && self.h >= 4
+                        && rem >= 8
+                        && def_m.count_ones() >= 3
                         && self.fast_frame_tss_win_h4(def_m, att_m, next, rem)
                     {
                         self.oracle_hits += 1;
@@ -2423,8 +2428,43 @@ impl DfpnBigSolver {
                         continue;
                     }
                     let (_cp, cd) = self.lookup(def2, att1, nx2, false);
-                    if cd == 0 {
+                    if cd == 0 || self.try_leaf_plan(def2, att1, nx2, kappa, cfg).is_some() {
                         proven_ds.push((d, def2, nx2));
+                    }
+                }
+                if proven_ds.is_empty() {
+                    // OR-node was proved directly by fast_frame_tss_win_h4 (without caching a child) or evicted from TT.
+                    // Materialize a concrete winning defender reply with use_or_tss = false into the shared TT.
+                    'mat: for &b_limit in &[2_000u64, 50_000, 1_000_000, 10_000_000] {
+                        for d in 0..self.w {
+                            let md = landing(self.h, nx1, d);
+                            if md == 0 {
+                                continue;
+                            }
+                            let def2 = def_m | md;
+                            let nx2 = after(nx1, md);
+                            let mut sub = DfpnBigSolver::new_with_shared(
+                                self.w,
+                                self.h,
+                                self.win_goal,
+                                self.use_mirror,
+                                Arc::clone(&self.tt),
+                                Arc::new(AtomicBool::new(false)),
+                                0,
+                                b_limit,
+                            );
+                            sub.use_or_tss = false;
+                            let mdef2 = mirror_mask(self.w, self.h, def2);
+                            let matt1 = mirror_mask(self.w, self.h, att1);
+                            let mnx2 = mirror_mask(self.w, self.h, nx2);
+                            let rem2 = (self.full ^ (def2 | att1)).count_ones();
+                            sub.mid(def2, att1, nx2, mdef2, matt1, mnx2, false, rem2, INF, INF);
+                            let (_cp, cd) = sub.lookup(def2, att1, nx2, false);
+                            if cd == 0 {
+                                proven_ds.push((d, def2, nx2));
+                                break 'mat;
+                            }
+                        }
                     }
                 }
                 assert!(
@@ -2702,6 +2742,12 @@ pub fn run_finite_frontier_clean(
                 std::process::exit(1);
             });
             (true, false, Some(c), format!("FirstWins (open col {})", c))
+        } else if let Some(rest) = mode.strip_prefix("draw1@") {
+            let c: u32 = rest.parse().unwrap_or_else(|_| {
+                eprintln!("Invalid opening column in '{}'", mode);
+                std::process::exit(1);
+            });
+            (false, false, Some(c), format!("FirstDraws (not SecondWins, open col {})", c))
         } else {
             match mode {
                 "first" => (true, true, None, "FirstWins".to_string()),
@@ -2709,7 +2755,7 @@ pub fn run_finite_frontier_clean(
                 "draw1" => (false, true, None, "FirstDraws (not SecondWins)".to_string()),
                 "draw2" => (false, false, None, "SecondDraws (not FirstWins)".to_string()),
                 other => {
-                    eprintln!("Unknown finite-frontier mode '{}'; use first|first@<c>|second|draw1|draw2", other);
+                    eprintln!("Unknown finite-frontier mode '{}'; use first|first@<c>|second|draw1|draw1@<c>|draw2", other);
                     std::process::exit(1);
                 }
             }
@@ -2856,14 +2902,45 @@ pub fn run_finite_frontier_clean(
                 println!("Extracting & typechecking C4Lang DagTree (open={:?})...", open_opt);
                 let (tree, n_dag) = chk.extract_dag(open_opt);
                 println!("TYPECHECKED C4Lang DagTree: {} entries!", n_dag);
-                let ns = format!("LeanC4PL.Exports.B{}x{}_{}", w, h, mode);
-                let thm = format!("board_{}x{}_{}", w, h, mode);
                 let kappa = if win_goal { Polarity::Mu } else { Polarity::Nu };
-                let src = c4pl_export::emit_dag_board_proof(
-                    &ns, &thm, w, h, open_opt, kappa, &tree, 32,
-                );
-                std::fs::write(path, src).expect("failed writing exported Lean proof");
-                println!("Wrote Lean 4 proof to {}", path);
+                if let Some(spec) = path.strip_prefix("sharded:") {
+                    let parts: Vec<&str> = spec.split(':').collect();
+                    let out_dir = parts.first().copied().unwrap_or("lean/LeanC4PL/Exports");
+                    let stem = parts.get(1).copied().unwrap_or("BoardCert");
+                    let thm_name = parts.get(2).copied().unwrap_or("board_cert");
+                    let split_depth: usize = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+                    let files = c4pl_export::emit_dag_board_proof_parts(
+                        "LeanC4PL.Exports",
+                        stem,
+                        thm_name,
+                        w,
+                        h,
+                        open_opt,
+                        kappa,
+                        &tree,
+                        split_depth,
+                        16,
+                    );
+                    let sub_dir = std::path::Path::new(out_dir).join(stem);
+                    std::fs::create_dir_all(&sub_dir).expect("failed creating shard dir");
+                    for (rel, content) in &files {
+                        let p = std::path::Path::new(out_dir).join(rel);
+                        if let Some(par) = p.parent() {
+                            std::fs::create_dir_all(par).ok();
+                        }
+                        std::fs::write(&p, content).expect("failed writing shard file");
+                    }
+                    println!("Wrote {} sharded Lean 4 files ({} entries, split_depth={}) -> {}/{}/", files.len(), n_dag, split_depth, out_dir, stem);
+                } else {
+                    let mode_id = mode.replace('@', "_");
+                    let ns = format!("LeanC4PL.Exports.B{}x{}_{}", w, h, mode_id);
+                    let thm = format!("board_{}x{}_{}", w, h, mode_id);
+                    let src = c4pl_export::emit_dag_board_proof(
+                        &ns, &thm, w, h, open_opt, kappa, &tree, 32,
+                    );
+                    std::fs::write(path, src).expect("failed writing exported Lean proof");
+                    println!("Wrote Lean 4 proof to {}", path);
+                }
             }
         }
     }
