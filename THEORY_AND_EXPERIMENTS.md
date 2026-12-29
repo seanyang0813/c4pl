@@ -200,3 +200,24 @@ Building directly on `BandV2`, **`BandV3`** ([`BandV3.lean`](lean/LeanC4PL/BandV
 
 ### Next Frontier: `BandAftereven+` (`band_aftereven_plus_plan`)
 To close odd width-5 (`∀ h ≥ 10, Draw 5 h`!), width-6 `FirstWins`/`SecondWins`, and width-7 `FirstWins`, we prototyped **`BandAftereven+`** (zero extra state bits, keeping `BandV3` intact): extended Rule A stops up to `sr < K + 4` (`Low(K-1) → K`, `Low`/`MidLoose → K+1/K+3`), full `MidUsed(has_q_k1 && is_lo)` odd-row win bits, `def_ce_mid` Rule B over `Mid` and `Top`, and Rule A/B inside `Top(T)` for `T ≥ 2`.
+
+---
+
+## 9. `BandV4` (`+BandClaimOdd`) & Complete Universal Width-5 Draw (`∀ h ≥ 10, Draw 5 h`)
+
+Controlled ablation on **`5×(7+2m+0) ¬FirstWins`** (4 threads, 130M budget) proved that adding **one single leaf constructor**—`BandLeaf4.claimOdd (cs : Nat)` encoding the zero-bit odd-parity singleton cascade (`n_odd = 1`)—to `BandV3` is the exact minimal calculus needed to close odd width-5 (`BandAftereven+` and `allow_tqa_low` were not required!):
+- **`v3co` (`BandV3 + ClaimOdd`, zero `AE+`, zero `tqa_low`):** **`ALL PROVED`** in `177.08s` (`104.59M` nodes @ `590.6k n/s`, `27.80M` unique AND, `2,594 MB` RSS).
+- **`co` (`BandV2 + ClaimOdd`, no `Aftereven`):** `BUDGET` at `130M` (`206.12s`, `36.58M` unique AND, `5,197 MB` RSS; only `c2` proved).
+
+### Architecture & Zero-Duplication Formalization
+- [`BandV4.lean`](lean/LeanC4PL/BandV4.lean) adds `BandLeaf4.claimOdd (cs : Nat)` and the exact bitwise kernel checker `checkClaimOdd4` (mirroring `band_opt.rs::band_claim_odd_plan` bit-for-bit).
+- [`BandV4Sound.lean`](lean/LeanC4PL/BandV4Sound.lean) proves `claimOdd4_sound` (including exact vertical 4-bit `hit 1`, `coVLo`/`coVTop` support invariants, and the `CascadeInv` inductive step) and delegates all 4 legacy `BandV3` leaves directly to `band3_table_sound` via `BandState4.toV3` / `BandInv4.toV3`—zero edits to `Rules.lean`, `Band.lean`, `BandV2*.lean`, or `BandV3*.lean`.
+- All 5 public theorems (`band4_not_firstWins_all`, `band4_secondWins_all`, `band4_firstWins_all`, `band4_not_secondWins_all`, `band4_draw_of_tables`) pass both official `leanchecker -j1` and independent `slean` `leanchecker -j1` with axioms strictly in `{propext, Classical.choice, Quot.sound}`.
+
+### Certified Breakthroughs Using `BandV4`
+| Theorem | Statement | Stats & Dual Verification |
+|---|---|---|
+| **`Band5x7m0SecondCert.not_firstWins_5_7_2m`** | `∀ m ≥ 2, ¬FirstWins 5 (7 + 2m + 0)` | **`100,748` states** (`branch=52,541`, `pSure=32`, `tqa=216`, `ae=27,194`, `co=20,765`, 32 shards, `depth=17`, `sub_d=4`); solved locally in `216.16s` (`100.93M` nodes @ `466.9k n/s`, `26.87M` unique AND, `2.57 GB` RSS; extracted + Rust self-verified in `1.68s`); **67/67 new modules passed BOTH official `leanchecker -j1` (`O1: 45.4s`, `Chk0–2`, `O2b: 225.3s`, `O3: 187.8s`, `O4: 140.2s`) and independent `slean` `leanchecker -j1` (`S1: 27.0s`, `S2: 173.6s`, `S3: 164.1s`)** |
+| **`Band5xAllDrawCert.draw_5_odd_band` & `draw_5_odd_ge_11`** | `∀ h ≥ 11, h % 2 = 1 → Draw 5 h` | Combines `Band5x7m0SecondCert.not_firstWins_5_7_2m` (`BandV4`) + `Band5x3m0FirstCert.not_secondWins_5_odd_band` (`BandV2`) via `Band4xAllDrawCert.draw_of_not_wins`; axioms strictly `{propext, Classical.choice, Quot.sound}` |
+| **`Band5xAllDrawCert.draw_5_all_ge_10`** | **`∀ h ≥ 10, Draw 5 h`** | **Complete parity-free universal width-5 theorem** joining width-4 `∀ h ≥ 8, Draw 4 h`! Combines `Band5xEvenDrawCert.draw_5_even_ge_10` and `draw_5_odd_ge_11`; dual-verified on both kernels |
+

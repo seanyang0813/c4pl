@@ -151,6 +151,59 @@ fn main() {
             let exports_dir = args.get(11).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports");
             band_opt::run_band_second_export_v3(w, k, t, budget, threads, win, shard_bits, stem, thm, exports_dir);
         }
+        "band-first-export-v4" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let oc = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(2);
+            let budget = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(200_000_000);
+            let threads = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let win = args.get(8).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            let shard_bits = args.get(9).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let stem = args.get(10).map(|s| s.as_str()).unwrap_or("Band5x5m0First");
+            let thm = args.get(11).map(|s| s.as_str()).unwrap_or("not_secondWins_5_5_2m");
+            let exports_dir = args.get(12).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports");
+            band_opt::run_band_first_export_v4(w, k, t, oc, budget, threads, win, shard_bits, stem, thm, exports_dir);
+        }
+        "band-second-export-v4" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(7);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let budget = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(130_000_000);
+            let threads = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let win = args.get(7).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            let shard_bits = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let stem = args.get(9).map(|s| s.as_str()).unwrap_or("Band5x7m0Second");
+            let thm = args.get(10).map(|s| s.as_str()).unwrap_or("not_firstWins_5_7_2m");
+            let exports_dir = args.get(11).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports");
+            band_opt::run_band_second_export_v4(w, k, t, budget, threads, win, shard_bits, stem, thm, exports_dir);
+        }
+        "band-v4-probe" => {
+            let role_first = args.get(2).map(|s| s.as_str()).unwrap_or("first") == "first";
+            let w = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let k = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let t = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let oc = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(w / 2);
+            let budget = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(20_000_000);
+            let threads = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let win = args.get(9).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            let use_cross = args.get(10).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            let mode = args.get(11).map(|s| s.as_str()).unwrap_or("v4");
+            band_opt::run_band_v4_probe(role_first, w, k, t, oc, budget, threads, win, use_cross, mode);
+        }
+        "band-v4-diag" => {
+            let role_first = args.get(2).map(|s| s.as_str()).unwrap_or("second") == "first";
+            let w = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let k = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let t = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let oc = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let budget = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(40_000_000);
+            let threads = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let win = args.get(9).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            let use_cross = args.get(10).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            let opp_reply = args.get(11).and_then(|s| s.parse::<u32>().ok());
+            band_opt::run_band_v4_diag(role_first, w, k, t, oc, budget, threads, win, use_cross, opp_reply);
+        }
         "dfpn-probe" => dfpn::run_probe_big(),
         "window-probe" => dfpn::run_window_probe(),
         "bench-tt" => dfpn::run_bench_tt(),

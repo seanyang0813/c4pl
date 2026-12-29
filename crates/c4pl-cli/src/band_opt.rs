@@ -1952,6 +1952,1295 @@ pub fn band_aftereven_plan(
     })
 }
 
+/// Extended zero-state-bit `BandAftereven+` plan (parallel to V3 `AfterevenPlan`, keeping V3 exact):
+/// 1. Extended Rule A stop range `sr < K + 4` for `Low(r)` (including `Low(K - 1) -> K` and `K + 1 / K + 3`)
+///    and `MidLoose` (`K + 1 / K + 3`).
+/// 2. `MidUsed(has_q_k1 && is_lo)` full `Mid` odd-row win bits (`K + 1, K + 3`, `top 0, 2`, `odd_cols_win`).
+/// 3. `def_ce_mid` (`(c, K + 1), (c, K + 3)` for unstopped `Low`, `MidLoose`, `MidEven(p,!sh)`, `MidUsed(q,lo)`)
+///    inside Rule B `TooLate` (kills `lo_lines` at `K + 2 / K + 3` and all `top_lines` in those columns).
+/// 4. Rule A (`top_stop_mask` / `top_stop_row`) + Rule B (`def_ce_top`) inside `Top(T)` when `T >= 2`.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct AfterevenPlusPlan {
+    pub bi_mate: [u8; MAX_BAND_W],
+    pub ce_stop_mask: u16,
+    pub stop_row: [u8; MAX_BAND_W],
+    pub top_stop_mask: u16,
+    pub top_stop_row: [u8; MAX_BAND_W],
+    pub bi_trig_h: [u8; MAX_BAND_W],
+    pub bi_trig_h_top: [u8; MAX_BAND_W],
+    pub n_stops: u8,
+    pub n_ae_killed: u32,
+}
+
+pub fn band_aftereven_plus_plan(
+    w: u32,
+    h_lo: u32,
+    k: u32,
+    t: u32,
+    key: &BandKey2,
+    win: bool,
+    skip_if_plain: bool,
+    p_sure_opt: Option<(u128, u128, u16, u16)>,
+) -> Option<AfterevenPlusPlan> {
+    if (t & 1) != 0 || h_lo < k + 4 {
+        return None;
+    }
+
+    let (p_sure_lo, p_sure_top, p_even_cols, p_odd_cols) =
+        p_sure_opt.unwrap_or_else(|| p_sure_basic_raw(w, h_lo, k, t, key));
+    let h_top = t + 3;
+    let win_sq = winning_squares(h_lo, p_sure_lo);
+    let win_sq_top = if t >= 2 { winning_squares(h_top, p_sure_top) } else { 0 };
+
+    // Fast parity pre-check: if odd-col count is odd, a Rule A stop (in Low/MidLoose/Top) is required.
+    let stride_lo = h_lo + 1;
+    {
+        let mut n_odd_pre = 0u32;
+        let mut can_stop_odd = false;
+        for c in 0..w {
+            match key.cols[c as usize] {
+                ColBand2::Low(r) => {
+                    let ru = r as u32;
+                    if ((k - ru) & 1) != 0 {
+                        n_odd_pre += 1;
+                        if win_sq != 0 && ru + 1 < h_lo {
+                            let col_bits = ((1u128 << h_lo) - 1) ^ ((1u128 << (ru + 1)) - 1);
+                            if (win_sq & (col_bits << (c * stride_lo))) != 0 {
+                                can_stop_odd = true;
+                            }
+                        }
+                    }
+                }
+                ColBand2::MidOdd => {
+                    n_odd_pre += 1;
+                    if ((win_sq >> bit(h_lo, c, k + 2)) & 1) != 0
+                        || (t >= 2 && ((win_sq_top >> bit(h_top, c, 1)) & 1) != 0)
+                    {
+                        can_stop_odd = true;
+                    }
+                }
+                ColBand2::MidEvenShifted => n_odd_pre += 1,
+                ColBand2::Top(tt) => {
+                    let ttu = tt as u32;
+                    if ((t - ttu) & 1) != 0 {
+                        n_odd_pre += 1;
+                        if win_sq_top != 0 && ttu + 1 < t {
+                            let col_bits = ((1u128 << h_top) - 1) ^ ((1u128 << (3 + ttu + 1)) - 1);
+                            if (win_sq_top & (col_bits << (c * (h_top + 1)))) != 0 {
+                                can_stop_odd = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if (n_odd_pre & 1) != 0 && !can_stop_odd {
+            return None;
+        }
+    }
+
+    let mut mine_lo_all = key.mine_lo;
+    let mut opp_lo_all = key.opp_lo;
+    let mut opp_top_all = key.opp_top;
+    let mut shifted_all = key.shifted;
+    let mut loose_all = key.loose;
+    let mut def_ce_lo = 0u128;
+    let mut def_ce_top = 0u128;
+    let mut plo_win = p_sure_lo;
+    let mut ptop_win = p_sure_top;
+    let even_cols_win = p_even_cols;
+    let mut odd_cols_win = p_odd_cols;
+    let mut stopped_cols = 0u16;
+    let mut stopped_lows_top = 0u128;
+    let mut ce_stop_mask = 0u16;
+    let mut top_stop_mask = 0u16;
+    let mut stop_row = [255u8; MAX_BAND_W];
+    let mut top_stop_row = [255u8; MAX_BAND_W];
+    let mut bi_trig_h = [255u8; MAX_BAND_W];
+    let mut bi_trig_h_top = [255u8; MAX_BAND_W];
+    let mut n_stops = 0u8;
+    let mut mid_used_loose_any = false;
+    let mut odds = [OddBandCol { col: 0, lo_bit: 255, top_bit: 255 }; MAX_BAND_W];
+    let mut od_n = 0usize;
+
+    let add_def_mid_and_top = |c: u32,
+                               def_ce_lo: &mut u128,
+                               def_ce_top: &mut u128,
+                               plo_win: &mut u128,
+                               ptop_win: &mut u128,
+                               odd_cols_win: &mut u16,
+                               opp_top_all: &mut u128| {
+        let m1 = 1u128 << bit(h_lo, c, k + 1);
+        let m3 = 1u128 << bit(h_lo, c, k + 3);
+        *def_ce_lo |= m1 | m3;
+        let t0 = 1u128 << bit(h_top, c, 0);
+        let t2 = 1u128 << bit(h_top, c, 2);
+        *def_ce_top |= t0 | t2;
+        if win {
+            *plo_win |= m1 | m3;
+            *ptop_win |= t0 | t2;
+            *odd_cols_win |= 1u16 << c;
+        }
+        let mut tr = 0u32;
+        while tr < t {
+            *opp_top_all |= 1u128 << bit(h_top, c, 3 + tr);
+            let tb = 1u128 << bit(h_top, c, 3 + tr + 1);
+            *def_ce_top |= tb;
+            if win {
+                *ptop_win |= tb;
+            }
+            tr += 2;
+        }
+    };
+
+    for c in 0..w {
+        let ci = c as usize;
+        match key.cols[ci] {
+            ColBand2::Low(r) => {
+                let ru = r as u32;
+                let rem = k - ru;
+                if (rem & 1) == 0 {
+                    let mut rr = ru;
+                    let mut stopped = false;
+                    while rr + 1 < h_lo {
+                        opp_lo_all |= 1u128 << bit(h_lo, c, rr);
+                        let mb_idx = bit(h_lo, c, rr + 1);
+                        let mb = 1u128 << mb_idx;
+                        mine_lo_all |= mb;
+                        def_ce_lo |= mb;
+                        if win {
+                            plo_win |= mb;
+                        }
+                        if ((win_sq >> mb_idx) & 1) != 0 {
+                            stopped_cols |= 1u16 << c;
+                            ce_stop_mask |= 1u16 << c;
+                            stop_row[ci] = (rr + 1) as u8;
+                            if t >= 2 {
+                                if rr + 1 == k + 2 {
+                                    stopped_lows_top |= 1u128 << bit(h_top, c, 0);
+                                } else if rr + 1 == k + 3 {
+                                    stopped_lows_top |= 1u128 << bit(h_top, c, 1);
+                                }
+                            }
+                            n_stops += 1;
+                            stopped = true;
+                            break;
+                        }
+                        rr += 2;
+                    }
+                    if !stopped {
+                        add_def_mid_and_top(
+                            c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win,
+                            &mut odd_cols_win, &mut opp_top_all,
+                        );
+                    }
+                } else {
+                    // Extended trial Rule A on odd-rem `Low(r)` up to `sr < K + 4` (includes `Low(K - 1) -> K`!).
+                    let mut trial_opp = 0u128;
+                    let mut trial_mine = 0u128;
+                    let mut trial_stop = None;
+                    let mut rr = ru;
+                    while rr + 1 < h_lo {
+                        trial_opp |= 1u128 << bit(h_lo, c, rr);
+                        let mb_idx = bit(h_lo, c, rr + 1);
+                        let mb = 1u128 << mb_idx;
+                        trial_mine |= mb;
+                        if ((win_sq >> mb_idx) & 1) != 0 {
+                            trial_stop = Some(rr + 1);
+                            break;
+                        }
+                        rr += 2;
+                    }
+                    if let Some(sr) = trial_stop {
+                        opp_lo_all |= trial_opp;
+                        mine_lo_all |= trial_mine;
+                        def_ce_lo |= trial_mine;
+                        if win {
+                            plo_win |= trial_mine;
+                        }
+                        stopped_cols |= 1u16 << c;
+                        ce_stop_mask |= 1u16 << c;
+                        stop_row[ci] = sr as u8;
+                        if t >= 2 {
+                            if sr == k + 2 {
+                                stopped_lows_top |= 1u128 << bit(h_top, c, 0);
+                            } else if sr == k + 3 {
+                                stopped_lows_top |= 1u128 << bit(h_top, c, 1);
+                            }
+                        }
+                        n_stops += 1;
+                    } else {
+                        let lb = bit(h_lo, c, ru) as u8;
+                        odds[od_n] = OddBandCol { col: c as u8, lo_bit: lb, top_bit: 255 };
+                        od_n += 1;
+                        bi_trig_h[ci] = ru as u8;
+                        opp_lo_all |= 1u128 << (lb as u32);
+                        let mut stopped_above = false;
+                        let mut rr2 = ru + 1;
+                        while rr2 + 1 < h_lo {
+                            opp_lo_all |= 1u128 << bit(h_lo, c, rr2);
+                            let mb_idx = bit(h_lo, c, rr2 + 1);
+                            let mb = 1u128 << mb_idx;
+                            mine_lo_all |= mb;
+                            def_ce_lo |= mb;
+                            if win {
+                                plo_win |= mb;
+                            }
+                            if ((win_sq >> mb_idx) & 1) != 0 {
+                                stopped_cols |= 1u16 << c;
+                                stop_row[ci] = (rr2 + 1) as u8;
+                                if t >= 2 {
+                                    if rr2 + 1 == k + 2 {
+                                        stopped_lows_top |= 1u128 << bit(h_top, c, 0);
+                                    } else if rr2 + 1 == k + 3 {
+                                        stopped_lows_top |= 1u128 << bit(h_top, c, 1);
+                                    }
+                                }
+                                n_stops += 1;
+                                stopped_above = true;
+                                break;
+                            }
+                            rr2 += 2;
+                        }
+                        if !stopped_above {
+                            if ru + 1 == k {
+                                loose_all |= 1u16 << c;
+                            }
+                            add_def_mid_and_top(
+                                c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win,
+                                &mut odd_cols_win, &mut opp_top_all,
+                            );
+                        }
+                    }
+                }
+            }
+            ColBand2::MidLoose => {
+                // Exact height `K`, `Q` at `K - 1`: check Rule A stops at `K + 1` and `K + 3`.
+                let mut stopped = false;
+                let mut rr = k;
+                let mut ml_opp = 0u128;
+                let mut ml_mine = 0u128;
+                while rr + 1 < h_lo {
+                    ml_opp |= 1u128 << bit(h_lo, c, rr);
+                    let mb_idx = bit(h_lo, c, rr + 1);
+                    let mb = 1u128 << mb_idx;
+                    ml_mine |= mb;
+                    if ((win_sq >> mb_idx) & 1) != 0 {
+                        opp_lo_all |= ml_opp;
+                        mine_lo_all |= ml_mine;
+                        def_ce_lo |= ml_mine;
+                        if win {
+                            plo_win |= ml_mine;
+                        }
+                        stopped_cols |= 1u16 << c;
+                        ce_stop_mask |= 1u16 << c;
+                        stop_row[ci] = (rr + 1) as u8;
+                        if t >= 2 {
+                            if rr + 1 == k + 2 {
+                                stopped_lows_top |= 1u128 << bit(h_top, c, 0);
+                            } else if rr + 1 == k + 3 {
+                                stopped_lows_top |= 1u128 << bit(h_top, c, 1);
+                            }
+                        }
+                        n_stops += 1;
+                        stopped = true;
+                        break;
+                    }
+                    rr += 2;
+                }
+                if !stopped {
+                    loose_all |= 1u16 << c;
+                    add_def_mid_and_top(
+                        c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win,
+                        &mut odd_cols_win, &mut opp_top_all,
+                    );
+                }
+            }
+            ColBand2::MidEven => {
+                let has_p_k1 = ((key.mine_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                let is_sh = ((key.shifted >> c) & 1) != 0;
+                if has_p_k1 && !is_sh {
+                    add_def_mid_and_top(
+                        c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win,
+                        &mut odd_cols_win, &mut opp_top_all,
+                    );
+                } else {
+                    let t2 = 1u128 << bit(h_top, c, 2);
+                    def_ce_top |= t2;
+                    if win {
+                        ptop_win |= t2;
+                    }
+                    let mut tr = 0u32;
+                    while tr < t {
+                        opp_top_all |= 1u128 << bit(h_top, c, 3 + tr);
+                        let tb = 1u128 << bit(h_top, c, 3 + tr + 1);
+                        def_ce_top |= tb;
+                        if win {
+                            ptop_win |= tb;
+                        }
+                        tr += 2;
+                    }
+                }
+            }
+            ColBand2::MidUsed => {
+                let has_q_k1 = ((key.opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                let is_lo = ((key.loose >> c) & 1) != 0;
+                if has_q_k1 && is_lo {
+                    mid_used_loose_any = true;
+                    add_def_mid_and_top(
+                        c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win,
+                        &mut odd_cols_win, &mut opp_top_all,
+                    );
+                } else {
+                    let t2 = 1u128 << bit(h_top, c, 2);
+                    def_ce_top |= t2;
+                    if win {
+                        ptop_win |= t2;
+                    }
+                    let mut tr = 0u32;
+                    while tr < t {
+                        opp_top_all |= 1u128 << bit(h_top, c, 3 + tr);
+                        let tb = 1u128 << bit(h_top, c, 3 + tr + 1);
+                        def_ce_top |= tb;
+                        if win {
+                            ptop_win |= tb;
+                        }
+                        tr += 2;
+                    }
+                }
+            }
+            ColBand2::MidOdd => {
+                if ((key.loose >> c) & 1) != 0 {
+                    return None;
+                }
+                let k2_idx = bit(h_lo, c, k + 2);
+                let top1_idx = bit(h_top, c, 1);
+                if ((win_sq >> k2_idx) & 1) != 0 {
+                    opp_lo_all |= 1u128 << bit(h_lo, c, k + 1);
+                    let mb = 1u128 << k2_idx;
+                    mine_lo_all |= mb;
+                    def_ce_lo |= mb;
+                    if win {
+                        plo_win |= mb;
+                    }
+                    stopped_cols |= 1u16 << c;
+                    ce_stop_mask |= 1u16 << c;
+                    stop_row[ci] = (k + 2) as u8;
+                    if t >= 2 {
+                        stopped_lows_top |= 1u128 << bit(h_top, c, 0);
+                    }
+                    n_stops += 1;
+                } else if t >= 2 && ((win_sq_top >> top1_idx) & 1) != 0 {
+                    opp_lo_all |= (1u128 << bit(h_lo, c, k + 1)) | (1u128 << bit(h_lo, c, k + 3));
+                    let mb_lo = 1u128 << k2_idx;
+                    mine_lo_all |= mb_lo;
+                    def_ce_lo |= mb_lo;
+                    let mb_top = 1u128 << top1_idx;
+                    def_ce_top |= mb_top;
+                    if win {
+                        plo_win |= mb_lo;
+                        ptop_win |= mb_top;
+                    }
+                    stopped_cols |= 1u16 << c;
+                    ce_stop_mask |= 1u16 << c;
+                    stop_row[ci] = 254;
+                    stopped_lows_top |= 1u128 << bit(h_top, c, 0);
+                    n_stops += 1;
+                } else {
+                    let tb = bit(h_top, c, 2) as u8;
+                    odds[od_n] = OddBandCol { col: c as u8, lo_bit: 255, top_bit: tb };
+                    od_n += 1;
+                    shifted_all |= 1u16 << c;
+                    let mut tr = 0u32;
+                    while tr < t {
+                        opp_top_all |= 1u128 << bit(h_top, c, 3 + tr);
+                        let db = 1u128 << bit(h_top, c, 3 + tr + 1);
+                        def_ce_top |= db;
+                        if win {
+                            ptop_win |= db;
+                        }
+                        tr += 2;
+                    }
+                }
+            }
+            ColBand2::MidEvenShifted => {
+                if ((key.loose >> c) & 1) != 0 {
+                    return None;
+                }
+                let tb = bit(h_top, c, 2) as u8;
+                odds[od_n] = OddBandCol { col: c as u8, lo_bit: 255, top_bit: tb };
+                od_n += 1;
+                shifted_all |= 1u16 << c;
+                let mut tr = 0u32;
+                while tr < t {
+                    opp_top_all |= 1u128 << bit(h_top, c, 3 + tr);
+                    let db = 1u128 << bit(h_top, c, 3 + tr + 1);
+                    def_ce_top |= db;
+                    if win {
+                        ptop_win |= db;
+                    }
+                    tr += 2;
+                }
+            }
+            ColBand2::Top(tt) => {
+                let ttu = tt as u32;
+                let rem = t - ttu;
+                if (rem & 1) == 0 {
+                    let mut tr = ttu;
+                    while tr + 1 < t {
+                        opp_top_all |= 1u128 << bit(h_top, c, 3 + tr);
+                        let mb_idx = bit(h_top, c, 3 + tr + 1);
+                        let mb = 1u128 << mb_idx;
+                        def_ce_top |= mb;
+                        if win {
+                            ptop_win |= mb;
+                        }
+                        if t >= 2 && ((win_sq_top >> mb_idx) & 1) != 0 {
+                            top_stop_mask |= 1u16 << c;
+                            top_stop_row[ci] = (tr + 1) as u8;
+                            n_stops += 1;
+                            break;
+                        }
+                        tr += 2;
+                    }
+                } else {
+                    // Trial Rule A on odd-rem `Top(tt)`: if `win_sq_top` hits `tr + 1 < T`, removes odd col!
+                    let mut tr = ttu;
+                    let mut t_opp = 0u128;
+                    let mut t_mine = 0u128;
+                    let mut t_stop = None;
+                    while tr + 1 < t {
+                        t_opp |= 1u128 << bit(h_top, c, 3 + tr);
+                        let mb_idx = bit(h_top, c, 3 + tr + 1);
+                        t_mine |= 1u128 << mb_idx;
+                        if t >= 2 && ((win_sq_top >> mb_idx) & 1) != 0 {
+                            t_stop = Some(tr + 1);
+                            break;
+                        }
+                        tr += 2;
+                    }
+                    if let Some(srt) = t_stop {
+                        opp_top_all |= t_opp;
+                        def_ce_top |= t_mine;
+                        if win {
+                            ptop_win |= t_mine;
+                        }
+                        top_stop_mask |= 1u16 << c;
+                        top_stop_row[ci] = srt as u8;
+                        n_stops += 1;
+                    } else {
+                        let tb = bit(h_top, c, 3 + ttu) as u8;
+                        odds[od_n] = OddBandCol { col: c as u8, lo_bit: 255, top_bit: tb };
+                        od_n += 1;
+                        bi_trig_h_top[ci] = ttu as u8;
+                        opp_top_all |= 1u128 << (tb as u32);
+                        let mut tr2 = ttu + 1;
+                        while tr2 + 1 < t {
+                            opp_top_all |= 1u128 << bit(h_top, c, 3 + tr2);
+                            let mb_idx = bit(h_top, c, 3 + tr2 + 1);
+                            let mb = 1u128 << mb_idx;
+                            def_ce_top |= mb;
+                            if win {
+                                ptop_win |= mb;
+                            }
+                            if t >= 2 && ((win_sq_top >> mb_idx) & 1) != 0 {
+                                top_stop_mask |= 1u16 << c;
+                                top_stop_row[ci] = (tr2 + 1) as u8;
+                                n_stops += 1;
+                                break;
+                            }
+                            tr2 += 2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (od_n & 1) != 0 {
+        return None;
+    }
+
+    let base_win = four(h_lo, plo_win)
+        || four(h_top, ptop_win)
+        || hit(1, even_cols_win as u128)
+        || hit(1, odd_cols_win as u128);
+    let need_bi_win = win && n_stops == 0 && !base_win;
+    let mut win_odd_mask = 0u16;
+    if need_bi_win {
+        for i in 0..od_n {
+            let o = odds[i];
+            let wins_lo = o.lo_bit < 128 && four(h_lo, plo_win | (1u128 << (o.lo_bit as u32)));
+            let wins_top = o.top_bit < 128
+                && matches!(key.cols[o.col as usize], ColBand2::Top(_))
+                && four(h_top, ptop_win | (1u128 << (o.top_bit as u32)));
+            if wins_lo || wins_top {
+                win_odd_mask |= 1u16 << i;
+            }
+        }
+        if win_odd_mask.count_ones() < 2 {
+            return None;
+        }
+    }
+
+    let ours = p_sure_lo | def_ce_lo;
+    let ours_top = p_sure_top | def_ce_top;
+    if skip_if_plain
+        && n_stops == 0
+        && !four(h_lo, ours)
+        && (t < 2 || !four(h_top, ours_top))
+        && (!win || (od_n == 0 && !mid_used_loose_any))
+    {
+        return None;
+    }
+
+    let stopped_k1 = col_row_k1_lo(w, h_lo, k, stopped_cols);
+    let rm = row_mask_lo(w, h_lo, k) & !stopped_k1;
+    let mp = mine_lo_all & rm;
+    let mq = opp_lo_all & rm;
+    let ms = mp & col_row_k1_lo(w, h_lo, k, shifted_all);
+    let ml = mq & col_row_k1_lo(w, h_lo, k, loose_all & !stopped_cols);
+    let mq_non_loose = mq & !ml;
+    let mq_sh = mq_non_loose & col_row_k1_lo(w, h_lo, k, shifted_all);
+    let loose_k = ml << 1;
+    if hit(1, opp_lo_all | loose_k) {
+        return None;
+    }
+    let mut highs = (mp << 1) | (mp << 3) | (ms << 2)
+        | loose_k | (ml << 3)
+        | (mq_non_loose << 2) | (mq_sh << 3);
+    if h_lo >= k + 4 {
+        highs |= (ms << 4) | (mq_non_loose << 4);
+    }
+    let v_lo = (opp_lo_all & ((opp_lo_all << 1) | rows_mask(h_lo, 1, w))) | loose_k;
+    let n_lo = opp_lo_all | highs;
+    let mut lo_lines = [
+        lines_in(h_lo + 1, n_lo) & lines_at(h_lo + 1, v_lo),
+        lines_in(h_lo + 2, n_lo) & lines_at(h_lo + 2, v_lo),
+        lines_in(h_lo, n_lo) & lines_at(h_lo, v_lo),
+    ];
+
+    let mut top_lines = if opp_top_all == 0 {
+        [0u128; 3]
+    } else {
+        let mine_lo_proj = mine_lo_all & !stopped_k1;
+        let opp_lo_proj = opp_lo_all & !stopped_k1;
+        let fp = project_row_k1(w, h_lo, k, t, mine_lo_proj);
+        let fq = project_row_k1(w, h_lo, k, t, opp_lo_proj);
+        let fs = fp & project_shifted_top(w, t, shifted_all);
+        let fl = fq & project_shifted_top(w, t, loose_all & !stopped_cols);
+        let fq_non_loose = fq & !fl;
+        let fq_sh = fq_non_loose & project_shifted_top(w, t, shifted_all);
+        let f_odd_top = fq_non_loose | fs;
+        if hit(1, opp_top_all | (f_odd_top << 2)) {
+            return None;
+        }
+        let f_mid_even_q = fp | fs | fl | fq_sh;
+        let lows_top = (f_mid_even_q << 1) | f_odd_top | (f_odd_top << 2) | stopped_lows_top;
+        let v_top = opp_top_all & ((opp_top_all << 1) | (f_odd_top << 3));
+        let n_top = opp_top_all | lows_top;
+        [
+            lines_in(h_top + 1, n_top) & lines_at(h_top + 1, v_top),
+            lines_in(h_top + 2, n_top) & lines_at(h_top + 2, v_top),
+            lines_in(h_top, n_top) & lines_at(h_top, v_top),
+        ]
+    };
+
+    let mut n_ae_killed = 0u32;
+    let stride_top = h_top + 1;
+    let col_top_mask = (1u128 << h_top) - 1;
+    let col_above_lo = |bi: u32| -> u128 {
+        let c = bi / stride_lo;
+        let r = bi % stride_lo;
+        let mut m = 0u128;
+        for rr in (r + 1)..h_lo {
+            m |= 1u128 << (c * stride_lo + rr);
+        }
+        m
+    };
+    let col_above_top = |bi: u32| -> u128 {
+        let c = bi / stride_top;
+        let r = bi % stride_top;
+        let mut m = 0u128;
+        for rr in (r + 1)..h_top {
+            m |= 1u128 << (c * stride_top + rr);
+        }
+        m
+    };
+
+    // Rule B over `ours = p_sure_lo | def_ce_lo` (now includes `def_ce_mid` at `K + 1, K + 3`!).
+    if def_ce_lo != 0 && ((lo_lines[0] | lo_lines[1] | lo_lines[2] | top_lines[0] | top_lines[1] | top_lines[2]) != 0) {
+        let dirs = [1u32, stride_lo, stride_lo + 1, h_lo];
+        for &d in &dirs {
+            let mut ls = lines_in(d, ours);
+            while ls != 0 {
+                let b = ls & ls.wrapping_neg();
+                ls ^= b;
+                let line = b | (b << d) | (b << (2 * d)) | (b << (3 * d));
+                let mut l_emp = line & def_ce_lo;
+                if l_emp == 0 {
+                    return Some(AfterevenPlusPlan {
+                        bi_mate: [255u8; MAX_BAND_W],
+                        ce_stop_mask,
+                        stop_row,
+                        top_stop_mask,
+                        top_stop_row,
+                        bi_trig_h,
+                        bi_trig_h_top,
+                        n_stops,
+                        n_ae_killed,
+                    });
+                }
+                let mut kl = [!0u128; 3];
+                let mut kt = [!0u128; 3];
+                let mut ok_lo = (lo_lines[0] | lo_lines[1] | lo_lines[2]) != 0;
+                let mut ok_top = (top_lines[0] | top_lines[1] | top_lines[2]) != 0;
+                while l_emp != 0 {
+                    let eb = l_emp & l_emp.wrapping_neg();
+                    l_emp ^= eb;
+                    let bi = eb.trailing_zeros();
+                    if ok_lo {
+                        let ab = col_above_lo(bi);
+                        if ab == 0 {
+                            ok_lo = false;
+                        } else {
+                            kl[0] &= lines_at(h_lo + 1, ab);
+                            kl[1] &= lines_at(h_lo + 2, ab);
+                            kl[2] &= lines_at(h_lo, ab);
+                            if (kl[0] | kl[1] | kl[2]) == 0 {
+                                ok_lo = false;
+                            }
+                        }
+                    }
+                    if ok_top {
+                        let c = bi / stride_lo;
+                        let r = bi % stride_lo;
+                        let row_mask = if r <= k {
+                            col_top_mask
+                        } else if r == k + 1 {
+                            col_top_mask & !1u128
+                        } else if r == k + 2 {
+                            col_top_mask & !3u128
+                        } else {
+                            col_top_mask & !7u128
+                        };
+                        let at = row_mask << (c * stride_top);
+                        if at == 0 {
+                            ok_top = false;
+                        } else {
+                            kt[0] &= lines_at(h_top + 1, at);
+                            kt[1] &= lines_at(h_top + 2, at);
+                            kt[2] &= lines_at(h_top, at);
+                            if (kt[0] | kt[1] | kt[2]) == 0 {
+                                ok_top = false;
+                            }
+                        }
+                    }
+                    if !ok_lo && !ok_top {
+                        break;
+                    }
+                }
+                if ok_lo {
+                    for s in 0..3 {
+                        let killed = lo_lines[s] & kl[s];
+                        if killed != 0 {
+                            n_ae_killed += killed.count_ones();
+                            lo_lines[s] &= !killed;
+                        }
+                    }
+                }
+                if ok_top {
+                    for s in 0..3 {
+                        let killed = top_lines[s] & kt[s];
+                        if killed != 0 {
+                            n_ae_killed += killed.count_ones();
+                            top_lines[s] &= !killed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule B over `ours_top = p_sure_top | def_ce_top` when `t >= 2` and `top_lines != 0`.
+    if t >= 2 && def_ce_top != 0 && ((top_lines[0] | top_lines[1] | top_lines[2]) != 0) {
+        let dirs = [1u32, stride_top, stride_top + 1, h_top];
+        for &d in &dirs {
+            let mut ls = lines_in(d, ours_top);
+            while ls != 0 {
+                let b = ls & ls.wrapping_neg();
+                ls ^= b;
+                let line = b | (b << d) | (b << (2 * d)) | (b << (3 * d));
+                let mut l_emp = line & def_ce_top;
+                if l_emp == 0 {
+                    return Some(AfterevenPlusPlan {
+                        bi_mate: [255u8; MAX_BAND_W],
+                        ce_stop_mask,
+                        stop_row,
+                        top_stop_mask,
+                        top_stop_row,
+                        bi_trig_h,
+                        bi_trig_h_top,
+                        n_stops,
+                        n_ae_killed,
+                    });
+                }
+                let mut kt = [!0u128; 3];
+                let mut ok_top = true;
+                while l_emp != 0 {
+                    let eb = l_emp & l_emp.wrapping_neg();
+                    l_emp ^= eb;
+                    let bi = eb.trailing_zeros();
+                    let ab = col_above_top(bi);
+                    if ab == 0 {
+                        ok_top = false;
+                        break;
+                    }
+                    kt[0] &= lines_at(h_top + 1, ab);
+                    kt[1] &= lines_at(h_top + 2, ab);
+                    kt[2] &= lines_at(h_top, ab);
+                    if (kt[0] | kt[1] | kt[2]) == 0 {
+                        ok_top = false;
+                        break;
+                    }
+                }
+                if ok_top {
+                    for s in 0..3 {
+                        let killed = top_lines[s] & kt[s];
+                        if killed != 0 {
+                            n_ae_killed += killed.count_ones();
+                            top_lines[s] &= !killed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let lo_dirty = (lo_lines[0] | lo_lines[1] | lo_lines[2]) != 0;
+    let top_dirty = (top_lines[0] | top_lines[1] | top_lines[2]) != 0;
+
+    if !lo_dirty && !top_dirty {
+        let mut mate = [255u8; MAX_BAND_W];
+        let mut used = 0u16;
+        if need_bi_win {
+            let wa = win_odd_mask.trailing_zeros() as usize;
+            let rem_w = win_odd_mask & !(1u16 << wa);
+            let wb = rem_w.trailing_zeros() as usize;
+            let ca = odds[wa].col;
+            let cb = odds[wb].col;
+            mate[ca as usize] = cb;
+            mate[cb as usize] = ca;
+            used |= (1u16 << wa) | (1u16 << wb);
+        }
+        let mut prev: Option<usize> = None;
+        for i in 0..od_n {
+            if ((used >> i) & 1) == 0 {
+                if let Some(a) = prev.take() {
+                    let ca = odds[a].col;
+                    let cb = odds[i].col;
+                    mate[ca as usize] = cb;
+                    mate[cb as usize] = ca;
+                } else {
+                    prev = Some(i);
+                }
+            }
+        }
+        return Some(AfterevenPlusPlan {
+            bi_mate: mate,
+            ce_stop_mask,
+            stop_row,
+            top_stop_mask,
+            top_stop_row,
+            bi_trig_h,
+            bi_trig_h_top,
+            n_stops,
+            n_ae_killed,
+        });
+    }
+
+    if od_n == 0 {
+        return None;
+    }
+
+    #[derive(Clone, Copy)]
+    struct KPAeP { ia: u8, ib: u8, kl: [u128; 3], kt: [u128; 3] }
+    let mut useful = [KPAeP { ia: 0, ib: 0, kl: [0; 3], kt: [0; 3] }; 66];
+    let mut n_useful = 0usize;
+    let mut u_lo = [0u128; 3];
+    let mut u_top = [0u128; 3];
+
+    for ia in 0..od_n {
+        let a = odds[ia];
+        let (al0, al1, al2) = if lo_dirty && a.lo_bit < 128 {
+            let ma = 1u128 << (a.lo_bit as u32);
+            (
+                if lo_lines[0] != 0 { lines_at(h_lo + 1, ma) & lo_lines[0] } else { 0 },
+                if lo_lines[1] != 0 { lines_at(h_lo + 2, ma) & lo_lines[1] } else { 0 },
+                if lo_lines[2] != 0 { lines_at(h_lo, ma) & lo_lines[2] } else { 0 },
+            )
+        } else { (0, 0, 0) };
+        let (at0, at1, at2) = if top_dirty && a.top_bit < 128 {
+            let ma = 1u128 << (a.top_bit as u32);
+            (
+                if top_lines[0] != 0 { lines_at(h_top + 1, ma) & top_lines[0] } else { 0 },
+                if top_lines[1] != 0 { lines_at(h_top + 2, ma) & top_lines[1] } else { 0 },
+                if top_lines[2] != 0 { lines_at(h_top, ma) & top_lines[2] } else { 0 },
+            )
+        } else { (0, 0, 0) };
+        if (al0 | al1 | al2 | at0 | at1 | at2) == 0 { continue; }
+        for ib in (ia + 1)..od_n {
+            let b = odds[ib];
+            let mut kl = [0u128; 3];
+            if (al0 | al1 | al2) != 0 && b.lo_bit < 128 {
+                let mb = 1u128 << (b.lo_bit as u32);
+                if al0 != 0 { kl[0] = al0 & lines_at(h_lo + 1, mb); }
+                if al1 != 0 { kl[1] = al1 & lines_at(h_lo + 2, mb); }
+                if al2 != 0 { kl[2] = al2 & lines_at(h_lo, mb); }
+            }
+            let mut kt = [0u128; 3];
+            if (at0 | at1 | at2) != 0 && b.top_bit < 128 {
+                let mb = 1u128 << (b.top_bit as u32);
+                if at0 != 0 { kt[0] = at0 & lines_at(h_top + 1, mb); }
+                if at1 != 0 { kt[1] = at1 & lines_at(h_top + 2, mb); }
+                if at2 != 0 { kt[2] = at2 & lines_at(h_top, mb); }
+            }
+            if (kl[0] | kl[1] | kl[2] | kt[0] | kt[1] | kt[2]) != 0 {
+                u_lo[0] |= kl[0]; u_lo[1] |= kl[1]; u_lo[2] |= kl[2];
+                u_top[0] |= kt[0]; u_top[1] |= kt[1]; u_top[2] |= kt[2];
+                useful[n_useful] = KPAeP { ia: ia as u8, ib: ib as u8, kl, kt };
+                n_useful += 1;
+            }
+        }
+    }
+
+    if ((lo_lines[0] & !u_lo[0]) | (lo_lines[1] & !u_lo[1]) | (lo_lines[2] & !u_lo[2])
+        | (top_lines[0] & !u_top[0]) | (top_lines[1] & !u_top[1]) | (top_lines[2] & !u_top[2])) != 0
+    {
+        return None;
+    }
+
+    fn dfs_aep(
+        useful: &[KPAeP],
+        used: u16,
+        rem_lo: [u128; 3],
+        rem_top: [u128; 3],
+        need_bi_win: bool,
+        win_odd_mask: u16,
+        has_win_pair: bool,
+        chosen: &mut [(u8, u8); 6],
+        n_chosen: &mut usize,
+    ) -> bool {
+        let (slot, tb) = if rem_lo[0] != 0 { (0usize, 1u128 << rem_lo[0].trailing_zeros()) }
+            else if rem_lo[1] != 0 { (1, 1u128 << rem_lo[1].trailing_zeros()) }
+            else if rem_lo[2] != 0 { (2, 1u128 << rem_lo[2].trailing_zeros()) }
+            else if rem_top[0] != 0 { (3, 1u128 << rem_top[0].trailing_zeros()) }
+            else if rem_top[1] != 0 { (4, 1u128 << rem_top[1].trailing_zeros()) }
+            else if rem_top[2] != 0 { (5, 1u128 << rem_top[2].trailing_zeros()) }
+            else {
+                return !need_bi_win || has_win_pair || ((win_odd_mask & !used).count_ones() >= 2);
+            };
+        for p in useful {
+            let bit_ab = (1u16 << p.ia) | (1u16 << p.ib);
+            if (used & bit_ab) != 0 { continue; }
+            let ok = match slot {
+                0 => (p.kl[0] & tb) != 0,
+                1 => (p.kl[1] & tb) != 0,
+                2 => (p.kl[2] & tb) != 0,
+                3 => (p.kt[0] & tb) != 0,
+                4 => (p.kt[1] & tb) != 0,
+                _ => (p.kt[2] & tb) != 0,
+            };
+            if !ok { continue; }
+            let next_win_pair = has_win_pair
+                || (((win_odd_mask >> p.ia) & 1) != 0 && ((win_odd_mask >> p.ib) & 1) != 0);
+            chosen[*n_chosen] = (p.ia, p.ib);
+            *n_chosen += 1;
+            let nl = [rem_lo[0] & !p.kl[0], rem_lo[1] & !p.kl[1], rem_lo[2] & !p.kl[2]];
+            let nt = [rem_top[0] & !p.kt[0], rem_top[1] & !p.kt[1], rem_top[2] & !p.kt[2]];
+            if dfs_aep(useful, used | bit_ab, nl, nt, need_bi_win, win_odd_mask, next_win_pair, chosen, n_chosen) {
+                return true;
+            }
+            *n_chosen -= 1;
+        }
+        false
+    }
+
+    let mut chosen = [(0u8, 0u8); 6];
+    let mut n_chosen = 0usize;
+    if !dfs_aep(
+        &useful[..n_useful], 0, lo_lines, top_lines, need_bi_win, win_odd_mask, false, &mut chosen, &mut n_chosen,
+    ) {
+        return None;
+    }
+
+    let mut mate = [255u8; MAX_BAND_W];
+    let mut used = 0u16;
+    let mut has_win_pair_chosen = false;
+    for idx in 0..n_chosen {
+        let (ia, ib) = chosen[idx];
+        if ((win_odd_mask >> ia) & 1) != 0 && ((win_odd_mask >> ib) & 1) != 0 {
+            has_win_pair_chosen = true;
+        }
+        used |= (1u16 << ia) | (1u16 << ib);
+        let ca = odds[ia as usize].col;
+        let cb = odds[ib as usize].col;
+        mate[ca as usize] = cb;
+        mate[cb as usize] = ca;
+    }
+    if need_bi_win && !has_win_pair_chosen {
+        let rem_w = win_odd_mask & !used;
+        let wa = rem_w.trailing_zeros() as usize;
+        let wb = (rem_w & !(1u16 << wa)).trailing_zeros() as usize;
+        let ca = odds[wa].col;
+        let cb = odds[wb].col;
+        mate[ca as usize] = cb;
+        mate[cb as usize] = ca;
+        used |= (1u16 << wa) | (1u16 << wb);
+    }
+    let mut prev: Option<usize> = None;
+    for i in 0..od_n {
+        if ((used >> i) & 1) == 0 {
+            if let Some(a) = prev.take() {
+                let ca = odds[a].col;
+                let cb = odds[i].col;
+                mate[ca as usize] = cb;
+                mate[cb as usize] = ca;
+            } else {
+                prev = Some(i);
+            }
+        }
+    }
+    Some(AfterevenPlusPlan {
+        bi_mate: mate,
+        ce_stop_mask,
+        stop_row,
+        top_stop_mask,
+        top_stop_row,
+        bi_trig_h,
+        bi_trig_h_top,
+        n_stops,
+        n_ae_killed,
+    })
+}
+
+/// Zero-bit odd-parity singleton cascade (`BandClaimOdd`) for `n_odd == 1` (`T` even, `H_lo >= K + 4`):
+/// - Singleton odd column `c*`: Defender replies bottom-up in `c*` (`Q` takes `r, r+2, ..., H-1`).
+/// - All other columns `d != c*` are even-remaining:
+///   - `Top(T)` (already full): frozen (exact `mine_lo / opp_lo / opp_top / shifted / loose`).
+///   - Non-full `d` (`Low(r)`, `MidLoose`, `MidEven`, `MidUsed`, `Top(tt < T)`): Defender may later spend
+///     a free move in `d` after `c*` tops out, switching `d`'s parity. Conservative non-vertical masks
+///     cover ALL remaining cells of `d`, while vertical checks use the exact invariant that `Q` never
+///     gets 2 consecutive vertical stones above `d`'s current height!
+/// - For `win = true`, verifies a guaranteed Defender 4-in-a-row using ONLY `p_sure` + `c*`'s forced replies.
+pub fn band_claim_odd_plan(
+    w: u32,
+    h_lo: u32,
+    k: u32,
+    t: u32,
+    key: &BandKey2,
+    win: bool,
+    p_sure_opt: Option<(u128, u128, u16, u16)>,
+) -> Option<u8> {
+    if (t & 1) != 0 || h_lo < k + 4 {
+        return None;
+    }
+    let h_top = t + 3;
+    let stride_lo = h_lo + 1;
+    let stride_top = h_top + 1;
+    let col_lo_all = (1u128 << h_lo) - 1;
+    let col_top_all = (1u128 << h_top) - 1;
+
+    let mut c_star: Option<u32> = None;
+    for c in 0..w {
+        let is_odd = match key.cols[c as usize] {
+            ColBand2::Low(r) => ((k - r as u32) & 1) != 0,
+            ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                if ((key.loose >> c) & 1) != 0 {
+                    return None;
+                }
+                true
+            }
+            ColBand2::Top(tt) => ((t - tt as u32) & 1) != 0,
+            ColBand2::MidLoose | ColBand2::MidEven | ColBand2::MidUsed => false,
+        };
+        if is_odd {
+            if c_star.is_some() {
+                return None;
+            }
+            c_star = Some(c);
+        }
+    }
+    let cs = c_star?;
+
+    let (p_sure_lo, p_sure_top, p_even_cols, p_odd_cols) =
+        p_sure_opt.unwrap_or_else(|| p_sure_basic_raw(w, h_lo, k, t, key));
+    let mut plo_win = p_sure_lo;
+    let mut ptop_win = p_sure_top;
+    let mut even_cols_win = p_even_cols;
+    let odd_cols_win = p_odd_cols;
+
+    let mut n_lo = key.opp_lo;
+    let mut v_lo = key.opp_lo & ((key.opp_lo << 1) | rows_mask(h_lo, 1, w));
+    let mut n_top = key.opp_top;
+    let mut v_top = 0u128;
+    let mut opp_lo_vert = key.opp_lo;
+    let mut opp_top_vert = key.opp_top;
+
+    let rm_all = row_mask_lo(w, h_lo, k);
+    let col_range_mask = |c: u32, stride: u32, lo_r: u32, hi_r: u32| -> u128 {
+        if lo_r >= hi_r {
+            return 0;
+        }
+        let m = ((1u128 << hi_r) - 1) ^ ((1u128 << lo_r) - 1);
+        m << (c * stride)
+    };
+
+    for c in 0..w {
+        let ci = c as usize;
+        let col_lo_shift = c * stride_lo;
+        let col_top_shift = c * stride_top;
+        let col_opp_lo = key.opp_lo & (col_lo_all << col_lo_shift);
+        let col_opp_top = key.opp_top & (col_top_all << col_top_shift);
+
+        if c == cs {
+            // Singleton odd column: Defender replies bottom-up in `cs` (Q takes odd positions up to H-1).
+            match key.cols[ci] {
+                ColBand2::Low(r) => {
+                    let ru = r as u32;
+                    let mut c_opp_lo = col_opp_lo;
+                    let mut rr = ru;
+                    while rr < k {
+                        c_opp_lo |= 1u128 << bit(h_lo, c, rr);
+                        if win && rr + 1 < k {
+                            plo_win |= 1u128 << bit(h_lo, c, rr + 1);
+                        }
+                        rr += 2;
+                    }
+                    // Mid: Q gets K+1, K+3; P gets K, K+2 (even rows).
+                    let mid_q = (1u128 << bit(h_lo, c, k + 1)) | (1u128 << bit(h_lo, c, k + 3));
+                    opp_lo_vert |= c_opp_lo;
+                    n_lo |= c_opp_lo | mid_q;
+                    v_lo |= c_opp_lo & ((c_opp_lo << 1) | (1u128 << col_lo_shift));
+                    if win {
+                        plo_win |= (1u128 << bit(h_lo, c, k)) | (1u128 << bit(h_lo, c, k + 2));
+                        even_cols_win |= 1u16 << c;
+                        ptop_win |= 1u128 << bit(h_top, c, 1);
+                    }
+                    let top_q_low = (1u128 << bit(h_top, c, 0)) | (1u128 << bit(h_top, c, 2));
+                    let mut top_q_hi = 0u128;
+                    let mut tr = 1u32;
+                    while tr < t {
+                        top_q_hi |= 1u128 << bit(h_top, c, 3 + tr);
+                        if win {
+                            ptop_win |= 1u128 << bit(h_top, c, 3 + tr - 1);
+                        }
+                        tr += 2;
+                    }
+                    opp_top_vert |= top_q_hi;
+                    n_top |= top_q_low | top_q_hi;
+                }
+                ColBand2::MidOdd => {
+                    let mid_q = (1u128 << bit(h_lo, c, k + 1)) | (1u128 << bit(h_lo, c, k + 3));
+                    n_lo |= mid_q;
+                    if win {
+                        plo_win |= (1u128 << bit(h_lo, c, k)) | (1u128 << bit(h_lo, c, k + 2));
+                        even_cols_win |= 1u16 << c;
+                        ptop_win |= 1u128 << bit(h_top, c, 1);
+                    }
+                    let top_q_low = (1u128 << bit(h_top, c, 0)) | (1u128 << bit(h_top, c, 2));
+                    let mut top_q_hi = 0u128;
+                    let mut tr = 1u32;
+                    while tr < t {
+                        top_q_hi |= 1u128 << bit(h_top, c, 3 + tr);
+                        if win {
+                            ptop_win |= 1u128 << bit(h_top, c, 3 + tr - 1);
+                        }
+                        tr += 2;
+                    }
+                    opp_top_vert |= top_q_hi;
+                    n_top |= top_q_low | top_q_hi;
+                }
+                ColBand2::MidEvenShifted => {
+                    let mid_q = col_range_mask(c, stride_lo, k, h_lo);
+                    n_lo |= mid_q;
+                    let top_q_low = (1u128 << bit(h_top, c, 0))
+                        | (1u128 << bit(h_top, c, 1))
+                        | (1u128 << bit(h_top, c, 2));
+                    let mut top_q_hi = 0u128;
+                    let mut tr = 1u32;
+                    while tr < t {
+                        top_q_hi |= 1u128 << bit(h_top, c, 3 + tr);
+                        if win {
+                            ptop_win |= 1u128 << bit(h_top, c, 3 + tr - 1);
+                        }
+                        tr += 2;
+                    }
+                    opp_top_vert |= top_q_hi;
+                    n_top |= top_q_low | top_q_hi;
+                }
+                ColBand2::Top(tt) => {
+                    let ttu = tt as u32;
+                    // Existing Lo/Mid projection for `cs`.
+                    let cm = rm_all & (col_lo_all << col_lo_shift);
+                    let mp = key.mine_lo & cm;
+                    let mq = key.opp_lo & cm;
+                    let ms = mp & col_row_k1_lo(w, h_lo, k, key.shifted);
+                    let ml = mq & col_row_k1_lo(w, h_lo, k, key.loose);
+                    let mq_nl = mq & !ml;
+                    let mq_sh = mq_nl & col_row_k1_lo(w, h_lo, k, key.shifted);
+                    let lk = ml << 1;
+                    let mut highs = (mp << 1) | (mp << 3) | (ms << 2)
+                        | lk | (ml << 3) | (mq_nl << 2) | (mq_sh << 3);
+                    if h_lo >= k + 4 {
+                        highs |= (ms << 4) | (mq_nl << 4);
+                    }
+                    n_lo |= highs;
+                    v_lo |= lk;
+                    opp_lo_vert |= lk;
+
+                    let fp = project_row_k1(w, h_lo, k, t, mp);
+                    let fq = project_row_k1(w, h_lo, k, t, mq);
+                    let fs = fp & project_shifted_top(w, t, key.shifted);
+                    let fl = fq & project_shifted_top(w, t, key.loose);
+                    let fq_nl = fq & !fl;
+                    let fq_sh = fq_nl & project_shifted_top(w, t, key.shifted);
+                    let f_odd_top = fq_nl | fs;
+                    let f_me_q = fp | fs | fl | fq_sh;
+                    let lows_top = (f_me_q << 1) | f_odd_top | (f_odd_top << 2);
+
+                    let mut top_q_hi = col_opp_top;
+                    let mut tr = ttu;
+                    while tr < t {
+                        top_q_hi |= 1u128 << bit(h_top, c, 3 + tr);
+                        if win && tr + 1 < t {
+                            ptop_win |= 1u128 << bit(h_top, c, 3 + tr + 1);
+                        }
+                        tr += 2;
+                    }
+                    opp_top_vert |= top_q_hi | (f_odd_top << 2);
+                    n_top |= lows_top | top_q_hi;
+                    v_top |= col_opp_top & ((col_opp_top << 1) | (f_odd_top << 3));
+                    if ttu > 0 && ((col_opp_top >> bit(h_top, c, 3 + ttu - 1)) & 1) != 0 {
+                        v_top |= 1u128 << bit(h_top, c, 3 + ttu);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            // Non-singleton even-remaining column `d != cs`:
+            match key.cols[ci] {
+                ColBand2::Low(r) => {
+                    let ru = r as u32;
+                    opp_lo_vert |= 1u128 << bit(h_lo, c, ru);
+                    n_lo |= col_range_mask(c, stride_lo, ru, h_lo);
+                    if ru == 0 || ((col_opp_lo >> bit(h_lo, c, ru - 1)) & 1) != 0 {
+                        v_lo |= 1u128 << bit(h_lo, c, ru);
+                    }
+                    n_top |= col_top_all << col_top_shift;
+                }
+                ColBand2::MidLoose => {
+                    let lk = 1u128 << bit(h_lo, c, k);
+                    opp_lo_vert |= lk;
+                    v_lo |= lk;
+                    n_lo |= col_range_mask(c, stride_lo, k, h_lo);
+                    n_top |= col_top_all << col_top_shift;
+                }
+                ColBand2::MidEven => {
+                    n_lo |= col_range_mask(c, stride_lo, k, h_lo);
+                    n_top |= col_top_all << col_top_shift;
+                }
+                ColBand2::MidUsed => {
+                    if ((key.loose >> c) & 1) != 0 && ((key.opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0 {
+                        let lk = 1u128 << bit(h_lo, c, k);
+                        opp_lo_vert |= lk;
+                        v_lo |= lk;
+                    }
+                    n_lo |= col_range_mask(c, stride_lo, k, h_lo);
+                    n_top |= col_top_all << col_top_shift;
+                }
+                ColBand2::Top(tt) => {
+                    let ttu = tt as u32;
+                    let cm = rm_all & (col_lo_all << col_lo_shift);
+                    let mp = key.mine_lo & cm;
+                    let mq = key.opp_lo & cm;
+                    let ms = mp & col_row_k1_lo(w, h_lo, k, key.shifted);
+                    let ml = mq & col_row_k1_lo(w, h_lo, k, key.loose);
+                    let mq_nl = mq & !ml;
+                    let mq_sh = mq_nl & col_row_k1_lo(w, h_lo, k, key.shifted);
+                    let lk = ml << 1;
+                    let mut highs = (mp << 1) | (mp << 3) | (ms << 2)
+                        | lk | (ml << 3) | (mq_nl << 2) | (mq_sh << 3);
+                    if h_lo >= k + 4 {
+                        highs |= (ms << 4) | (mq_nl << 4);
+                    }
+                    n_lo |= highs;
+                    v_lo |= lk;
+                    opp_lo_vert |= lk;
+
+                    let fp = project_row_k1(w, h_lo, k, t, mp);
+                    let fq = project_row_k1(w, h_lo, k, t, mq);
+                    let fs = fp & project_shifted_top(w, t, key.shifted);
+                    let fl = fq & project_shifted_top(w, t, key.loose);
+                    let fq_nl = fq & !fl;
+                    let fq_sh = fq_nl & project_shifted_top(w, t, key.shifted);
+                    let f_odd_top = fq_nl | fs;
+                    let f_me_q = fp | fs | fl | fq_sh;
+                    let lows_top = (f_me_q << 1) | f_odd_top | (f_odd_top << 2);
+
+                    if ttu < t {
+                        opp_top_vert |= (f_odd_top << 2) | (1u128 << bit(h_top, c, 3 + ttu));
+                        let rng_top = col_range_mask(c, stride_top, 3 + ttu, 3 + t);
+                        n_top |= lows_top | rng_top;
+                        v_top |= col_opp_top & ((col_opp_top << 1) | (f_odd_top << 3));
+                        if (ttu == 0 && f_odd_top != 0)
+                            || (ttu > 0 && ((col_opp_top >> bit(h_top, c, 3 + ttu - 1)) & 1) != 0)
+                        {
+                            v_top |= 1u128 << bit(h_top, c, 3 + ttu);
+                        }
+                    } else {
+                        // Already full (`Top(T)`): frozen!
+                        opp_top_vert |= f_odd_top << 2;
+                        n_top |= lows_top;
+                        v_top |= col_opp_top & ((col_opp_top << 1) | (f_odd_top << 3));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    if win {
+        let base_win = four(h_lo, plo_win)
+            || four(h_top, ptop_win)
+            || hit(1, even_cols_win as u128)
+            || hit(1, odd_cols_win as u128);
+        if !base_win {
+            return None;
+        }
+    }
+
+    if hit(1, opp_lo_vert) || (t >= 2 && hit(1, opp_top_vert)) {
+        return None;
+    }
+    if through(h_lo + 1, n_lo, v_lo)
+        || through(h_lo + 2, n_lo, v_lo)
+        || through(h_lo, n_lo, v_lo)
+    {
+        return None;
+    }
+    if v_top != 0
+        && (through(h_top + 1, n_top, v_top)
+            || through(h_top + 2, n_top, v_top)
+            || through(h_top, n_top, v_top))
+    {
+        return None;
+    }
+    Some(cs as u8)
+}
+
 #[inline]
 fn mirror_bits(w: u32, h: u32, x: u128) -> u128 {
     let col_bits = (1u128 << (h + 1)) - 1;
@@ -2017,6 +3306,7 @@ pub struct BandDfpnSolver {
     pub use_bi: bool,
     pub use_cross: bool,
     pub use_aftereven: bool,
+    pub use_claim_odd: bool,
     pub allow_tqa_low: bool,
     pub max_nodes: u64,
     pub nodes: u64,
@@ -2061,6 +3351,7 @@ impl BandDfpnSolver {
             use_bi: true,
             use_cross: false,
             use_aftereven: false,
+            use_claim_odd: false,
             allow_tqa_low: true,
             max_nodes,
             nodes: 0,
@@ -2084,6 +3375,12 @@ impl BandDfpnSolver {
     #[allow(dead_code)]
     pub fn with_aftereven(mut self, use_aftereven: bool) -> Self {
         self.use_aftereven = use_aftereven;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_claim_odd(mut self, use_claim_odd: bool) -> Self {
+        self.use_claim_odd = use_claim_odd;
         self
     }
 
@@ -2467,6 +3764,11 @@ impl BandDfpnSolver {
         band_aftereven_plan(self.w, self.h_lo, self.k, self.t, key, self.win, true, p_sure_opt).is_some()
     }
 
+    fn fast_band_claim_odd_nu(&self, key: &BandKey2, p_sure_opt: Option<(u128, u128, u16, u16)>) -> bool {
+        self.use_claim_odd
+            && band_claim_odd_plan(self.w, self.h_lo, self.k, self.t, key, self.win, p_sure_opt).is_some()
+    }
+
     fn eval_and_terminal(&self, key: &BandKey2) -> Option<(u32, u32)> {
         if !self.is_quiet_lo(key.mine_lo, key.opp_lo, key.shifted, key.loose)
             || !self.is_quiet_top(key.mine_lo, key.opp_lo, key.opp_top, key.shifted, key.loose)
@@ -2489,6 +3791,7 @@ impl BandDfpnSolver {
             || self.fast_top_claim_even_mu(key)
             || self.fast_band_base_inverse_nu(key)
             || self.fast_band_aftereven_nu(key, p_sure_opt)
+            || self.fast_band_claim_odd_nu(key, p_sure_opt)
             || self.fast_band_cross2x2_nu(key)
             || self.fast_top_quiet_all_nu(key)
         {
@@ -7024,6 +8327,8 @@ struct SharedBandWorker<'a> {
     allow_tqa_low: bool,
     use_cross: bool,
     use_aftereven: bool,
+    use_aftereven_ext: bool,
+    use_claim_odd: bool,
     tid: usize,
     center_order: [u32; MAX_BAND_W],
     tt_and: &'a SharedBandTT,
@@ -7444,6 +8749,18 @@ impl<'a> SharedBandWorker<'a> {
                 && ((self.win && n_odd >= 2 && (n_odd & 1) == 0)
                     || (0..self.w as usize).any(|c| matches!(key.cols[c], ColBand2::Low(r) if (r as u32) + 1 < self.k)))
                 && band_aftereven_plan(self.w, self.h_lo, self.k, self.t, key, self.win, true, p_sure_opt).is_some())
+            || (self.use_aftereven_ext
+                && self.allow_even_free
+                && (self.t & 1) == 0
+                && (self.t >= 2
+                    || (n_odd & 1) == 0
+                    || (0..self.w as usize).any(|c| matches!(key.cols[c], ColBand2::Low(_) | ColBand2::MidLoose | ColBand2::MidOdd)))
+                && band_aftereven_plus_plan(self.w, self.h_lo, self.k, self.t, key, self.win, true, p_sure_opt).is_some())
+            || (self.use_claim_odd
+                && self.allow_even_free
+                && (self.t & 1) == 0
+                && n_odd == 1
+                && band_claim_odd_plan(self.w, self.h_lo, self.k, self.t, key, self.win, p_sure_opt).is_some())
             || (self.use_cross
                 && !self.win
                 && self.allow_even_free
@@ -8060,6 +9377,25 @@ pub fn run_band8_attack_win_ae(
     win: bool,
     use_aftereven: bool,
 ) {
+    run_band8_attack_win_ae_impl(
+        w, k, t, max_total_nodes, allow_loose_fr, num_threads, win, false, use_aftereven, false, true, false,
+    );
+}
+
+fn run_band8_attack_win_ae_impl(
+    w: u32,
+    k: u32,
+    t: u32,
+    max_total_nodes: u64,
+    allow_loose_fr: bool,
+    num_threads: usize,
+    win: bool,
+    use_cross: bool,
+    use_aftereven: bool,
+    use_aftereven_ext: bool,
+    allow_tqa_low: bool,
+    use_claim_odd: bool,
+) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let threads = if num_threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
@@ -8069,9 +9405,13 @@ pub fn run_band8_attack_win_ae(
     let h_lo = if allow_loose_fr { k + 4 } else { k + 3 };
     let half = ((w + 1) / 2) as usize;
     let mode_lbl = format!(
-        "+EvenFree +TQA{} +BI{}",
+        "+EvenFree +TQA{} +BI{}{}{}{}{}",
         if allow_loose_fr { " +FR=1" } else { " (FR=0)" },
         if use_aftereven { " +AE" } else { "" },
+        if use_aftereven_ext { " +AE+" } else { "" },
+        if use_claim_odd { " +ClaimOdd" } else { "" },
+        if use_cross { " +Cross2x2" } else { "" },
+        if !allow_tqa_low { " (no-tqa-low)" } else { "" },
     );
     let goal_lbl = if win { "SecondWins" } else { "~FirstWins" };
     println!(
@@ -8117,9 +9457,11 @@ pub fn run_band8_attack_win_ae(
             win,
             allow_even_free: true,
             allow_loose_fr,
-            allow_tqa_low: true,
-            use_cross: false,
+            allow_tqa_low,
+            use_cross,
             use_aftereven,
+            use_aftereven_ext,
+            use_claim_odd,
             tid: 0,
             center_order,
             tt_and: tt_ref,
@@ -8173,9 +9515,11 @@ pub fn run_band8_attack_win_ae(
                         win,
                         allow_even_free: true,
                         allow_loose_fr,
-                        allow_tqa_low: true,
-                        use_cross: false,
+                        allow_tqa_low,
+                        use_cross,
                         use_aftereven,
+                        use_aftereven_ext,
+                        use_claim_odd,
                         tid,
                         center_order,
                         tt_and: tt_ref,
@@ -8277,8 +9621,592 @@ pub fn run_band_first_attack(
     use_aftereven: bool,
 ) {
     run_band_first_attack_impl(
-        w, k, t, open_col, max_total_nodes, allow_loose_fr, num_threads, win, use_cross, use_aftereven, true, None,
+        w, k, t, open_col, max_total_nodes, allow_loose_fr, num_threads, win, use_cross, use_aftereven, false, true, false, None,
     );
+}
+
+/// Multi-threaded SharedBandTT probe with selectable BandV4 ablation mode:
+/// - `"v4"` (default): `AE+ + ClaimOdd`, `allow_tqa_low = true`
+/// - `"v3co"`: exact `BandV3 + ClaimOdd` (`use_aftereven = true, use_aftereven_ext = false, allow_tqa_low = false`)
+/// - `"co"`: exact `BandV2 + ClaimOdd` (`use_aftereven = false, use_aftereven_ext = false, allow_tqa_low = false`)
+/// - `"v4nolow"`: `AE+ + ClaimOdd`, `allow_tqa_low = false`
+pub fn run_band_v4_probe(
+    role_first: bool,
+    w: u32,
+    k: u32,
+    t: u32,
+    open_col: u32,
+    max_total_nodes: u64,
+    num_threads: usize,
+    win: bool,
+    use_cross: bool,
+    mode: &str,
+) {
+    let (use_ae, use_ae_ext, use_co, allow_tqa_low) = match mode {
+        "v4" => (false, true, true, true),
+        "v3co" => (true, false, true, false),
+        "co" => (false, false, true, false),
+        "v4nolow" => (false, true, true, false),
+        other => panic!("unknown band-v4-probe mode '{}'; expected v4|v3co|co|v4nolow", other),
+    };
+    if role_first {
+        run_band_first_attack_impl(
+            w, k, t, open_col, max_total_nodes, true, num_threads, win, use_cross, use_ae, use_ae_ext, allow_tqa_low, use_co, None,
+        );
+    } else {
+        run_band8_attack_win_ae_impl(
+            w, k, t, max_total_nodes, true, num_threads, win, use_cross, use_ae, use_ae_ext, allow_tqa_low, use_co,
+        );
+    }
+}
+
+fn diag_aftereven_plus_reason(w: u32, h_lo: u32, k: u32, t: u32, key: &BandKey2, win: bool) -> String {
+    if (t & 1) != 0 || h_lo < k + 4 {
+        return "unsupported_t_or_h".to_string();
+    }
+    let h_top = t + 3;
+    let (p_sure_lo, p_sure_top, p_even_cols, p_odd_cols) = p_sure_basic_raw(w, h_lo, k, t, key);
+    let win_sq = winning_squares(h_lo, p_sure_lo);
+    let win_sq_top = if t >= 2 { winning_squares(h_top, p_sure_top) } else { 0 };
+    let stride_lo = h_lo + 1;
+    let mut n_odd_pre = 0u32;
+    let mut can_stop_odd = false;
+    for c in 0..w {
+        match key.cols[c as usize] {
+            ColBand2::Low(r) => {
+                let ru = r as u32;
+                if ((k - ru) & 1) != 0 {
+                    n_odd_pre += 1;
+                    if win_sq != 0 && ru + 1 < h_lo {
+                        let col_bits = ((1u128 << h_lo) - 1) ^ ((1u128 << (ru + 1)) - 1);
+                        if (win_sq & (col_bits << (c * stride_lo))) != 0 {
+                            can_stop_odd = true;
+                        }
+                    }
+                }
+            }
+            ColBand2::MidOdd | ColBand2::MidEvenShifted => n_odd_pre += 1,
+            ColBand2::Top(tt) => {
+                let ttu = tt as u32;
+                if ((t - ttu) & 1) != 0 {
+                    n_odd_pre += 1;
+                    if win_sq_top != 0 && ttu + 1 < t {
+                        let col_bits = ((1u128 << h_top) - 1) ^ ((1u128 << (3 + ttu + 1)) - 1);
+                        if (win_sq_top & (col_bits << (c * (h_top + 1)))) != 0 {
+                            can_stop_odd = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if (n_odd_pre & 1) != 0 && !can_stop_odd {
+        return format!("odd_parity_pre(n_odd={})", n_odd_pre);
+    }
+
+    let mut mine_lo_all = key.mine_lo;
+    let mut opp_lo_all = key.opp_lo;
+    let mut opp_top_all = key.opp_top;
+    let mut shifted_all = key.shifted;
+    let mut loose_all = key.loose;
+    let mut def_ce_lo = 0u128;
+    let mut def_ce_top = 0u128;
+    let mut plo_win = p_sure_lo;
+    let mut ptop_win = p_sure_top;
+    let mut odd_cols_win = p_odd_cols;
+    let mut stopped_cols = 0u16;
+    let mut stopped_lows_top = 0u128;
+    let mut n_stops = 0u8;
+    let mut od_n = 0usize;
+    let mut odds = [OddBandCol { col: 0, lo_bit: 255, top_bit: 255 }; MAX_BAND_W];
+
+    let add_def = |c: u32, dcl: &mut u128, dct: &mut u128, plw: &mut u128, ptw: &mut u128, ocw: &mut u16, ota: &mut u128| {
+        let m1 = 1u128 << bit(h_lo, c, k + 1);
+        let m3 = 1u128 << bit(h_lo, c, k + 3);
+        *dcl |= m1 | m3;
+        let t0 = 1u128 << bit(h_top, c, 0);
+        let t2 = 1u128 << bit(h_top, c, 2);
+        *dct |= t0 | t2;
+        if win { *plw |= m1 | m3; *ptw |= t0 | t2; *ocw |= 1u16 << c; }
+        let mut tr = 0u32;
+        while tr < t {
+            *ota |= 1u128 << bit(h_top, c, 3 + tr);
+            let tb = 1u128 << bit(h_top, c, 3 + tr + 1);
+            *dct |= tb;
+            if win { *ptw |= tb; }
+            tr += 2;
+        }
+    };
+    for c in 0..w {
+        let ci = c as usize;
+        match key.cols[ci] {
+            ColBand2::Low(r) => {
+                let ru = r as u32;
+                if ((k - ru) & 1) == 0 {
+                    let mut rr = ru;
+                    let mut stopped = false;
+                    while rr + 1 < h_lo {
+                        opp_lo_all |= 1u128 << bit(h_lo, c, rr);
+                        let mb_idx = bit(h_lo, c, rr + 1);
+                        let mb = 1u128 << mb_idx;
+                        mine_lo_all |= mb; def_ce_lo |= mb; if win { plo_win |= mb; }
+                        if ((win_sq >> mb_idx) & 1) != 0 {
+                            stopped_cols |= 1u16 << c;
+                            if t >= 2 && rr + 1 == k + 2 { stopped_lows_top |= 1u128 << bit(h_top, c, 0); }
+                            if t >= 2 && rr + 1 == k + 3 { stopped_lows_top |= 1u128 << bit(h_top, c, 1); }
+                            n_stops += 1; stopped = true; break;
+                        }
+                        rr += 2;
+                    }
+                    if !stopped { add_def(c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win, &mut odd_cols_win, &mut opp_top_all); }
+                } else {
+                    let mut trial_opp = 0u128; let mut trial_mine = 0u128; let mut trial_stop = None; let mut rr = ru;
+                    while rr + 1 < h_lo {
+                        trial_opp |= 1u128 << bit(h_lo, c, rr);
+                        let mb_idx = bit(h_lo, c, rr + 1);
+                        trial_mine |= 1u128 << mb_idx;
+                        if ((win_sq >> mb_idx) & 1) != 0 { trial_stop = Some(rr + 1); break; }
+                        rr += 2;
+                    }
+                    if let Some(sr) = trial_stop {
+                        opp_lo_all |= trial_opp; mine_lo_all |= trial_mine; def_ce_lo |= trial_mine; if win { plo_win |= trial_mine; }
+                        stopped_cols |= 1u16 << c;
+                        if t >= 2 && sr == k + 2 { stopped_lows_top |= 1u128 << bit(h_top, c, 0); }
+                        if t >= 2 && sr == k + 3 { stopped_lows_top |= 1u128 << bit(h_top, c, 1); }
+                        n_stops += 1;
+                    } else {
+                        let lb = bit(h_lo, c, ru) as u8;
+                        odds[od_n] = OddBandCol { col: c as u8, lo_bit: lb, top_bit: 255 }; od_n += 1;
+                        opp_lo_all |= 1u128 << (lb as u32);
+                        let mut sa = false; let mut rr2 = ru + 1;
+                        while rr2 + 1 < h_lo {
+                            opp_lo_all |= 1u128 << bit(h_lo, c, rr2);
+                            let mb_idx = bit(h_lo, c, rr2 + 1);
+                            let mb = 1u128 << mb_idx;
+                            mine_lo_all |= mb; def_ce_lo |= mb; if win { plo_win |= mb; }
+                            if ((win_sq >> mb_idx) & 1) != 0 {
+                                stopped_cols |= 1u16 << c;
+                                if t >= 2 && rr2 + 1 == k + 2 { stopped_lows_top |= 1u128 << bit(h_top, c, 0); }
+                                if t >= 2 && rr2 + 1 == k + 3 { stopped_lows_top |= 1u128 << bit(h_top, c, 1); }
+                                n_stops += 1; sa = true; break;
+                            }
+                            rr2 += 2;
+                        }
+                        if !sa {
+                            if ru + 1 == k { loose_all |= 1u16 << c; }
+                            add_def(c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win, &mut odd_cols_win, &mut opp_top_all);
+                        }
+                    }
+                }
+            }
+            ColBand2::MidLoose => {
+                let mut stopped = false; let mut rr = k; let mut mlo = 0u128; let mut mlm = 0u128;
+                while rr + 1 < h_lo {
+                    mlo |= 1u128 << bit(h_lo, c, rr);
+                    let mb_idx = bit(h_lo, c, rr + 1);
+                    mlm |= 1u128 << mb_idx;
+                    if ((win_sq >> mb_idx) & 1) != 0 {
+                        opp_lo_all |= mlo; mine_lo_all |= mlm; def_ce_lo |= mlm; if win { plo_win |= mlm; }
+                        stopped_cols |= 1u16 << c;
+                        if t >= 2 && rr + 1 == k + 2 { stopped_lows_top |= 1u128 << bit(h_top, c, 0); }
+                        if t >= 2 && rr + 1 == k + 3 { stopped_lows_top |= 1u128 << bit(h_top, c, 1); }
+                        n_stops += 1; stopped = true; break;
+                    }
+                    rr += 2;
+                }
+                if !stopped {
+                    loose_all |= 1u16 << c;
+                    add_def(c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win, &mut odd_cols_win, &mut opp_top_all);
+                }
+            }
+            ColBand2::MidEven => {
+                let has_p_k1 = ((key.mine_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                let is_sh = ((key.shifted >> c) & 1) != 0;
+                if has_p_k1 && !is_sh {
+                    add_def(c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win, &mut odd_cols_win, &mut opp_top_all);
+                } else {
+                    def_ce_top |= 1u128 << bit(h_top, c, 2);
+                }
+            }
+            ColBand2::MidUsed => {
+                let has_q_k1 = ((key.opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                let is_lo = ((key.loose >> c) & 1) != 0;
+                if has_q_k1 && is_lo {
+                    add_def(c, &mut def_ce_lo, &mut def_ce_top, &mut plo_win, &mut ptop_win, &mut odd_cols_win, &mut opp_top_all);
+                } else {
+                    def_ce_top |= 1u128 << bit(h_top, c, 2);
+                }
+            }
+            ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                if ((key.loose >> c) & 1) != 0 { return "mid_odd_loose".to_string(); }
+                odds[od_n] = OddBandCol { col: c as u8, lo_bit: 255, top_bit: bit(h_top, c, 2) as u8 }; od_n += 1;
+                shifted_all |= 1u16 << c;
+            }
+            ColBand2::Top(tt) => {
+                let ttu = tt as u32;
+                if ((t - ttu) & 1) != 0 {
+                    let mut tr = ttu; let mut t_stop = false;
+                    while tr + 1 < t {
+                        let mb_idx = bit(h_top, c, 3 + tr + 1);
+                        if t >= 2 && ((win_sq_top >> mb_idx) & 1) != 0 { t_stop = true; n_stops += 1; break; }
+                        tr += 2;
+                    }
+                    if !t_stop {
+                        odds[od_n] = OddBandCol { col: c as u8, lo_bit: 255, top_bit: bit(h_top, c, 3 + ttu) as u8 }; od_n += 1;
+                        opp_top_all |= 1u128 << bit(h_top, c, 3 + ttu);
+                    }
+                }
+            }
+        }
+    }
+    if (od_n & 1) != 0 {
+        return format!("odd_parity_after_stops(od_n={}, n_stops={})", od_n, n_stops);
+    }
+    let base_win = four(h_lo, plo_win) || four(h_top, ptop_win) || hit(1, p_even_cols as u128) || hit(1, odd_cols_win as u128);
+    if win && n_stops == 0 && !base_win {
+        let mut wc = 0u32;
+        for i in 0..od_n {
+            let o = odds[i];
+            let wl = o.lo_bit < 128 && four(h_lo, plo_win | (1u128 << (o.lo_bit as u32)));
+            let wt = o.top_bit < 128 && matches!(key.cols[o.col as usize], ColBand2::Top(_)) && four(h_top, ptop_win | (1u128 << (o.top_bit as u32)));
+            if wl || wt { wc += 1; }
+        }
+        if wc < 2 { return format!("base_win_failed(win_odds={})", wc); }
+    }
+    let stopped_k1 = col_row_k1_lo(w, h_lo, k, stopped_cols);
+    let rm = row_mask_lo(w, h_lo, k) & !stopped_k1;
+    let mp = mine_lo_all & rm;
+    let mq = opp_lo_all & rm;
+    let ms = mp & col_row_k1_lo(w, h_lo, k, shifted_all);
+    let ml = mq & col_row_k1_lo(w, h_lo, k, loose_all & !stopped_cols);
+    let mq_non_loose = mq & !ml;
+    let mq_sh = mq_non_loose & col_row_k1_lo(w, h_lo, k, shifted_all);
+    let loose_k = ml << 1;
+    if hit(1, opp_lo_all | loose_k) {
+        return format!("vertical_on_odd_or_low(od_n={}, n_stops={})", od_n, n_stops);
+    }
+    let mut highs = (mp << 1) | (mp << 3) | (ms << 2) | loose_k | (ml << 3) | (mq_non_loose << 2) | (mq_sh << 3);
+    if h_lo >= k + 4 { highs |= (ms << 4) | (mq_non_loose << 4); }
+    let v_lo = (opp_lo_all & ((opp_lo_all << 1) | rows_mask(h_lo, 1, w))) | loose_k;
+    let n_lo = opp_lo_all | highs;
+    let lo_lines = [
+        lines_in(h_lo + 1, n_lo) & lines_at(h_lo + 1, v_lo),
+        lines_in(h_lo + 2, n_lo) & lines_at(h_lo + 2, v_lo),
+        lines_in(h_lo, n_lo) & lines_at(h_lo, v_lo),
+    ];
+    let _ = stopped_lows_top;
+    let _ = (def_ce_lo, def_ce_top);
+    let total_lo = lo_lines[0].count_ones() + lo_lines[1].count_ones() + lo_lines[2].count_ones();
+    let mut sample = String::new();
+    let slot_d = [(0usize, h_lo + 1, "D/"), (1, h_lo + 2, "H"), (2, h_lo, "D\\")];
+    for &(s, d, nm) in &slot_d {
+        if lo_lines[s] != 0 {
+            let bi = lo_lines[s].trailing_zeros();
+            let c0 = bi / stride_lo;
+            let r0 = bi % stride_lo;
+            let c3 = (bi + 3 * d) / stride_lo;
+            let r3 = (bi + 3 * d) % stride_lo;
+            sample = format!(" {}({},{})->({},{})", nm, c0, r0, c3, r3);
+            break;
+        }
+    }
+    if od_n == 0 && total_lo > 0 {
+        return format!("unkilled_lo_no_odds(n={}, n_stops={}){}", total_lo, n_stops, sample);
+    }
+    format!("bi_or_ae_failed(od_n={}, n_stops={}, pre_lo={}){}", od_n, n_stops, total_lo, sample)
+}
+
+fn format_band_ascii(w: u32, h_lo: u32, k: u32, key: &BandKey2) -> String {
+    let mut s = String::new();
+    for r in (0..k).rev() {
+        s.push_str(&format!("r{}:", r));
+        for c in 0..w {
+            let idx = bit(h_lo, c, r);
+            let ch = if ((key.mine_lo >> idx) & 1) != 0 { 'P' }
+                else if ((key.opp_lo >> idx) & 1) != 0 { 'Q' }
+                else { '.' };
+            s.push(ch);
+        }
+        s.push(' ');
+    }
+    s.push_str(&format!("cols={:?} sh={:#x} lo={:#x}", &key.cols[..w as usize], key.shifted, key.loose));
+    s
+}
+
+/// Diagnoses a single `band-v4` disproof branch (`open_col` for second-player, or `opp_reply` of `open_col` for first-player).
+pub fn run_band_v4_diag(
+    role_first: bool,
+    w: u32,
+    k: u32,
+    t: u32,
+    open_col: u32,
+    max_total_nodes: u64,
+    num_threads: usize,
+    win: bool,
+    use_cross: bool,
+    opp_reply: Option<u32>,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let h_lo = k + 4;
+    let threads = num_threads.max(1);
+    let mut ord: Vec<u32> = (0..w).collect();
+    ord.sort_by_key(|&c| (2 * c).abs_diff(w - 1));
+    let mut center_order = [0u32; MAX_BAND_W];
+    for (i, &c) in ord.iter().enumerate() { center_order[i] = c; }
+
+    let tt_and = SharedBandTT::new();
+    let total_nodes = AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    let st0 = if role_first {
+        let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+        for c in 0..w as usize { cols[c] = ColBand2::Low(0); }
+        cols[open_col as usize] = ColBand2::Low(1);
+        let opp_c = opp_reply.unwrap_or((open_col + 1) % w);
+        let opp_r = if opp_c == open_col { 1u32 } else { 0u32 };
+        cols[opp_c as usize] = ColBand2::Low((opp_r + 1) as u8);
+        AfterOppKey { mine_lo: 1u128 << bit(h_lo, open_col, 0), opp_lo: 1u128 << bit(h_lo, opp_c, opp_r), mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols }
+    } else {
+        let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+        for c in 0..w as usize { cols[c] = ColBand2::Low(0); }
+        cols[open_col as usize] = ColBand2::Low(1);
+        AfterOppKey { mine_lo: 0, opp_lo: 1u128 << bit(h_lo, open_col, 0), mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols }
+    };
+    let t0 = Instant::now();
+    std::thread::scope(|sc| {
+        for tid in 0..threads {
+            let (tt_r, n_r, d_r) = (&tt_and, &total_nodes, &done);
+            let st_c = st0.clone();
+            sc.spawn(move || {
+                let mut wk = SharedBandWorker {
+                    w, k, h_lo, t, win,
+                    allow_even_free: true, allow_loose_fr: true, allow_tqa_low: true,
+                    use_cross, use_aftereven: false, use_aftereven_ext: true, use_claim_odd: true,
+                    tid, center_order, tt_and: tt_r,
+                    tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
+                    total_nodes: n_r, max_total_nodes, local_nodes: 0,
+                };
+                if !d_r.load(Ordering::Relaxed) {
+                    wk.mid_or(&st_c, INF, INF);
+                    let (p, d) = wk.eval_or_from_tt(&st_c);
+                    if p == 0 || d == 0 {
+                        d_r.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let probe = SharedBandWorker {
+        w, k, h_lo, t, win,
+        allow_even_free: true, allow_loose_fr: true, allow_tqa_low: true,
+        use_cross, use_aftereven: false, use_aftereven_ext: true, use_claim_odd: true,
+        tid: 0, center_order, tt_and: &tt_and,
+        tt_or: FxHashMap::default(), total_nodes: &total_nodes, max_total_nodes, local_nodes: 0,
+    };
+    let (pn, dn) = probe.eval_or_from_tt(&st0);
+    println!(
+        "=== BAND-V4-DIAG {}x({}+2m+{}) role={} oc={} reply={:?} win={} cross={} | {:.2}s nodes={} uniq={} | pn={} dn={} ===",
+        w, k, t, if role_first { "first" } else { "second" }, open_col, opp_reply, win, use_cross,
+        t0.elapsed().as_secs_f64(), total_nodes.load(Ordering::Relaxed), tt_and.total_len(), pn, dn
+    );
+    if dn != 0 {
+        println!("Branch did NOT disprove (dn={}); nothing to X-ray.", dn);
+        return;
+    }
+
+    #[derive(Default)]
+    struct Stats {
+        quiet_lo_vert: usize,
+        quiet_lo_hd: usize,
+        quiet_top: usize,
+        all_full_draw: usize,
+        expanded_disproved: usize,
+        missing_in_tt: usize,
+        n_odd_1_count: usize,
+        reasons: std::collections::BTreeMap<String, usize>,
+        non_parity_samples: Vec<(usize, String, String)>,
+        n_odd_1_samples: Vec<(usize, String, String)>,
+        terminal_quiet_fail_samples: Vec<(usize, String, String)>,
+    }
+    let dummy = BandKey2 { mine_lo: 0, opp_lo: 0, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols: [ColBand2::Top(0); MAX_BAND_W] };
+    let mut visited_and: std::collections::HashSet<BandKey2, std::hash::BuildHasherDefault<FxHasher>> = Default::default();
+    let mut stats = Stats::default();
+
+    let classify_quiet = |k2: &BandKey2, depth: usize, st: &mut Stats| -> bool {
+        let rm = row_mask_lo(w, h_lo, k);
+        let ml = (k2.opp_lo & rm) & col_row_k1_lo(w, h_lo, k, k2.loose);
+        let loose_k = ml << 1;
+        if !probe.is_quiet_lo(k2.mine_lo, k2.opp_lo, k2.shifted, k2.loose) {
+            let tag = if hit(1, k2.opp_lo | loose_k) {
+                st.quiet_lo_vert += 1;
+                "quiet_lo_vert"
+            } else {
+                st.quiet_lo_hd += 1;
+                "quiet_lo_hd"
+            };
+            if st.terminal_quiet_fail_samples.len() < 6 {
+                st.terminal_quiet_fail_samples.push((depth, tag.to_string(), format_band_ascii(w, h_lo, k, k2)));
+            }
+            return false;
+        }
+        if !probe.is_quiet_top(k2.mine_lo, k2.opp_lo, k2.opp_top, k2.shifted, k2.loose) {
+            st.quiet_top += 1;
+            if st.terminal_quiet_fail_samples.len() < 6 {
+                st.terminal_quiet_fail_samples.push((depth, "quiet_top".to_string(), format_band_ascii(w, h_lo, k, k2)));
+            }
+            return false;
+        }
+        if probe.all_full(&k2.cols) && win {
+            st.all_full_draw += 1;
+            return false;
+        }
+        true
+    };
+
+    let mut stack: Vec<(Option<AfterOppKey>, Option<BandKey2>, usize)> = vec![(Some(st0), None, 0)];
+    let mut visits = 0usize;
+    while let Some((or_opt, and_opt, depth)) = stack.pop() {
+        if visits >= 4000 || depth > 28 {
+            continue;
+        }
+        visits += 1;
+        if let Some(st) = or_opt {
+            let mut raw: [(BandKey2, Option<BandKey2>); 2 * MAX_BAND_W] = std::array::from_fn(|_| (dummy.clone(), None));
+            let n_raw = probe.gen_def_replies(&st, &mut raw);
+            for i in 0..n_raw {
+                let (ref k1, ref k2_opt) = raw[i];
+                let t1 = probe.eval_and_terminal(k1);
+                if t1 == Some((0, INF)) {
+                    let _ = classify_quiet(k1, depth + 1, &mut stats);
+                    continue;
+                }
+                if let Some(ref k2) = k2_opt {
+                    let t2 = probe.eval_and_terminal(k2);
+                    if t2 == Some((0, INF)) {
+                        let _ = classify_quiet(k2, depth + 1, &mut stats);
+                        continue;
+                    }
+                    if t1.is_none() {
+                        let ck1 = canon_key(w, h_lo, t, k1);
+                        if tt_and.get(&ck1).0 == 0 {
+                            stack.push((None, Some(ck1), depth + 1));
+                            continue;
+                        }
+                    }
+                    if t2.is_none() {
+                        let ck2 = canon_key(w, h_lo, t, k2);
+                        if tt_and.get(&ck2).0 == 0 {
+                            stack.push((None, Some(ck2), depth + 1));
+                        }
+                    }
+                } else if t1.is_none() {
+                    let ck1 = canon_key(w, h_lo, t, k1);
+                    if tt_and.get(&ck1).0 == 0 {
+                        stack.push((None, Some(ck1), depth + 1));
+                    }
+                }
+            }
+        } else if let Some(ck) = and_opt {
+            if !visited_and.insert(ck.clone()) { continue; }
+            if !classify_quiet(&ck, depth, &mut stats) { continue; }
+            stats.expanded_disproved += 1;
+            let rsn = diag_aftereven_plus_reason(w, h_lo, k, t, &ck, win);
+            let bucket = rsn.split('(').next().unwrap_or(&rsn).to_string();
+            *stats.reasons.entry(bucket.clone()).or_insert(0) += 1;
+            let is_parity = bucket == "odd_parity_pre" || bucket == "odd_parity_after_stops";
+            if !is_parity && stats.non_parity_samples.len() < 6 {
+                stats.non_parity_samples.push((depth, rsn.clone(), format_band_ascii(w, h_lo, k, &ck)));
+            }
+            let (n_odd, _) = probe.count_parity_cols(&ck.cols);
+            if n_odd == 1 {
+                stats.n_odd_1_count += 1;
+                if depth >= 8 && stats.n_odd_1_samples.len() < 6 {
+                    stats.n_odd_1_samples.push((depth, rsn.clone(), format_band_ascii(w, h_lo, k, &ck)));
+                }
+            }
+            let mut found = false;
+            for c in 0..w {
+                let ci = c as usize;
+                let cand: Option<(Option<AfterOppKey>, Option<BandKey2>)> = match ck.cols[ci] {
+                    ColBand2::Top(tt) if (tt as u32) < t => {
+                        let ot = ck.opp_top | (1u128 << bit(t + 3, c, 3 + tt as u32));
+                        let mut cols1 = ck.cols; cols1[ci] = ColBand2::Top(tt + 1);
+                        Some((Some(AfterOppKey { mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ot, shifted: ck.shifted, loose: ck.loose, cols: cols1 }), None))
+                    }
+                    ColBand2::Low(r) if (r as u32) + 1 < k => {
+                        let ol = ck.opp_lo | (1u128 << bit(h_lo, c, r as u32));
+                        let mut cols1 = ck.cols; cols1[ci] = ColBand2::Low(r + 1);
+                        Some((Some(AfterOppKey { mine_lo: ck.mine_lo, opp_lo: ol, mine_top: ck.mine_top, opp_top: ck.opp_top, shifted: ck.shifted, loose: ck.loose, cols: cols1 }), None))
+                    }
+                    ColBand2::Low(r) if (r as u32) + 1 == k => {
+                        let ol = ck.opp_lo | (1u128 << bit(h_lo, c, r as u32));
+                        let mut cols1 = ck.cols; cols1[ci] = ColBand2::MidLoose;
+                        Some((Some(AfterOppKey { mine_lo: ck.mine_lo, opp_lo: ol, mine_top: ck.mine_top, opp_top: ck.opp_top, shifted: ck.shifted, loose: ck.loose, cols: cols1 }), None))
+                    }
+                    ColBand2::MidLoose => {
+                        let mut cols1 = ck.cols; cols1[ci] = ColBand2::MidUsed;
+                        Some((None, Some(BandKey2 { cols: cols1, ..ck.clone() })))
+                    }
+                    ColBand2::MidEven | ColBand2::MidUsed => {
+                        let mut cols1 = ck.cols; cols1[ci] = ColBand2::Top(0);
+                        Some((None, Some(BandKey2 { cols: cols1, ..ck.clone() })))
+                    }
+                    ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                        let mut cols1 = ck.cols; cols1[ci] = ColBand2::Top(0);
+                        Some((Some(AfterOppKey { mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ck.opp_top, shifted: ck.shifted, loose: ck.loose, cols: cols1 }), None))
+                    }
+                    _ => None,
+                };
+                if let Some((co, ca)) = cand {
+                    if let Some(o_st) = co {
+                        if probe.eval_or_terminal(&o_st) == Some((INF, 0)) {
+                            if stats.terminal_quiet_fail_samples.len() < 6 {
+                                let ktmp = BandKey2 { mine_lo: o_st.mine_lo, opp_lo: o_st.opp_lo, mine_top: o_st.mine_top, opp_top: o_st.opp_top, shifted: o_st.shifted, loose: o_st.loose, cols: o_st.cols };
+                                stats.terminal_quiet_fail_samples.push((depth + 1, "or_quiet_break".to_string(), format_band_ascii(w, h_lo, k, &ktmp)));
+                            }
+                            found = true;
+                            break;
+                        }
+                        if probe.eval_or_from_tt(&o_st).1 == 0 {
+                            stack.push((Some(o_st), None, depth + 1));
+                            found = true;
+                            break;
+                        }
+                    } else if let Some(a_k2) = ca {
+                        if probe.eval_and_terminal(&a_k2) == Some((0, INF)) {
+                            let _ = classify_quiet(&a_k2, depth + 1, &mut stats);
+                            found = true;
+                            break;
+                        }
+                        let ck2 = canon_key(w, h_lo, t, &a_k2);
+                        if tt_and.get(&ck2).0 == 0 {
+                            stack.push((None, Some(ck2), depth + 1));
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !found { stats.missing_in_tt += 1; }
+        }
+    }
+    println!(
+        "Histogram (visits={}): quiet_lo_vert={} quiet_lo_hd={} quiet_top={} all_full_draw={} expanded_disproved={} n_odd_1={} missing_in_tt={}",
+        visits, stats.quiet_lo_vert, stats.quiet_lo_hd, stats.quiet_top, stats.all_full_draw, stats.expanded_disproved, stats.n_odd_1_count, stats.missing_in_tt
+    );
+    println!("AE+ rejection buckets: {:?}", stats.reasons);
+    println!("-- Non-parity samples ({}):", stats.non_parity_samples.len());
+    for (i, (dep, rsn, asc)) in stats.non_parity_samples.iter().enumerate() {
+        println!("  [np #{} d={}] {} | {}", i + 1, dep, rsn, asc);
+    }
+    println!("-- n_odd==1 samples (d>=8, {}):", stats.n_odd_1_samples.len());
+    for (i, (dep, rsn, asc)) in stats.n_odd_1_samples.iter().enumerate() {
+        println!("  [o1 #{} d={}] {} | {}", i + 1, dep, rsn, asc);
+    }
+    println!("-- Terminal quiet-fail samples ({}):", stats.terminal_quiet_fail_samples.len());
+    for (i, (dep, rsn, asc)) in stats.terminal_quiet_fail_samples.iter().enumerate() {
+        println!("  [tq #{} d={}] {} | {}", i + 1, dep, rsn, asc);
+    }
 }
 
 /// Multi-threaded SharedBandTT solver in exact `BandV2.lean` mode (`H_lo = K + 4`, `allow_even_free = true`,
@@ -8308,6 +10236,8 @@ pub fn run_band_first_export_par(
         false,
         false,
         false,
+        false,
+        false,
         Some((exports_dir, stem, thm_name, shard_bits)),
     );
 }
@@ -8323,7 +10253,9 @@ fn run_band_first_attack_impl(
     win: bool,
     use_cross: bool,
     use_aftereven: bool,
+    use_aftereven_ext: bool,
     allow_tqa_low: bool,
+    use_claim_odd: bool,
     export_spec: Option<(&str, &str, &str, u32)>,
 ) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8339,10 +10271,13 @@ fn run_band_first_attack_impl(
         "+BandV2-EXACT (+EvenFree +FR=1 +BI)".to_string()
     } else {
         format!(
-            "+EvenFree{} +TQA +BI{}{}",
+            "+EvenFree{} +TQA +BI{}{}{}{}{}",
             if allow_loose_fr { " +FR=1" } else { " (FR=0)" },
             if use_aftereven { " +AE" } else { "" },
+            if use_aftereven_ext { " +AE+" } else { "" },
+            if use_claim_odd { " +ClaimOdd" } else { "" },
             if use_cross { " +Cross2x2" } else { "" },
+            if !allow_tqa_low { " (no-tqa-low)" } else { "" },
         )
     };
     let goal_lbl = if win { "FirstWins" } else { "~SecondWins" };
@@ -8395,6 +10330,8 @@ fn run_band_first_attack_impl(
             allow_tqa_low,
             use_cross,
             use_aftereven,
+            use_aftereven_ext,
+            use_claim_odd,
             tid: 0,
             center_order,
             tt_and: tt_ref,
@@ -8453,6 +10390,8 @@ fn run_band_first_attack_impl(
                         allow_tqa_low,
                         use_cross,
                         use_aftereven,
+                        use_aftereven_ext,
+                        use_claim_odd,
                         tid,
                         center_order,
                         tt_and: tt_ref,
@@ -11970,7 +13909,7 @@ pub fn run_band_first_export_v3(
     let eval_resp_live = |tt_ref: &SharedBandTT, nodes_ref: &AtomicU64, opp_c: u32| -> (u32, u32) {
         let probe = SharedBandWorker {
             w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
-            use_cross: false, use_aftereven: true, tid: 0, center_order,
+            use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: false, tid: 0, center_order,
             tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
         };
         probe.eval_or_from_tt(&make_resp_or(opp_c))
@@ -12004,7 +13943,7 @@ pub fn run_band_first_export_v3(
                 wsc.spawn(move || {
                     let mut worker = SharedBandWorker {
                         w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
-                        use_cross: false, use_aftereven: true, tid, center_order, tt_and: tt_ref,
+                        use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: false, tid, center_order, tt_and: tt_ref,
                         tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
                         total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
                     };
@@ -12099,7 +14038,7 @@ pub fn run_band_second_export_v3(
     let eval_open_live = |tt_ref: &SharedBandTT, nodes_ref: &AtomicU64, oc: u32| -> (u32, u32) {
         let probe = SharedBandWorker {
             w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
-            use_cross: false, use_aftereven: true, tid: 0, center_order,
+            use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: false, tid: 0, center_order,
             tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
         };
         probe.eval_or_from_tt(&make_open_or(oc))
@@ -12131,7 +14070,7 @@ pub fn run_band_second_export_v3(
                 wsc.spawn(move || {
                     let mut worker = SharedBandWorker {
                         w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
-                        use_cross: false, use_aftereven: true, tid, center_order, tt_and: tt_ref,
+                        use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: false, tid, center_order, tt_and: tt_ref,
                         tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
                         total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
                     };
@@ -12180,6 +14119,1513 @@ pub fn run_band_second_export_v3(
     println!("OVERALL {}x({}+2m+{}): {} (root pn={}, dn={})", w, k, t, overall, sum_pn, min_dn);
     if sum_pn == 0 {
         summarize_and_emit_v3(w, k, t, win, None, shard_bits, stem, thm_name, exports_dir, &tt_and);
+    }
+}
+
+// =========================================================================
+// BandV4 (`+BandAftereven +BandClaimOdd`, `win = false | true`) Export & Self-Verifier
+// =========================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BandLeaf4Out {
+    Branch,
+    PSureWin,
+    TopQuietAll,
+    BaseInverse(Vec<(u32, u32)>),
+    Aftereven {
+        pairs: Vec<(u32, u32)>,
+        stops: Vec<(u32, u32)>,
+        ae_lines: Vec<(u32, u32)>,
+    },
+    ClaimOdd(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BandState4Out {
+    pub mine_lo: u128,
+    pub opp_lo: u128,
+    pub mine_top: u128,
+    pub opp_top: u128,
+    pub shifted: u16,
+    pub loose: u16,
+    pub cols: Vec<ColBand2>,
+    pub leaf: BandLeaf4Out,
+    pub replies: Vec<(u32, BandReply2Out)>,
+}
+
+impl BandDfpnSolver {
+    /// Extract a complete, mirror-deduplicated `BandTable4` certificate (`+BandAftereven +BandClaimOdd`, `win = false | true`).
+    pub fn extract_lean_v4_table_with<F: Fn(&BandKey2) -> bool>(
+        &self,
+        open_col: Option<u32>,
+        is_and_proved: F,
+    ) -> Vec<BandState4Out> {
+        use std::collections::VecDeque;
+
+        assert_eq!(self.h_lo, self.k + 4, "BandV4 requires unified H_lo = K + 4");
+        assert!(self.allow_even_free, "BandV4 requires allow_even_free = true");
+        assert!(self.allow_loose_fr, "BandV4 requires allow_loose_fr = true");
+        assert!(!self.allow_tqa_low, "BandV4 requires allow_tqa_low = false");
+
+        enum RawReply4 {
+            WinLow(u32),
+            WinTop(u32),
+            WinMidLoose(u32),
+            WinMidEven(u32),
+            WinMidOdd(u32),
+            WinPSure,
+            PlayLow(u32, BandKey2),
+            PlayTop(u32, BandKey2),
+            PlayMidLoose(u32, BandKey2),
+            PlayMidEven(u32, BandKey2),
+            PlayMidOdd(u32, BandKey2, BandKey2),
+            MidLooseStep(BandKey2),
+            MidEvenStep(BandKey2),
+            DrawEnd,
+        }
+
+        let is_proved_leaf = |k: &BandKey2| -> bool {
+            if !self.is_quiet_lo(k.mine_lo, k.opp_lo, k.shifted, k.loose)
+                || !self.is_quiet_top(k.mine_lo, k.opp_lo, k.opp_top, k.shifted, k.loose)
+            {
+                return false;
+            }
+            let (plo, ptop, _, _) =
+                self.p_sure_basic(k.mine_lo, k.opp_lo, k.mine_top, k.shifted, k.loose, &k.cols);
+            if four(self.h_lo, plo) || four(self.t + 3, ptop) {
+                return true;
+            }
+            if !self.win
+                && (self.all_full(&k.cols)
+                    || self.fast_top_claim_even_nu(k)
+                    || self.fast_band_base_inverse_nu(k)
+                    || self.fast_top_quiet_all_nu(k))
+            {
+                return true;
+            }
+            if self.win && self.all_full(&k.cols) {
+                return false;
+            }
+            band_claim_odd_plan(self.w, self.h_lo, self.k, self.t, k, self.win, None).is_some()
+                || band_aftereven_export_witness(self.w, self.h_lo, self.k, self.t, k, self.win).is_some()
+        };
+
+        let pick_raw = |st: &AfterOppKey, id_of: &HashMap<BandKey2, usize>| -> RawReply4 {
+            let (plo, ptop, even_cols, odd_cols) =
+                self.p_sure_basic(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols);
+            if four(self.h_lo, plo) || four(self.t + 3, ptop) {
+                return RawReply4::WinPSure;
+            }
+            for d in 0..self.w {
+                match st.cols[d as usize] {
+                    ColBand2::Low(r) if (r as u32) < self.k => {
+                        if four(self.h_lo, plo | (1u128 << bit(self.h_lo, d, r as u32))) {
+                            return RawReply4::WinLow(d);
+                        }
+                    }
+                    ColBand2::Top(tt) if (tt as u32) < self.t => {
+                        if four(self.t + 3, ptop | (1u128 << bit(self.t + 3, d, 3 + tt as u32))) {
+                            return RawReply4::WinTop(d);
+                        }
+                    }
+                    ColBand2::MidLoose => {
+                        if four(self.h_lo, plo | (1u128 << bit(self.h_lo, d, self.k))) {
+                            return RawReply4::WinMidLoose(d);
+                        }
+                    }
+                    ColBand2::MidEven => {
+                        if hit(1, (even_cols | (1u16 << d)) as u128) {
+                            return RawReply4::WinMidEven(d);
+                        }
+                    }
+                    ColBand2::MidOdd => {
+                        if hit(1, (odd_cols | (1u16 << d)) as u128) {
+                            return RawReply4::WinMidOdd(d);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !self.win && self.all_full(&st.cols) {
+                return RawReply4::DrawEnd;
+            }
+            let mut all_loose = st.loose;
+            for c in 0..self.w {
+                if st.cols[c as usize] == ColBand2::MidLoose {
+                    all_loose |= 1u16 << c;
+                }
+            }
+            let mut proved: Vec<RawReply4> = Vec::new();
+            for &d in &self.center_order[..self.w as usize] {
+                let di = d as usize;
+                match st.cols[di] {
+                    ColBand2::Low(r) if (r as u32) < self.k => {
+                        let ml = st.mine_lo | (1u128 << bit(self.h_lo, d, r as u32));
+                        let mut cols2 = st.cols;
+                        cols2[di] = if (r as u32) + 1 < self.k { ColBand2::Low(r + 1) } else { ColBand2::MidEven };
+                        let k1 = BandKey2 {
+                            mine_lo: ml, opp_lo: st.opp_lo, mine_top: st.mine_top, opp_top: st.opp_top,
+                            shifted: st.shifted, loose: all_loose, cols: cols2,
+                        };
+                        if is_and_proved(&k1) {
+                            proved.push(RawReply4::PlayLow(d, canon_key(self.w, self.h_lo, self.t, &k1)));
+                        }
+                    }
+                    ColBand2::Top(tt) if (tt as u32) < self.t => {
+                        let mt = st.mine_top | (1u128 << bit(self.t + 3, d, 3 + tt as u32));
+                        let mut cols2 = st.cols;
+                        cols2[di] = ColBand2::Top(tt + 1);
+                        let k1 = BandKey2 {
+                            mine_lo: st.mine_lo, opp_lo: st.opp_lo, mine_top: mt, opp_top: st.opp_top,
+                            shifted: st.shifted, loose: all_loose, cols: cols2,
+                        };
+                        if is_and_proved(&k1) {
+                            proved.push(RawReply4::PlayTop(d, canon_key(self.w, self.h_lo, self.t, &k1)));
+                        }
+                    }
+                    ColBand2::MidLoose => {
+                        let mut cols2 = st.cols;
+                        cols2[di] = ColBand2::MidOdd;
+                        let k1 = BandKey2 {
+                            mine_lo: st.mine_lo, opp_lo: st.opp_lo, mine_top: st.mine_top, opp_top: st.opp_top,
+                            shifted: st.shifted, loose: all_loose & !(1u16 << d), cols: cols2,
+                        };
+                        if is_and_proved(&k1) {
+                            proved.push(RawReply4::PlayMidLoose(d, canon_key(self.w, self.h_lo, self.t, &k1)));
+                        }
+                    }
+                    ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                        let mut cols_stay = st.cols;
+                        cols_stay[di] = ColBand2::MidUsed;
+                        let mut cols_exit = st.cols;
+                        cols_exit[di] = ColBand2::Top(0);
+                        let sh2 = st.shifted | (1u16 << d);
+                        let k_stay = BandKey2 {
+                            mine_lo: st.mine_lo, opp_lo: st.opp_lo, mine_top: st.mine_top, opp_top: st.opp_top,
+                            shifted: sh2, loose: all_loose, cols: cols_stay,
+                        };
+                        let k_exit = BandKey2 {
+                            mine_lo: st.mine_lo, opp_lo: st.opp_lo, mine_top: st.mine_top, opp_top: st.opp_top,
+                            shifted: sh2, loose: all_loose, cols: cols_exit,
+                        };
+                        if is_and_proved(&k_stay) && is_and_proved(&k_exit) {
+                            proved.push(RawReply4::PlayMidOdd(
+                                d,
+                                canon_key(self.w, self.h_lo, self.t, &k_stay),
+                                canon_key(self.w, self.h_lo, self.t, &k_exit),
+                            ));
+                        }
+                    }
+                    ColBand2::MidEven => {
+                        let mut cols2 = st.cols;
+                        cols2[di] = ColBand2::MidEvenShifted;
+                        let k1 = BandKey2 {
+                            mine_lo: st.mine_lo, opp_lo: st.opp_lo, mine_top: st.mine_top, opp_top: st.opp_top,
+                            shifted: st.shifted | (1u16 << d), loose: all_loose, cols: cols2,
+                        };
+                        if is_and_proved(&k1) {
+                            proved.push(RawReply4::PlayMidEven(d, canon_key(self.w, self.h_lo, self.t, &k1)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!proved.is_empty(), "BandV4 extraction: no proved reply for AfterOppKey");
+            let score_k = |k: &BandKey2| -> u8 {
+                if id_of.contains_key(k) { 0 } else if is_proved_leaf(k) { 1 } else { 3 }
+            };
+            let score = |r: &RawReply4| -> u8 {
+                match r {
+                    RawReply4::PlayLow(_, k) | RawReply4::PlayTop(_, k) | RawReply4::PlayMidLoose(_, k) => score_k(k) * 2,
+                    RawReply4::PlayMidEven(_, k) => score_k(k) * 2 + 1,
+                    RawReply4::PlayMidOdd(_, ks, ke) => (score_k(ks) + score_k(ke)) * 2,
+                    _ => 0,
+                }
+            };
+            let best_i = proved.iter().enumerate().min_by_key(|(_, r)| score(r)).unwrap().0;
+            proved.swap_remove(best_i)
+        };
+
+        let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+        for c in 0..self.w as usize {
+            cols[c] = ColBand2::Low(0);
+        }
+        let mut mine_lo = 0u128;
+        if let Some(oc) = open_col {
+            cols[oc as usize] = ColBand2::Low(1);
+            mine_lo = 1u128 << bit(self.h_lo, oc, 0);
+        }
+        let root = BandKey2 { mine_lo, opp_lo: 0, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols };
+        let root_c = canon_key(self.w, self.h_lo, self.t, &root);
+
+        let mut id_of: HashMap<BandKey2, usize> = HashMap::new();
+        let mut order: Vec<BandKey2> = Vec::new();
+        let mut leaves: Vec<BandLeaf4Out> = Vec::new();
+        let mut raw_replies: Vec<Vec<(u32, RawReply4)>> = Vec::new();
+        let mut q: VecDeque<usize> = VecDeque::new();
+        id_of.insert(root_c, 0);
+        order.push(root);
+        leaves.push(BandLeaf4Out::Branch);
+        raw_replies.push(Vec::new());
+        q.push_back(0);
+
+        let enqueue = |nk: &BandKey2,
+                       id_of: &mut HashMap<BandKey2, usize>,
+                       order: &mut Vec<BandKey2>,
+                       leaves: &mut Vec<BandLeaf4Out>,
+                       raw_replies: &mut Vec<Vec<(u32, RawReply4)>>,
+                       q: &mut VecDeque<usize>| {
+            if !id_of.contains_key(nk) {
+                let nid = order.len();
+                id_of.insert(nk.clone(), nid);
+                order.push(nk.clone());
+                leaves.push(BandLeaf4Out::Branch);
+                raw_replies.push(Vec::new());
+                q.push_back(nid);
+            }
+        };
+
+        while let Some(idx) = q.pop_front() {
+            let ck = order[idx].clone();
+            let (plo, ptop, _, _) =
+                self.p_sure_basic(ck.mine_lo, ck.opp_lo, ck.mine_top, ck.shifted, ck.loose, &ck.cols);
+            if four(self.h_lo, plo) || four(self.t + 3, ptop) {
+                leaves[idx] = BandLeaf4Out::PSureWin;
+                continue;
+            }
+            if !self.win && self.all_full(&ck.cols) {
+                leaves[idx] = BandLeaf4Out::Branch;
+                continue;
+            }
+            if !self.win && self.fast_top_claim_even_nu(&ck) {
+                leaves[idx] = BandLeaf4Out::BaseInverse(Vec::new());
+                continue;
+            }
+            if !self.win {
+                if let Some(mate) = self.fast_band_base_inverse_mate(&ck) {
+                    let mut pairs = Vec::new();
+                    for a in 0..self.w {
+                        let b = mate[a as usize] as u32;
+                        if b < self.w && a < b {
+                            pairs.push((a, b));
+                        }
+                    }
+                    leaves[idx] = BandLeaf4Out::BaseInverse(pairs);
+                    continue;
+                }
+            }
+            if !self.win && self.fast_top_quiet_all_nu(&ck) {
+                leaves[idx] = BandLeaf4Out::TopQuietAll;
+                continue;
+            }
+            if let Some(cs) =
+                band_claim_odd_plan(self.w, self.h_lo, self.k, self.t, &ck, self.win, None)
+            {
+                leaves[idx] = BandLeaf4Out::ClaimOdd(cs as u32);
+                continue;
+            }
+            if let Some((pairs, stops, ae_lines)) =
+                band_aftereven_export_witness(self.w, self.h_lo, self.k, self.t, &ck, self.win)
+            {
+                leaves[idx] = BandLeaf4Out::Aftereven { pairs, stops, ae_lines };
+                continue;
+            }
+
+            let mut reps: Vec<(u32, RawReply4)> = Vec::new();
+            for c in 0..self.w {
+                let ci = c as usize;
+                match ck.cols[ci] {
+                    ColBand2::Top(tt) if (tt as u32) < self.t => {
+                        let ot = ck.opp_top | (1u128 << bit(self.t + 3, c, 3 + tt as u32));
+                        let mut cols1 = ck.cols;
+                        cols1[ci] = ColBand2::Top(tt + 1);
+                        let st = AfterOppKey {
+                            mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ot,
+                            shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                        };
+                        let r = pick_raw(&st, &id_of);
+                        match &r {
+                            RawReply4::PlayLow(_, k) | RawReply4::PlayTop(_, k) | RawReply4::PlayMidLoose(_, k) | RawReply4::PlayMidEven(_, k) => {
+                                enqueue(k, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                            }
+                            RawReply4::PlayMidOdd(_, ks, ke) => {
+                                enqueue(ks, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                                enqueue(ke, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                            }
+                            _ => {}
+                        }
+                        reps.push((c, r));
+                    }
+                    ColBand2::Top(_) => {}
+                    ColBand2::Low(r) if (r as u32) + 1 < self.k => {
+                        let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
+                        let mut cols1 = ck.cols;
+                        cols1[ci] = ColBand2::Low(r + 1);
+                        let st = AfterOppKey {
+                            mine_lo: ck.mine_lo, opp_lo: ol, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                            shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                        };
+                        let rep = pick_raw(&st, &id_of);
+                        match &rep {
+                            RawReply4::PlayLow(_, k) | RawReply4::PlayTop(_, k) | RawReply4::PlayMidLoose(_, k) | RawReply4::PlayMidEven(_, k) => {
+                                enqueue(k, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                            }
+                            RawReply4::PlayMidOdd(_, ks, ke) => {
+                                enqueue(ks, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                                enqueue(ke, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                            }
+                            _ => {}
+                        }
+                        reps.push((c, rep));
+                    }
+                    ColBand2::Low(r) if (r as u32) + 1 == self.k => {
+                        let ol = ck.opp_lo | (1u128 << bit(self.h_lo, c, r as u32));
+                        let mut cols1 = ck.cols;
+                        cols1[ci] = ColBand2::MidLoose;
+                        let st = AfterOppKey {
+                            mine_lo: ck.mine_lo, opp_lo: ol, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                            shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                        };
+                        let rep = pick_raw(&st, &id_of);
+                        match &rep {
+                            RawReply4::PlayLow(_, k) | RawReply4::PlayTop(_, k) | RawReply4::PlayMidLoose(_, k) | RawReply4::PlayMidEven(_, k) => {
+                                enqueue(k, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                            }
+                            RawReply4::PlayMidOdd(_, ks, ke) => {
+                                enqueue(ks, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                                enqueue(ke, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                            }
+                            _ => {}
+                        }
+                        reps.push((c, rep));
+                    }
+                    ColBand2::MidLoose => {
+                        let mut cols1 = ck.cols;
+                        cols1[ci] = ColBand2::MidUsed;
+                        let nk = canon_key(self.w, self.h_lo, self.t, &BandKey2 {
+                            mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                            shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                        });
+                        enqueue(&nk, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                        reps.push((c, RawReply4::MidLooseStep(nk)));
+                    }
+                    ColBand2::MidEven | ColBand2::MidUsed => {
+                        let mut cols1 = ck.cols;
+                        cols1[ci] = ColBand2::Top(0);
+                        let nk = canon_key(self.w, self.h_lo, self.t, &BandKey2 {
+                            mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                            shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                        });
+                        enqueue(&nk, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                        reps.push((c, RawReply4::MidEvenStep(nk)));
+                    }
+                    ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                        let mut cols1 = ck.cols;
+                        cols1[ci] = ColBand2::Top(0);
+                        let st = AfterOppKey {
+                            mine_lo: ck.mine_lo, opp_lo: ck.opp_lo, mine_top: ck.mine_top, opp_top: ck.opp_top,
+                            shifted: ck.shifted, loose: ck.loose, cols: cols1,
+                        };
+                        let rep = pick_raw(&st, &id_of);
+                        match &rep {
+                            RawReply4::PlayLow(_, k) | RawReply4::PlayTop(_, k) | RawReply4::PlayMidLoose(_, k) | RawReply4::PlayMidEven(_, k) => {
+                                enqueue(k, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                            }
+                            RawReply4::PlayMidOdd(_, ks, ke) => {
+                                enqueue(ks, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                                enqueue(ke, &mut id_of, &mut order, &mut leaves, &mut raw_replies, &mut q);
+                            }
+                            _ => {}
+                        }
+                        reps.push((c, rep));
+                    }
+                    ColBand2::Low(_) => unreachable!(),
+                }
+            }
+            raw_replies[idx] = reps;
+        }
+
+        let mut out = Vec::with_capacity(order.len());
+        for (idx, k) in order.into_iter().enumerate() {
+            let replies = raw_replies[idx]
+                .iter()
+                .map(|(c, rr)| {
+                    let r = match rr {
+                        RawReply4::WinLow(d) => BandReply2Out::WinLow(*d),
+                        RawReply4::WinTop(d) => BandReply2Out::WinTop(*d),
+                        RawReply4::WinMidLoose(d) => BandReply2Out::WinMidLoose(*d),
+                        RawReply4::WinMidEven(d) => BandReply2Out::WinMidEven(*d),
+                        RawReply4::WinMidOdd(d) => BandReply2Out::WinMidOdd(*d),
+                        RawReply4::WinPSure => BandReply2Out::WinPSure,
+                        RawReply4::PlayLow(d, nk) => BandReply2Out::PlayLow(*d, id_of[nk]),
+                        RawReply4::PlayTop(d, nk) => BandReply2Out::PlayTop(*d, id_of[nk]),
+                        RawReply4::PlayMidLoose(d, nk) => BandReply2Out::PlayMidLoose(*d, id_of[nk]),
+                        RawReply4::PlayMidEven(d, nk) => BandReply2Out::PlayMidEven(*d, id_of[nk]),
+                        RawReply4::PlayMidOdd(d, ks, ke) => BandReply2Out::PlayMidOdd(*d, id_of[ks], id_of[ke]),
+                        RawReply4::MidLooseStep(nk) => BandReply2Out::MidLooseStep(id_of[nk]),
+                        RawReply4::MidEvenStep(nk) => BandReply2Out::MidEvenStep(id_of[nk]),
+                        RawReply4::DrawEnd => BandReply2Out::DrawEnd,
+                    };
+                    (*c, r)
+                })
+                .collect();
+            out.push(BandState4Out {
+                mine_lo: k.mine_lo,
+                opp_lo: k.opp_lo,
+                mine_top: k.mine_top,
+                opp_top: k.opp_top,
+                shifted: k.shifted,
+                loose: k.loose,
+                cols: k.cols[..self.w as usize].to_vec(),
+                leaf: leaves[idx].clone(),
+                replies,
+            });
+        }
+        out
+    }
+}
+
+/// Bit-for-bit Rust mirror of `LeanC4PL/BandV4.lean`'s `checkBandFirst4` / `checkBandSecond4`.
+pub fn verify_lean_v4_table(
+    w: u32,
+    k: u32,
+    t: u32,
+    win: bool,
+    open_col: Option<u32>,
+    tbl: &[BandState4Out],
+) -> Result<(), String> {
+    let h_lo = k + 4;
+    let h_top = t + 3;
+    if tbl.is_empty() {
+        return Err("empty BandV4 table".into());
+    }
+    {
+        let st0 = &tbl[0];
+        let mut exp_cols = vec![ColBand2::Low(0); w as usize];
+        let exp_ml = if let Some(oc) = open_col {
+            if oc >= w { return Err(format!("open_col {} >= w {}", oc, w)); }
+            exp_cols[oc as usize] = ColBand2::Low(1);
+            1u128 << bit(h_lo, oc, 0)
+        } else { 0u128 };
+        if st0.mine_lo != exp_ml || st0.opp_lo != 0 || st0.mine_top != 0 || st0.opp_top != 0
+            || st0.shifted != 0 || st0.loose != 0 || st0.cols != exp_cols
+        {
+            return Err("root state 0 does not match initial board".into());
+        }
+    }
+    let mirror_col_mask = |mask: u16| -> u16 {
+        let mut acc = 0u16;
+        for c in 0..w {
+            if ((mask >> c) & 1) != 0 { acc |= 1u16 << (w - 1 - c); }
+        }
+        acc
+    };
+    let check_match = |j: usize, mine_lo: u128, opp_lo: u128, mine_top: u128, opp_top: u128,
+                       shifted: u16, loose: u16, cols: &[ColBand2]| -> bool {
+        let Some(st) = tbl.get(j) else { return false; };
+        if st.mine_lo == mine_lo && st.opp_lo == opp_lo && st.mine_top == mine_top && st.opp_top == opp_top
+            && st.shifted == shifted && st.loose == loose && st.cols.as_slice() == cols
+        {
+            return true;
+        }
+        let rev_cols: Vec<ColBand2> = cols.iter().rev().copied().collect();
+        st.mine_lo == mirror_bits(w, h_lo, mine_lo)
+            && st.opp_lo == mirror_bits(w, h_lo, opp_lo)
+            && st.mine_top == mirror_bits(w, h_top, mine_top)
+            && st.opp_top == mirror_bits(w, h_top, opp_top)
+            && st.shifted == mirror_col_mask(shifted)
+            && st.loose == mirror_col_mask(loose)
+            && st.cols == rev_cols
+    };
+    let p_sure_v4 = |mine_lo: u128, opp_lo: u128, mine_top: u128, shifted: u16, loose: u16, cols: &[ColBand2]|
+        -> (u128, u128, u16, u16)
+    {
+        let mut key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top: 0, shifted, loose, cols: [ColBand2::Top(0); MAX_BAND_W] };
+        key.cols[..w as usize].copy_from_slice(&cols[..w as usize]);
+        p_sure_basic_raw(w, h_lo, k, t, &key)
+    };
+    let check_reply_after = |mine_lo: u128, opp_lo: u128, mine_top: u128, opp_top: u128,
+                             shifted: u16, loose: u16, cols: &[ColBand2], rep: BandReply2Out| -> bool {
+        let mut all_loose = loose;
+        for c in 0..w {
+            if cols[c as usize] == ColBand2::MidLoose { all_loose |= 1u16 << c; }
+        }
+        let (plo, ptop, ev, od) = p_sure_v4(mine_lo, opp_lo, mine_top, shifted, loose, cols);
+        match rep {
+            BandReply2Out::WinPSure => four(h_lo, plo) || four(h_top, ptop),
+            BandReply2Out::WinLow(d) => matches!(cols.get(d as usize).copied(), Some(ColBand2::Low(r)) if (r as u32) < k && four(h_lo, plo | (1u128 << bit(h_lo, d, r as u32)))),
+            BandReply2Out::WinTop(d) => matches!(cols.get(d as usize).copied(), Some(ColBand2::Top(tt)) if (tt as u32) < t && four(h_top, ptop | (1u128 << bit(h_top, d, 3 + tt as u32)))),
+            BandReply2Out::WinMidLoose(d) => matches!(cols.get(d as usize).copied(), Some(ColBand2::MidLoose) if four(h_lo, plo | (1u128 << bit(h_lo, d, k)))),
+            BandReply2Out::WinMidEven(d) => matches!(cols.get(d as usize).copied(), Some(ColBand2::MidEven) if hit(1, (ev | (1u16 << d)) as u128)),
+            BandReply2Out::WinMidOdd(d) => matches!(cols.get(d as usize).copied(), Some(ColBand2::MidOdd) if hit(1, (od | (1u16 << d)) as u128)),
+            BandReply2Out::PlayLow(d, j) => match cols.get(d as usize).copied() {
+                Some(ColBand2::Low(r)) if (r as u32) < k => {
+                    let ml = mine_lo | (1u128 << bit(h_lo, d, r as u32));
+                    let mut c2 = cols.to_vec();
+                    c2[d as usize] = if (r as u32) + 1 < k { ColBand2::Low(r + 1) } else { ColBand2::MidEven };
+                    check_match(j, ml, opp_lo, mine_top, opp_top, shifted, all_loose, &c2)
+                }
+                _ => false,
+            },
+            BandReply2Out::PlayTop(d, j) => match cols.get(d as usize).copied() {
+                Some(ColBand2::Top(tt)) if (tt as u32) < t => {
+                    let mt = mine_top | (1u128 << bit(h_top, d, 3 + tt as u32));
+                    let mut c2 = cols.to_vec();
+                    c2[d as usize] = ColBand2::Top(tt + 1);
+                    check_match(j, mine_lo, opp_lo, mt, opp_top, shifted, all_loose, &c2)
+                }
+                _ => false,
+            },
+            BandReply2Out::PlayMidLoose(d, j) => match cols.get(d as usize).copied() {
+                Some(ColBand2::MidLoose) => {
+                    let mut c2 = cols.to_vec();
+                    c2[d as usize] = ColBand2::MidOdd;
+                    check_match(j, mine_lo, opp_lo, mine_top, opp_top, shifted, all_loose & !(1u16 << d), &c2)
+                }
+                _ => false,
+            },
+            BandReply2Out::PlayMidEven(d, j) => match cols.get(d as usize).copied() {
+                Some(ColBand2::MidEven) => {
+                    let mut c2 = cols.to_vec();
+                    c2[d as usize] = ColBand2::MidEvenShifted;
+                    check_match(j, mine_lo, opp_lo, mine_top, opp_top, shifted | (1u16 << d), all_loose, &c2)
+                }
+                _ => false,
+            },
+            BandReply2Out::PlayMidOdd(d, js, je) => match cols.get(d as usize).copied() {
+                Some(ColBand2::MidOdd | ColBand2::MidEvenShifted) => {
+                    let sh2 = shifted | (1u16 << d);
+                    let mut cs = cols.to_vec(); cs[d as usize] = ColBand2::MidUsed;
+                    let mut ce = cols.to_vec(); ce[d as usize] = ColBand2::Top(0);
+                    check_match(js, mine_lo, opp_lo, mine_top, opp_top, sh2, all_loose, &cs)
+                        && check_match(je, mine_lo, opp_lo, mine_top, opp_top, sh2, all_loose, &ce)
+                }
+                _ => false,
+            },
+            BandReply2Out::DrawEnd => !win && cols.iter().all(|&cb| cb == ColBand2::Top(t as u8)),
+            _ => false,
+        }
+    };
+    let col_range_bits = |h: u32, c: u32, start: u32, hi: u32| -> u128 {
+        let mut m = 0u128;
+        for rr in start..hi { m |= 1u128 << bit(h, c, rr); }
+        m
+    };
+    let verify_aftereven = |idx: usize, st: &BandState4Out, pairs: &[(u32, u32)], stops: &[(u32, u32)], ae_lines: &[(u32, u32)]| -> Result<(), String> {
+        if (t & 1) != 0 { return Err(format!("state {}: aftereven odd T={}", idx, t)); }
+        let is_odd = |c: u32, cb: ColBand2| match cb {
+            ColBand2::Low(r) => (r as u32) < k && ((k - r as u32) & 1) == 1,
+            ColBand2::MidOdd | ColBand2::MidEvenShifted => ((st.loose >> c) & 1) == 0,
+            ColBand2::Top(tt) => (tt as u32) < t && ((t - tt as u32) & 1) == 1,
+            _ => false,
+        };
+        let is_even = |cb: ColBand2| match cb {
+            ColBand2::Low(r) => (r as u32) < k && ((k - r as u32) & 1) == 0,
+            ColBand2::MidLoose | ColBand2::MidEven | ColBand2::MidUsed => true,
+            ColBand2::Top(tt) => (tt as u32) <= t && ((t - tt as u32) & 1) == 0,
+            _ => false,
+        };
+        let mut pmask = 0u16;
+        for &(a, b) in pairs {
+            if a >= w || b >= w || a == b || ((pmask >> a) & 1) != 0 || ((pmask >> b) & 1) != 0
+                || !is_odd(a, st.cols[a as usize]) || !is_odd(b, st.cols[b as usize])
+            {
+                return Err(format!("state {}: aftereven bad pair ({},{})", idx, a, b));
+            }
+            pmask |= (1u16 << a) | (1u16 << b);
+        }
+        let (p_sure_lo, p_sure_top, p_even_cols, p_odd_cols) =
+            p_sure_v4(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols);
+        let mut smask = 0u16;
+        for &(c, sr) in stops {
+            if c >= w || ((smask >> c) & 1) != 0 || sr >= k {
+                return Err(format!("state {}: aftereven bad stop ({},{})", idx, c, sr));
+            }
+            let ColBand2::Low(r) = st.cols[c as usize] else {
+                return Err(format!("state {}: aftereven stop on non-Low col {}", idx, c));
+            };
+            let ru = r as u32;
+            let par_ok = if ((pmask >> c) & 1) != 0 {
+                ((k - ru) & 1) == 1 && ru + 1 < sr && ((sr - ru) & 1) == 0
+            } else {
+                ru < sr && ((sr - ru) & 1) == 1
+            };
+            if !par_ok || !four(h_lo, p_sure_lo | (1u128 << bit(h_lo, c, sr))) {
+                return Err(format!("state {}: aftereven invalid stop ({},{}) ru={}", idx, c, sr, ru));
+            }
+            smask |= 1u16 << c;
+        }
+        for c in 0..w {
+            if ((pmask >> c) & 1) == 0 && ((smask >> c) & 1) == 0 && !is_even(st.cols[c as usize]) {
+                return Err(format!("state {}: aftereven unpaired unstopped odd col {}", idx, c));
+            }
+        }
+        let lookup_stop = |c: u32| stops.iter().find(|&&(cc, _)| cc == c).map(|&(_, sr)| sr);
+        let mut def_ce_lo = 0u128;
+        let mut opp_lo_fill = 0u128;
+        let mut opp_top_fill = 0u128;
+        let mut sh_fill = 0u16;
+        let mut lo_fill = 0u16;
+        let mut plo_add = 0u128;
+        let mut ptop_add = 0u128;
+        let mut od_add = 0u16;
+        for c in 0..w {
+            let cb = st.cols[c as usize];
+            if matches!(cb, ColBand2::MidOdd | ColBand2::MidEvenShifted) { sh_fill |= 1u16 << c; }
+            if matches!(cb, ColBand2::MidLoose) || matches!(cb, ColBand2::Low(r) if (r as u32) + 1 == k) { lo_fill |= 1u16 << c; }
+            if let ColBand2::Low(r) = cb {
+                let ru = r as u32;
+                if let Some(sr) = lookup_stop(c) {
+                    if ((pmask >> c) & 1) != 0 {
+                        opp_lo_fill |= 1u128 << bit(h_lo, c, ru);
+                        let mut rr = ru + 1; while rr <= sr - 1 { opp_lo_fill |= 1u128 << bit(h_lo, c, rr); rr += 2; }
+                        let mut rr = ru + 2; while rr <= sr { def_ce_lo |= 1u128 << bit(h_lo, c, rr); rr += 2; }
+                    } else {
+                        let mut rr = ru; while rr <= sr - 1 { opp_lo_fill |= 1u128 << bit(h_lo, c, rr); rr += 2; }
+                        let mut rr = ru + 1; while rr <= sr { def_ce_lo |= 1u128 << bit(h_lo, c, rr); rr += 2; }
+                    }
+                } else if ((k - ru) & 1) == 0 {
+                    let mut rr = ru; while rr < k { opp_lo_fill |= 1u128 << bit(h_lo, c, rr); rr += 2; }
+                    let mut rr = ru + 1; while rr < k { def_ce_lo |= 1u128 << bit(h_lo, c, rr); rr += 2; }
+                } else {
+                    opp_lo_fill |= 1u128 << bit(h_lo, c, ru);
+                    if ru + 1 < k {
+                        let mut rr = ru + 1; while rr < k { opp_lo_fill |= 1u128 << bit(h_lo, c, rr); rr += 2; }
+                        let mut rr = ru + 2; while rr < k { def_ce_lo |= 1u128 << bit(h_lo, c, rr); rr += 2; }
+                    }
+                }
+            }
+            if ((smask >> c) & 1) == 0 {
+                match cb {
+                    ColBand2::Top(tt) => {
+                        let ttu = tt as u32;
+                        if ((t - ttu) & 1) == 0 {
+                            let mut tr = ttu; while tr < t { opp_top_fill |= 1u128 << bit(h_top, c, 3 + tr); tr += 2; }
+                        } else {
+                            opp_top_fill |= 1u128 << bit(h_top, c, 3 + ttu);
+                            let mut tr = ttu + 1; while tr < t { opp_top_fill |= 1u128 << bit(h_top, c, 3 + tr); tr += 2; }
+                        }
+                    }
+                    _ => {
+                        let mut tr = 0u32; while tr < t { opp_top_fill |= 1u128 << bit(h_top, c, 3 + tr); tr += 2; }
+                    }
+                }
+            }
+            match cb {
+                ColBand2::Low(_) | ColBand2::MidLoose => {
+                    plo_add |= (1u128 << bit(h_lo, c, k + 1)) | (1u128 << bit(h_lo, c, k + 3));
+                    ptop_add |= (1u128 << bit(h_top, c, 0)) | (1u128 << bit(h_top, c, 2));
+                    let mut tr = 1u32; while tr < t { ptop_add |= 1u128 << bit(h_top, c, 3 + tr); tr += 2; }
+                    od_add |= 1u16 << c;
+                }
+                ColBand2::MidEven => {
+                    if ((st.mine_lo >> bit(h_lo, c, k - 1)) & 1) != 0 && ((st.shifted >> c) & 1) == 0 {
+                        plo_add |= (1u128 << bit(h_lo, c, k + 1)) | (1u128 << bit(h_lo, c, k + 3));
+                        ptop_add |= (1u128 << bit(h_top, c, 0)) | (1u128 << bit(h_top, c, 2));
+                        od_add |= 1u16 << c;
+                    } else {
+                        ptop_add |= 1u128 << bit(h_top, c, 2);
+                    }
+                    let mut tr = 1u32; while tr < t { ptop_add |= 1u128 << bit(h_top, c, 3 + tr); tr += 2; }
+                }
+                ColBand2::MidUsed => {
+                    ptop_add |= 1u128 << bit(h_top, c, 2);
+                    let mut tr = 1u32; while tr < t { ptop_add |= 1u128 << bit(h_top, c, 3 + tr); tr += 2; }
+                }
+                ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                    let mut tr = 1u32; while tr < t { ptop_add |= 1u128 << bit(h_top, c, 3 + tr); tr += 2; }
+                }
+                ColBand2::Top(tt) => {
+                    let ttu = tt as u32;
+                    let mut tr = if ((t - ttu) & 1) == 0 { ttu + 1 } else { ttu + 2 };
+                    while tr < t { ptop_add |= 1u128 << bit(h_top, c, 3 + tr); tr += 2; }
+                }
+            }
+        }
+        let mine_lo_all = st.mine_lo | def_ce_lo;
+        let opp_lo_all = st.opp_lo | opp_lo_fill;
+        let opp_top_all = st.opp_top | opp_top_fill;
+        let shifted_all = st.shifted | sh_fill;
+        let loose_all = (st.loose | lo_fill) & !smask;
+        let ours = p_sure_lo | def_ce_lo;
+        if win && smask == 0 {
+            let plo_win = ours | plo_add;
+            let ptop_win = p_sure_top | ptop_add;
+            let od_win = p_odd_cols | od_add;
+            if !(four(h_lo, plo_win) || four(h_top, ptop_win) || hit(1, p_even_cols as u128) || hit(1, od_win as u128)) {
+                return Err(format!("state {}: aftereven win=true smask=0 base_win failed", idx));
+            }
+        }
+        let odd_lo_bit = |c: u32| match st.cols[c as usize] {
+            ColBand2::Low(r) if (r as u32) < k && ((k - r as u32) & 1) == 1 => Some(bit(h_lo, c, r as u32)),
+            _ => None,
+        };
+        let odd_top_bit = |c: u32| match st.cols[c as usize] {
+            ColBand2::MidOdd | ColBand2::MidEvenShifted => Some(bit(h_top, c, 2)),
+            ColBand2::Top(tt) if (tt as u32) < t && ((t - tt as u32) & 1) == 1 => Some(bit(h_top, c, 3 + tt as u32)),
+            _ => None,
+        };
+        let ae_killed = |d: u32, is_top: bool| -> u128 {
+            let mut acc = 0u128;
+            for &(sb, dl) in ae_lines {
+                if !((dl == 1 || dl == k + 4 || dl == k + 5 || dl == k + 6) && ((lines_in(dl, ours) >> sb) & 1) != 0) {
+                    continue;
+                }
+                let mut cur: Option<u128> = None;
+                for j in 0..4u32 {
+                    let bi = sb + j * dl;
+                    if ((def_ce_lo >> bi) & 1) != 0 {
+                        let c = bi / (h_lo + 1);
+                        let r = bi % (h_lo + 1);
+                        let here = if is_top {
+                            lines_at(d, col_range_bits(h_top, c, 0, h_top))
+                        } else {
+                            lines_at(d, col_range_bits(h_lo, c, r + 1, h_lo))
+                        };
+                        cur = Some(match cur { None => here, Some(m) => m & here });
+                    }
+                }
+                if let Some(m) = cur { acc |= m; }
+            }
+            acc
+        };
+        let stopped_k1 = col_row_k1_lo(w, h_lo, k, smask);
+        let rm = row_mask_lo(w, h_lo, k) & !stopped_k1;
+        let mp = mine_lo_all & rm;
+        let mq = opp_lo_all & rm;
+        let sh_lo = col_row_k1_lo(w, h_lo, k, shifted_all);
+        let lo_lo = col_row_k1_lo(w, h_lo, k, loose_all);
+        let ms = mp & sh_lo;
+        let ml = mq & lo_lo;
+        let mq_nl = mq ^ ml;
+        let mq_sh = mq_nl & sh_lo;
+        let loose_k = ml << 1;
+        let highs = (mp << 1) | (mp << 3) | (ms << 2) | (ms << 4) | loose_k | (ml << 3) | (mq_nl << 2) | (mq_nl << 4) | (mq_sh << 3);
+        let v_lo = (opp_lo_all & ((opp_lo_all << 1) | rows_mask(h_lo, 1, w))) | loose_k;
+        let n_lo = opp_lo_all | highs;
+        if hit(1, opp_lo_all | loose_k) {
+            return Err(format!("state {}: aftereven quietLo3 vertical hit", idx));
+        }
+        for &d in &[h_lo + 1, h_lo + 2, h_lo] {
+            let lines = lines_in(d, n_lo) & lines_at(d, v_lo);
+            let mut killed = ae_killed(d, false);
+            for &(a, b) in pairs {
+                if let (Some(ba), Some(bb)) = (odd_lo_bit(a), odd_lo_bit(b)) {
+                    killed |= lines_at(d, 1u128 << ba) & lines_at(d, 1u128 << bb);
+                }
+            }
+            if (lines & killed) != lines {
+                return Err(format!("state {}: aftereven quietLo3Killed d={} failed", idx, d));
+            }
+        }
+        if opp_top_all != 0 {
+            let fp = project_row_k1(w, h_lo, k, t, mine_lo_all & !stopped_k1);
+            let fq = project_row_k1(w, h_lo, k, t, opp_lo_all & !stopped_k1);
+            let sh_top = project_shifted_top(w, t, shifted_all);
+            let lo_top = project_shifted_top(w, t, loose_all);
+            let fs = fp & sh_top;
+            let fl = fq & lo_top;
+            let fq_nl = fq ^ fl;
+            let fq_sh = fq_nl & sh_top;
+            let f_odd_top = fq_nl | fs;
+            let f_mid_even_q = fp | fs | fl | fq_sh;
+            let lows_top = (f_mid_even_q << 1) | f_odd_top | (f_odd_top << 2);
+            let v_top = opp_top_all & ((opp_top_all << 1) | (f_odd_top << 3));
+            let n_top = opp_top_all | lows_top;
+            if hit(1, opp_top_all | (f_odd_top << 2)) {
+                return Err(format!("state {}: aftereven quietTop3 vertical hit", idx));
+            }
+            for &d in &[h_top + 1, h_top + 2, h_top] {
+                let lines = lines_in(d, n_top) & lines_at(d, v_top);
+                let mut killed = ae_killed(d, true);
+                for &(a, b) in pairs {
+                    if let (Some(ba), Some(bb)) = (odd_top_bit(a), odd_top_bit(b)) {
+                        killed |= lines_at(d, 1u128 << ba) & lines_at(d, 1u128 << bb);
+                    }
+                }
+                if (lines & killed) != lines {
+                    return Err(format!("state {}: aftereven quietTop3Killed d={} failed", idx, d));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for (idx, st) in tbl.iter().enumerate() {
+        if st.cols.len() != w as usize {
+            return Err(format!("state {}: cols.len {} != w {}", idx, st.cols.len(), w));
+        }
+        if !quiet_lo2_exact(w, h_lo, k, st.mine_lo, st.opp_lo, st.shifted, st.loose) {
+            return Err(format!("state {}: quietLo2 failed", idx));
+        }
+        if !quiet_top2_exact(w, h_lo, k, t, st.mine_lo, st.opp_lo, st.opp_top, st.shifted, st.loose) {
+            return Err(format!("state {}: quietTop2 failed", idx));
+        }
+        match &st.leaf {
+            BandLeaf4Out::PSureWin => {
+                let (plo, ptop, _, _) = p_sure_v4(st.mine_lo, st.opp_lo, st.mine_top, st.shifted, st.loose, &st.cols);
+                if !(four(h_lo, plo) || four(h_top, ptop)) {
+                    return Err(format!("state {}: pSureWin failed", idx));
+                }
+            }
+            BandLeaf4Out::TopQuietAll => {
+                if win { return Err(format!("state {}: topQuietAll not allowed for win=true", idx)); }
+                let mut top_fill = 0u128;
+                for c in 0..w {
+                    match st.cols[c as usize] {
+                        ColBand2::MidEven | ColBand2::MidEvenShifted | ColBand2::MidOdd | ColBand2::MidUsed => {
+                            for r in 0..t { top_fill |= 1u128 << bit(h_top, c, 3 + r); }
+                        }
+                        ColBand2::Top(tt) if (tt as u32) <= t => {
+                            for r in (tt as u32)..t { top_fill |= 1u128 << bit(h_top, c, 3 + r); }
+                        }
+                        _ => return Err(format!("state {}: topQuietAll bad col {}", idx, c)),
+                    }
+                }
+                let shifted_all = (1u16 << w) - 1;
+                if !quiet_lo2(w, h_lo, k, st.mine_lo, st.opp_lo, shifted_all, st.loose)
+                    || !quiet_top2(w, h_lo, k, t, st.mine_lo, st.opp_lo, st.opp_top | top_fill, shifted_all)
+                {
+                    return Err(format!("state {}: topQuietAll quiet check failed", idx));
+                }
+            }
+            BandLeaf4Out::BaseInverse(pairs) => {
+                if win { return Err(format!("state {}: baseInverse not allowed for win=true", idx)); }
+                verify_aftereven(idx, st, pairs, &[], &[])?;
+            }
+            BandLeaf4Out::Aftereven { pairs, stops, ae_lines } => {
+                verify_aftereven(idx, st, pairs, stops, ae_lines)?;
+            }
+            BandLeaf4Out::ClaimOdd(cs) => {
+                if *cs >= w {
+                    return Err(format!("state {}: claimOdd cs {} >= w {}", idx, cs, w));
+                }
+                let mut key = BandKey2 {
+                    mine_lo: st.mine_lo, opp_lo: st.opp_lo, mine_top: st.mine_top, opp_top: st.opp_top,
+                    shifted: st.shifted, loose: st.loose, cols: [ColBand2::Top(0); MAX_BAND_W],
+                };
+                key.cols[..w as usize].copy_from_slice(&st.cols[..w as usize]);
+                if band_claim_odd_plan(w, h_lo, k, t, &key, win, None) != Some(*cs as u8) {
+                    return Err(format!("state {}: claimOdd({}) verification failed", idx, cs));
+                }
+            }
+            BandLeaf4Out::Branch => {
+                if win && !st.cols.iter().any(|&cb| cb != ColBand2::Top(t as u8)) {
+                    return Err(format!("state {}: win=true with no playable col", idx));
+                }
+                for c in 0..w {
+                    let lookup = || st.replies.iter().find(|&&(cc, _)| cc == c).map(|&(_, r)| r);
+                    match st.cols[c as usize] {
+                        ColBand2::Top(tt) if (tt as u32) < t => {
+                            let rep = lookup().ok_or_else(|| format!("state {} col {}: missing reply", idx, c))?;
+                            let ot = st.opp_top | (1u128 << bit(h_top, c, 3 + tt as u32));
+                            if !quiet_top2_exact(w, h_lo, k, t, st.mine_lo, st.opp_lo, ot, st.shifted, st.loose) {
+                                return Err(format!("state {} col {}: Top quietTop2 failed", idx, c));
+                            }
+                            let mut c1 = st.cols.clone(); c1[c as usize] = ColBand2::Top(tt + 1);
+                            if !check_reply_after(st.mine_lo, st.opp_lo, st.mine_top, ot, st.shifted, st.loose, &c1, rep) {
+                                return Err(format!("state {} col {}: Top reply {:?} failed", idx, c, rep));
+                            }
+                        }
+                        ColBand2::Top(tt) => if (tt as u32) != t { return Err(format!("state {} col {}: Top({}) > T={}", idx, c, tt, t)); },
+                        ColBand2::Low(r) if (r as u32) + 1 < k => {
+                            let rep = lookup().ok_or_else(|| format!("state {} col {}: missing Low reply", idx, c))?;
+                            let ol = st.opp_lo | (1u128 << bit(h_lo, c, r as u32));
+                            if !quiet_lo2_exact(w, h_lo, k, st.mine_lo, ol, st.shifted, st.loose)
+                                || !quiet_top2_exact(w, h_lo, k, t, st.mine_lo, ol, st.opp_top, st.shifted, st.loose)
+                            {
+                                return Err(format!("state {} col {}: Low quiet failed", idx, c));
+                            }
+                            let mut c1 = st.cols.clone(); c1[c as usize] = ColBand2::Low(r + 1);
+                            if !check_reply_after(st.mine_lo, ol, st.mine_top, st.opp_top, st.shifted, st.loose, &c1, rep) {
+                                return Err(format!("state {} col {}: Low reply {:?} failed", idx, c, rep));
+                            }
+                        }
+                        ColBand2::Low(r) if (r as u32) + 1 == k => {
+                            let rep = lookup().ok_or_else(|| format!("state {} col {}: missing Low(K-1) reply", idx, c))?;
+                            let ol = st.opp_lo | (1u128 << bit(h_lo, c, r as u32));
+                            if !quiet_lo2_exact(w, h_lo, k, st.mine_lo, ol, st.shifted, st.loose)
+                                || !quiet_top2_exact(w, h_lo, k, t, st.mine_lo, ol, st.opp_top, st.shifted, st.loose)
+                            {
+                                return Err(format!("state {} col {}: Low(K-1) quiet failed", idx, c));
+                            }
+                            match rep {
+                                BandReply2Out::EnterMidOdd(j) => {
+                                    let mut c1 = st.cols.clone(); c1[c as usize] = ColBand2::MidOdd;
+                                    if !check_match(j, st.mine_lo, ol, st.mine_top, st.opp_top, st.shifted, st.loose, &c1) {
+                                        return Err(format!("state {} col {}: EnterMidOdd({}) mismatch", idx, c, j));
+                                    }
+                                }
+                                other => {
+                                    let mut c1 = st.cols.clone(); c1[c as usize] = ColBand2::MidLoose;
+                                    if !check_reply_after(st.mine_lo, ol, st.mine_top, st.opp_top, st.shifted, st.loose, &c1, other) {
+                                        return Err(format!("state {} col {}: Low(K-1) reply {:?} failed", idx, c, other));
+                                    }
+                                }
+                            }
+                        }
+                        ColBand2::Low(r) => return Err(format!("state {} col {}: Low({}) >= K={}", idx, c, r, k)),
+                        ColBand2::MidLoose => match lookup() {
+                            Some(BandReply2Out::MidLooseStep(j)) => {
+                                let mut c1 = st.cols.clone(); c1[c as usize] = ColBand2::MidUsed;
+                                if !check_match(j, st.mine_lo, st.opp_lo, st.mine_top, st.opp_top, st.shifted, st.loose, &c1) {
+                                    return Err(format!("state {} col {}: MidLooseStep({}) mismatch", idx, c, j));
+                                }
+                            }
+                            other => return Err(format!("state {} col {}: MidLoose bad reply {:?}", idx, c, other)),
+                        },
+                        ColBand2::MidEven | ColBand2::MidUsed => match lookup() {
+                            Some(BandReply2Out::MidEvenStep(j)) => {
+                                let mut c1 = st.cols.clone(); c1[c as usize] = ColBand2::Top(0);
+                                if !check_match(j, st.mine_lo, st.opp_lo, st.mine_top, st.opp_top, st.shifted, st.loose, &c1) {
+                                    return Err(format!("state {} col {}: MidEvenStep({}) mismatch", idx, c, j));
+                                }
+                            }
+                            other => return Err(format!("state {} col {}: MidEven/Used bad reply {:?}", idx, c, other)),
+                        },
+                        ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                            let rep = lookup().ok_or_else(|| format!("state {} col {}: missing MidOdd reply", idx, c))?;
+                            let mut c1 = st.cols.clone(); c1[c as usize] = ColBand2::Top(0);
+                            if !check_reply_after(st.mine_lo, st.opp_lo, st.mine_top, st.opp_top, st.shifted, st.loose, &c1, rep) {
+                                return Err(format!("state {} col {}: MidOdd reply {:?} failed", idx, c, rep));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Emit a sharded parallel Lean 4 `BandV4` proof (`Def0..S-1.lean`, `Tree.lean`, `Chk0..S-1.lean`, `<Stem>Cert.lean`).
+pub fn emit_band_v4_sharded(
+    exports_dir: &std::path::Path,
+    stem: &str,
+    thm_name: &str,
+    w: u32,
+    k: u32,
+    t: u32,
+    win: bool,
+    open_col: Option<u32>,
+    shard_bits: u32,
+    max_sub_d: u32,
+    tbl: &[BandState4Out],
+) {
+    use std::fmt::Write as _;
+    let fmt_col = |cb: ColBand2| match cb {
+        ColBand2::Low(r) => format!(".low {}", r),
+        ColBand2::MidLoose => ".midLoose".to_string(),
+        ColBand2::MidEven => ".midEven".to_string(),
+        ColBand2::MidEvenShifted => ".midEvenShifted".to_string(),
+        ColBand2::MidOdd => ".midOdd".to_string(),
+        ColBand2::MidUsed => ".midUsed".to_string(),
+        ColBand2::Top(tt) => format!(".top {}", tt),
+    };
+    let fmt_rep = |r: BandReply2Out| match r {
+        BandReply2Out::WinLow(d) => format!(".winLow {}", d),
+        BandReply2Out::WinTop(d) => format!(".winTop {}", d),
+        BandReply2Out::WinMidLoose(d) => format!(".winMidLoose {}", d),
+        BandReply2Out::WinMidEven(d) => format!(".winMidEven {}", d),
+        BandReply2Out::WinMidOdd(d) => format!(".winMidOdd {}", d),
+        BandReply2Out::WinPSure => ".winPSure".to_string(),
+        BandReply2Out::PlayLow(d, j) => format!(".playLow {} {}", d, j),
+        BandReply2Out::PlayTop(d, j) => format!(".playTop {} {}", d, j),
+        BandReply2Out::PlayMidLoose(d, j) => format!(".playMidLoose {} {}", d, j),
+        BandReply2Out::PlayMidEven(d, j) => format!(".playMidEven {} {}", d, j),
+        BandReply2Out::PlayMidOdd(d, js, je) => format!(".playMidOdd {} {} {}", d, js, je),
+        BandReply2Out::EnterMidOdd(j) => format!(".enterMidOdd {}", j),
+        BandReply2Out::MidLooseStep(j) => format!(".midLooseStep {}", j),
+        BandReply2Out::MidEvenStep(j) => format!(".midEvenStep {}", j),
+        BandReply2Out::DrawEnd => ".drawEnd".to_string(),
+    };
+    let fmt_pairs = |xs: &[(u32, u32)]| -> String {
+        let ps: Vec<String> = xs.iter().map(|&(a, b)| format!("({}, {})", a, b)).collect();
+        format!("[{}]", ps.join(", "))
+    };
+    let fmt_leaf = |lf: &BandLeaf4Out| match lf {
+        BandLeaf4Out::Branch => ".branch".to_string(),
+        BandLeaf4Out::PSureWin => ".pSureWin".to_string(),
+        BandLeaf4Out::TopQuietAll => ".topQuietAll".to_string(),
+        BandLeaf4Out::BaseInverse(pairs) => format!(".baseInverse {}", fmt_pairs(pairs)),
+        BandLeaf4Out::Aftereven { pairs, stops, ae_lines } => {
+            format!(".aftereven {} {} {}", fmt_pairs(pairs), fmt_pairs(stops), fmt_pairs(ae_lines))
+        }
+        BandLeaf4Out::ClaimOdd(cs) => format!(".claimOdd {}", cs),
+    };
+    let fmt_state = |st: &BandState4Out| {
+        let cs: Vec<String> = st.cols.iter().map(|&c| fmt_col(c)).collect();
+        let rs: Vec<String> = st.replies.iter().map(|&(c, r)| format!("({}, {})", c, fmt_rep(r))).collect();
+        format!(
+            "⟨{}, {}, {}, {}, {}, {}, #[{}], {}, [{}]⟩",
+            st.mine_lo, st.opp_lo, st.mine_top, st.opp_top, st.shifted, st.loose,
+            cs.join(", "), fmt_leaf(&st.leaf), rs.join(", ")
+        )
+    };
+    fn emit_sub(tbl: &[BandState4Out], lo: usize, d: u32, fmt_state: &dyn Fn(&BandState4Out) -> String) -> String {
+        if lo >= tbl.len() { return ".empty".to_string(); }
+        if d == 0 { return format!("(.leaf {})", fmt_state(&tbl[lo])); }
+        let mid = lo + (1usize << (d - 1));
+        format!("(.node {} {})", emit_sub(tbl, lo, d - 1, fmt_state), emit_sub(tbl, mid, d - 1, fmt_state))
+    }
+    fn build_tree_expr(names: &[Option<String>], lo: usize, d: u32) -> String {
+        if d == 0 { return names[lo].clone().unwrap_or_else(|| ".empty".to_string()); }
+        let half = 1usize << (d - 1);
+        let l = build_tree_expr(names, lo, d - 1);
+        let r = build_tree_expr(names, lo + half, d - 1);
+        if l == ".empty" && r == ".empty" { ".empty".to_string() } else { format!("(.node {} {})", l, r) }
+    }
+    fn build_chk_expr(names: &[Option<String>], lo: usize, d: u32) -> String {
+        if d == 0 { return names[lo].clone().unwrap_or_else(|| "rfl".to_string()); }
+        let half = 1usize << (d - 1);
+        let l = build_chk_expr(names, lo, d - 1);
+        let r = build_chk_expr(names, lo + half, d - 1);
+        if l == "rfl" && r == "rfl" { "rfl".to_string() } else { format!("(checkBandTree4_node {} {})", l, r) }
+    }
+
+    let n = tbl.len();
+    let mut depth: u32 = shard_bits;
+    while (1usize << depth) < n.max(1) { depth += 1; }
+    let num_shards = 1usize << shard_bits;
+    let shard_d = depth - shard_bits;
+    let sub_d = shard_d.min(max_sub_d);
+    let chunks_per_shard_d = shard_d - sub_d;
+    let chunks_per_shard = 1usize << chunks_per_shard_d;
+    let chunk_stride = 1usize << sub_d;
+    let shard_stride = 1usize << shard_d;
+    let win_s = if win { "true" } else { "false" };
+
+    let sub_dir = exports_dir.join(stem);
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    for p in 0..num_shards {
+        let shard_lo = p * shard_stride;
+        let mut def_src = String::new();
+        writeln!(def_src, "import LeanC4PL.BandV4\n").unwrap();
+        writeln!(def_src, "namespace LeanC4PL.Exports.{}", stem).unwrap();
+        writeln!(def_src, "open Connect4 LeanC4PL LeanC4PL.Band LeanC4PL.BandV2 LeanC4PL.BandV3 LeanC4PL.BandV4\n").unwrap();
+
+        let mut chk_src = String::new();
+        writeln!(chk_src, "import LeanC4PL.Exports.{}.Tree\n", stem).unwrap();
+        writeln!(chk_src, "set_option maxRecDepth 200000\n").unwrap();
+        writeln!(chk_src, "namespace LeanC4PL.Exports.{}", stem).unwrap();
+        writeln!(chk_src, "open Connect4 LeanC4PL LeanC4PL.Band LeanC4PL.BandV2 LeanC4PL.BandV3 LeanC4PL.BandV4\n").unwrap();
+
+        let mut def_names: Vec<Option<String>> = Vec::with_capacity(chunks_per_shard);
+        let mut chk_names: Vec<Option<String>> = Vec::with_capacity(chunks_per_shard);
+        for c in 0..chunks_per_shard {
+            let lo = shard_lo + c * chunk_stride;
+            if lo >= n {
+                def_names.push(None);
+                chk_names.push(None);
+            } else {
+                let sname = format!("p{}_s{}", p, c);
+                let cname = format!("p{}_c{}", p, c);
+                writeln!(def_src, "def {} : BandTree4 := {}", sname, emit_sub(tbl, lo, sub_d, &fmt_state)).unwrap();
+                writeln!(
+                    chk_src,
+                    "private theorem {} : checkBandTree4 {} {} {} {} rootTable {} = true := Eq.refl true",
+                    cname, w, k, t, win_s, sname
+                ).unwrap();
+                def_names.push(Some(sname));
+                chk_names.push(Some(cname));
+            }
+        }
+        let part_expr = build_tree_expr(&def_names, 0, chunks_per_shard_d);
+        writeln!(def_src, "\ndef part_{} : BandTree4 := {}", p, part_expr).unwrap();
+        writeln!(def_src, "\nend LeanC4PL.Exports.{}", stem).unwrap();
+        std::fs::write(sub_dir.join(format!("Def{}.lean", p)), def_src).unwrap();
+
+        let part_chk_expr = build_chk_expr(&chk_names, 0, chunks_per_shard_d);
+        writeln!(
+            chk_src,
+            "\ntheorem chk_part_{} : checkBandTree4 {} {} {} {} rootTable part_{} = true :=\n  {}",
+            p, w, k, t, win_s, p, part_chk_expr
+        ).unwrap();
+        writeln!(chk_src, "\nend LeanC4PL.Exports.{}", stem).unwrap();
+        std::fs::write(sub_dir.join(format!("Chk{}.lean", p)), chk_src).unwrap();
+    }
+
+    let mut tree_src = String::new();
+    for p in 0..num_shards { writeln!(tree_src, "import LeanC4PL.Exports.{}.Def{}", stem, p).unwrap(); }
+    writeln!(tree_src, "\nnamespace LeanC4PL.Exports.{}", stem).unwrap();
+    writeln!(tree_src, "open Connect4 LeanC4PL LeanC4PL.Band LeanC4PL.BandV2 LeanC4PL.BandV3 LeanC4PL.BandV4\n").unwrap();
+    let part_names: Vec<Option<String>> = (0..num_shards).map(|p| Some(format!("part_{}", p))).collect();
+    writeln!(tree_src, "def rootTree : BandTree4 := {}", build_tree_expr(&part_names, 0, shard_bits)).unwrap();
+    writeln!(tree_src, "def rootTable : BandTable4 := {{ depth := {}, tree := rootTree }}", depth).unwrap();
+    writeln!(tree_src, "\nend LeanC4PL.Exports.{}", stem).unwrap();
+    std::fs::write(sub_dir.join("Tree.lean"), tree_src).unwrap();
+
+    let mut cert_src = String::new();
+    writeln!(cert_src, "import LeanC4PL.BandV4Sound").unwrap();
+    for p in 0..num_shards { writeln!(cert_src, "import LeanC4PL.Exports.{}.Chk{}", stem, p).unwrap(); }
+    writeln!(cert_src, "\nnamespace LeanC4PL.Exports.{}Cert", stem).unwrap();
+    writeln!(cert_src, "open Connect4 LeanC4PL LeanC4PL.Band LeanC4PL.BandV2 LeanC4PL.BandV3 LeanC4PL.BandV4 LeanC4PL.Exports.{}\n", stem).unwrap();
+    let chk_part_names: Vec<Option<String>> = (0..num_shards).map(|p| Some(format!("chk_part_{}", p))).collect();
+    writeln!(
+        cert_src,
+        "private theorem chk_root : checkBandTree4 {} {} {} {} rootTable rootTable.tree = true :=\n  {}",
+        w, k, t, win_s, build_chk_expr(&chk_part_names, 0, shard_bits)
+    ).unwrap();
+    if let Some(oc) = open_col {
+        writeln!(
+            cert_src,
+            "private theorem chk_init : checkStateMatch4 rootTable 0 (2 ^ bit ({} + 4) {} 0) 0 0 0 0 0 ((initCols2 {}).set {} (.low 1) (by decide)) = true := by rfl\n",
+            k, oc, w, oc
+        ).unwrap();
+        let (prop_s, lemma_s) = if win {
+            (format!("FirstWins {} ({} + 2 * m + {})", w, k, t), "band4_firstWins_all")
+        } else {
+            (format!("¬SecondWins {} ({} + 2 * m + {})", w, k, t), "band4_not_secondWins_all")
+        };
+        writeln!(
+            cert_src,
+            "theorem check_ok : checkBandFirst4 {} {} {} {} {} rootTable = true :=\n  checkBandFirst4_intro (by decide) chk_root chk_init\n",
+            w, k, t, win_s, oc
+        ).unwrap();
+        writeln!(
+            cert_src,
+            "theorem {} : ∀ m, 2 ≤ m → {} :=\n  {} (c := {}) (tbl := rootTable) (by decide) check_ok\n",
+            thm_name, prop_s, lemma_s, oc
+        ).unwrap();
+    } else {
+        writeln!(
+            cert_src,
+            "private theorem chk_init : checkStateMatch4 rootTable 0 0 0 0 0 0 0 (initCols2 {}) = true := by rfl\n",
+            w
+        ).unwrap();
+        let (prop_s, lemma_s) = if win {
+            (format!("SecondWins {} ({} + 2 * m + {})", w, k, t), "band4_secondWins_all")
+        } else {
+            (format!("¬FirstWins {} ({} + 2 * m + {})", w, k, t), "band4_not_firstWins_all")
+        };
+        writeln!(
+            cert_src,
+            "theorem check_ok : checkBandSecond4 {} {} {} {} rootTable = true :=\n  checkBandSecond4_intro chk_root chk_init\n",
+            w, k, t, win_s
+        ).unwrap();
+        writeln!(
+            cert_src,
+            "theorem {} : ∀ m, 2 ≤ m → {} :=\n  {} (tbl := rootTable) (by decide) check_ok\n",
+            thm_name, prop_s, lemma_s
+        ).unwrap();
+    }
+    writeln!(cert_src, "end LeanC4PL.Exports.{}Cert", stem).unwrap();
+    std::fs::write(exports_dir.join(format!("{}Cert.lean", stem)), cert_src).unwrap();
+    println!(
+        "Emitted sharded BandV4 proof {} ({} states, depth={}, {} shards, sub_d={}) -> {}/",
+        thm_name, n, depth, num_shards, sub_d, sub_dir.display()
+    );
+}
+
+fn summarize_and_emit_v4(
+    w: u32,
+    k: u32,
+    t: u32,
+    win: bool,
+    open_col: Option<u32>,
+    shard_bits: u32,
+    stem: &str,
+    thm_name: &str,
+    exports_dir: &str,
+    tt_and: &SharedBandTT,
+) {
+    let h_lo = k + 4;
+    let te = Instant::now();
+    let extractor = BandDfpnSolver::new(w, k, t, win, true, true, 0)
+        .with_bi(true)
+        .with_aftereven(true)
+        .with_claim_odd(true)
+        .with_lean_v2_mode();
+    let tbl = extractor.extract_lean_v4_table_with(open_col, |key| {
+        if let Some(v) = extractor.eval_and_terminal(key) {
+            v.1 == 0
+        } else {
+            let ck = canon_key(w, h_lo, t, key);
+            tt_and.get(&ck).1 == 0
+        }
+    });
+    verify_lean_v4_table(w, k, t, win, open_col, &tbl)
+        .unwrap_or_else(|e| panic!("BandV4 Rust self-check failed for {}: {}", stem, e));
+    let (mut n_ps, mut n_tqa, mut n_bi0, mut n_bip, mut n_ae, mut n_co, mut n_br) = (0usize, 0, 0, 0, 0, 0, 0);
+    for st in &tbl {
+        match &st.leaf {
+            BandLeaf4Out::PSureWin => n_ps += 1,
+            BandLeaf4Out::TopQuietAll => n_tqa += 1,
+            BandLeaf4Out::BaseInverse(ps) if ps.is_empty() => n_bi0 += 1,
+            BandLeaf4Out::BaseInverse(_) => n_bip += 1,
+            BandLeaf4Out::Aftereven { .. } => n_ae += 1,
+            BandLeaf4Out::ClaimOdd(_) => n_co += 1,
+            BandLeaf4Out::Branch => n_br += 1,
+        }
+    }
+    println!(
+        "[VERIFIED IN RUST BandV4] {} (win={}, open={:?}): {} states (branch={} pSure={} tqa={} tce={} bi={} ae={} co={}) extracted+verified in {:.2}s!",
+        stem, win, open_col, tbl.len(), n_br, n_ps, n_tqa, n_bi0, n_bip, n_ae, n_co, te.elapsed().as_secs_f64()
+    );
+    emit_band_v4_sharded(
+        std::path::Path::new(exports_dir), stem, thm_name, w, k, t, win, open_col, shard_bits, 4, &tbl,
+    );
+}
+
+/// Multi-threaded SharedBandTT First-player solver & `BandV4` (`+BandAftereven +BandClaimOdd`) exporter.
+pub fn run_band_first_export_v4(
+    w: u32,
+    k: u32,
+    t: u32,
+    open_col: u32,
+    max_total_nodes: u64,
+    num_threads: usize,
+    win: bool,
+    shard_bits: u32,
+    stem: &str,
+    thm_name: &str,
+    exports_dir: &str,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let threads = if num_threads == 0 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    } else { num_threads };
+    let h_lo = k + 4;
+    let sym_center = (w & 1) == 1 && open_col == w / 2;
+    let n_resp = if sym_center { ((w + 1) / 2) as usize } else { w as usize };
+    println!(
+        "=== {}-CORE BandV4 FIRST EXPORT: {}x({}+2m+{}) {} open={} +BandAftereven +BandClaimOdd (H_lo={}, budget={}M) ===",
+        threads, w, k, t, if win { "FirstWins" } else { "~SecondWins" }, open_col, h_lo, max_total_nodes / 1_000_000
+    );
+    let t0 = Instant::now();
+    let tt_and = SharedBandTT::new();
+    let total_nodes = AtomicU64::new(0);
+    let disproved = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let done_flags: Vec<AtomicBool> = (0..n_resp).map(|_| AtomicBool::new(false)).collect();
+    let results: Vec<std::sync::Mutex<(u32, u32)>> = (0..n_resp).map(|_| std::sync::Mutex::new((1, 1))).collect();
+    let mut ord: Vec<u32> = (0..w).collect();
+    ord.sort_by_key(|&c| (2 * c).abs_diff(w - 1));
+    let mut center_order = [0u32; MAX_BAND_W];
+    for (i, &c) in ord.iter().enumerate() { center_order[i] = c; }
+    let make_resp_or = |opp_c: u32| -> AfterOppKey {
+        let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+        for c in 0..w as usize { cols[c] = ColBand2::Low(0); }
+        cols[open_col as usize] = ColBand2::Low(1);
+        let mine_lo = 1u128 << bit(h_lo, open_col, 0);
+        let opp_r = if opp_c == open_col { 1u32 } else { 0u32 };
+        cols[opp_c as usize] = ColBand2::Low((opp_r + 1) as u8);
+        AfterOppKey { mine_lo, opp_lo: 1u128 << bit(h_lo, opp_c, opp_r), mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols }
+    };
+    let eval_resp_live = |tt_ref: &SharedBandTT, nodes_ref: &AtomicU64, opp_c: u32| -> (u32, u32) {
+        let probe = SharedBandWorker {
+            w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
+            use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: true, tid: 0, center_order,
+            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+        };
+        probe.eval_or_from_tt(&make_resp_or(opp_c))
+    };
+    std::thread::scope(|sc| {
+        let (tt_mon, nodes_mon, fin_mon) = (&tt_and, &total_nodes, &finished);
+        sc.spawn(move || {
+            let mut next_tick = 30.0f64;
+            while !fin_mon.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let el = t0.elapsed().as_secs_f64();
+                if el >= next_tick && !fin_mon.load(Ordering::Relaxed) {
+                    let tn = nodes_mon.load(Ordering::Relaxed);
+                    let mut pndn = String::new();
+                    for c in 0..n_resp {
+                        let (p, d) = eval_resp_live(tt_mon, nodes_mon, c as u32);
+                        pndn.push_str(&format!(" r{}:{}/{}", c, p, d));
+                    }
+                    println!("  [heartbeat t={:6.1}s] nodes={:.2}M ({:.0} n/s) | unique_and={} | RSS={:.0} MB |{}",
+                        el, tn as f64 / 1e6, tn as f64 / el.max(1e-6), tt_mon.total_len(), read_rss_mb(), pndn);
+                    next_tick += 30.0;
+                }
+            }
+        });
+        let mut resp_order: Vec<usize> = (0..n_resp).collect();
+        resp_order.sort_by_key(|&c| ((c as u32).abs_diff(open_col), (2 * c as u32).abs_diff(w - 1)));
+        std::thread::scope(|wsc| {
+            for tid in 0..threads {
+                let (tt_ref, nodes_ref, disp_ref, done_ref, res_ref, ro_ref) =
+                    (&tt_and, &total_nodes, &disproved, &done_flags, &results, &resp_order);
+                wsc.spawn(move || {
+                    let mut worker = SharedBandWorker {
+                        w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
+                        use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: true, tid, center_order, tt_and: tt_ref,
+                        tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
+                        total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+                    };
+                    for pass in 0..n_resp {
+                        let c_idx = ro_ref[(tid + pass) % n_resp];
+                        if done_ref[c_idx].load(Ordering::Relaxed) || disp_ref.load(Ordering::Relaxed) { continue; }
+                        let st0 = make_resp_or(c_idx as u32);
+                        worker.mid_or(&st0, INF, INF);
+                        let (pn, dn) = worker.eval_or_from_tt(&st0);
+                        {
+                            let mut g = res_ref[c_idx].lock().unwrap();
+                            if pn == 0 || dn == 0 || (g.0 != 0 && g.1 != 0 && (dn > g.1 || pn < g.0)) { *g = (pn, dn); }
+                        }
+                        if pn == 0 || dn == 0 {
+                            if !done_ref[c_idx].swap(true, Ordering::Relaxed) {
+                                println!("  [t={:6.2}s | tid={}] opp reply col {}: {} (pn={}, dn={}, total_nodes={}, shared_and={}, RSS={:.0}MB)",
+                                    t0.elapsed().as_secs_f64(), tid, c_idx, if pn == 0 { "PROVED!!" } else { "DISPROVED!" },
+                                    pn, dn, nodes_ref.load(Ordering::Relaxed), tt_ref.total_len(), read_rss_mb());
+                            }
+                            if dn == 0 { disp_ref.store(true, Ordering::Relaxed); }
+                        }
+                    }
+                    let rem = worker.local_nodes & 1023;
+                    if rem > 0 { nodes_ref.fetch_add(rem, Ordering::Relaxed); }
+                });
+            }
+        });
+        finished.store(true, Ordering::Relaxed);
+    });
+    let elapsed = t0.elapsed().as_secs_f64();
+    let nodes = total_nodes.load(Ordering::Relaxed);
+    println!("--- Summary ({:.2}s, {} threads, {} nodes, {:.0} n/s, {} unique AND, RSS={:.0} MB) ---",
+        elapsed, threads, nodes, nodes as f64 / elapsed.max(1e-6), tt_and.total_len(), read_rss_mb());
+    let mut sum_pn = 0u64;
+    let mut min_dn = INF;
+    for c_idx in 0..n_resp {
+        let (p0, d0) = *results[c_idx].lock().unwrap();
+        let (p1, d1) = eval_resp_live(&tt_and, &total_nodes, c_idx as u32);
+        let (pn, dn) = if p0 == 0 || d0 == 0 { (p0, d0) } else { (p1, d1) };
+        println!("  opp reply col {}: {:9} | pn={:<8} dn={:<8}", c_idx,
+            if pn == 0 { "PROVED!!" } else if dn == 0 { "DISPROVED" } else { "BUDGET" }, pn, dn);
+        sum_pn = (sum_pn + pn as u64).min(INF as u64);
+        min_dn = min_dn.min(dn);
+    }
+    let overall = if sum_pn == 0 { "ALL PROVED!!" } else if min_dn == 0 { "DISPROVED" } else { "BUDGET" };
+    println!("OVERALL {}x({}+2m+{}) open={}: {} (root pn={}, dn={})", w, k, t, open_col, overall, sum_pn, min_dn);
+    if sum_pn == 0 {
+        summarize_and_emit_v4(w, k, t, win, Some(open_col), shard_bits, stem, thm_name, exports_dir, &tt_and);
+    }
+}
+
+/// Multi-threaded SharedBandTT Second-player solver & `BandV4` (`+BandAftereven +BandClaimOdd`) exporter.
+pub fn run_band_second_export_v4(
+    w: u32,
+    k: u32,
+    t: u32,
+    max_total_nodes: u64,
+    num_threads: usize,
+    win: bool,
+    shard_bits: u32,
+    stem: &str,
+    thm_name: &str,
+    exports_dir: &str,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let threads = if num_threads == 0 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    } else { num_threads };
+    let h_lo = k + 4;
+    let half = ((w + 1) / 2) as usize;
+    println!(
+        "=== {}-CORE BandV4 SECOND EXPORT: {}x({}+2m+{}) {} +BandAftereven +BandClaimOdd (H_lo={}, budget={}M) ===",
+        threads, w, k, t, if win { "SecondWins" } else { "~FirstWins" }, h_lo, max_total_nodes / 1_000_000
+    );
+    let t0 = Instant::now();
+    let tt_and = SharedBandTT::new();
+    let total_nodes = AtomicU64::new(0);
+    let disproved = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let done_flags: Vec<AtomicBool> = (0..half).map(|_| AtomicBool::new(false)).collect();
+    let results: Vec<std::sync::Mutex<(u32, u32)>> = (0..half).map(|_| std::sync::Mutex::new((1, 1))).collect();
+    let mut ord: Vec<u32> = (0..w).collect();
+    ord.sort_by_key(|&c| (2 * c).abs_diff(w - 1));
+    let mut center_order = [0u32; MAX_BAND_W];
+    for (i, &c) in ord.iter().enumerate() { center_order[i] = c; }
+    let make_open_or = |oc: u32| -> AfterOppKey {
+        let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+        for c in 0..w as usize { cols[c] = ColBand2::Low(0); }
+        cols[oc as usize] = ColBand2::Low(1);
+        AfterOppKey { mine_lo: 0, opp_lo: 1u128 << bit(h_lo, oc, 0), mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols }
+    };
+    let eval_open_live = |tt_ref: &SharedBandTT, nodes_ref: &AtomicU64, oc: u32| -> (u32, u32) {
+        let probe = SharedBandWorker {
+            w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
+            use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: true, tid: 0, center_order,
+            tt_and: tt_ref, tt_or: FxHashMap::default(), total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+        };
+        probe.eval_or_from_tt(&make_open_or(oc))
+    };
+    std::thread::scope(|sc| {
+        let (tt_mon, nodes_mon, fin_mon) = (&tt_and, &total_nodes, &finished);
+        sc.spawn(move || {
+            let mut next_tick = 30.0f64;
+            while !fin_mon.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let el = t0.elapsed().as_secs_f64();
+                if el >= next_tick && !fin_mon.load(Ordering::Relaxed) {
+                    let tn = nodes_mon.load(Ordering::Relaxed);
+                    let mut pndn = String::new();
+                    for c in 0..half {
+                        let (p, d) = eval_open_live(tt_mon, nodes_mon, c as u32);
+                        pndn.push_str(&format!(" c{}:{}/{}", c, p, d));
+                    }
+                    println!("  [heartbeat t={:6.1}s] nodes={:.2}M ({:.0} n/s) | unique_and={} | RSS={:.0} MB |{}",
+                        el, tn as f64 / 1e6, tn as f64 / el.max(1e-6), tt_mon.total_len(), read_rss_mb(), pndn);
+                    next_tick += 30.0;
+                }
+            }
+        });
+        std::thread::scope(|wsc| {
+            for tid in 0..threads {
+                let (tt_ref, nodes_ref, disp_ref, done_ref, res_ref) =
+                    (&tt_and, &total_nodes, &disproved, &done_flags, &results);
+                wsc.spawn(move || {
+                    let mut worker = SharedBandWorker {
+                        w, k, h_lo, t, win, allow_even_free: true, allow_loose_fr: true, allow_tqa_low: false,
+                        use_cross: false, use_aftereven: true, use_aftereven_ext: false, use_claim_odd: true, tid, center_order, tt_and: tt_ref,
+                        tt_or: FxHashMap::with_capacity_and_hasher(1 << 16, Default::default()),
+                        total_nodes: nodes_ref, max_total_nodes, local_nodes: 0,
+                    };
+                    for pass in 0..half {
+                        let c_idx = (tid + pass) % half;
+                        if done_ref[c_idx].load(Ordering::Relaxed) || disp_ref.load(Ordering::Relaxed) { continue; }
+                        let st0 = make_open_or(c_idx as u32);
+                        worker.mid_or(&st0, INF, INF);
+                        let (pn, dn) = worker.eval_or_from_tt(&st0);
+                        {
+                            let mut g = res_ref[c_idx].lock().unwrap();
+                            if pn == 0 || dn == 0 || (g.0 != 0 && g.1 != 0 && (dn > g.1 || pn < g.0)) { *g = (pn, dn); }
+                        }
+                        if pn == 0 || dn == 0 {
+                            if !done_ref[c_idx].swap(true, Ordering::Relaxed) {
+                                println!("  [t={:6.2}s | tid={}] opening col {}: {} (pn={}, dn={}, total_nodes={}, shared_and={}, RSS={:.0}MB)",
+                                    t0.elapsed().as_secs_f64(), tid, c_idx, if pn == 0 { "PROVED!!" } else { "DISPROVED!" },
+                                    pn, dn, nodes_ref.load(Ordering::Relaxed), tt_ref.total_len(), read_rss_mb());
+                            }
+                            if dn == 0 { disp_ref.store(true, Ordering::Relaxed); }
+                        }
+                    }
+                    let rem = worker.local_nodes & 1023;
+                    if rem > 0 { nodes_ref.fetch_add(rem, Ordering::Relaxed); }
+                });
+            }
+        });
+        finished.store(true, Ordering::Relaxed);
+    });
+    let elapsed = t0.elapsed().as_secs_f64();
+    let nodes = total_nodes.load(Ordering::Relaxed);
+    println!("--- Summary ({:.2}s, {} threads, {} nodes, {:.0} n/s, {} unique AND, RSS={:.0} MB) ---",
+        elapsed, threads, nodes, nodes as f64 / elapsed.max(1e-6), tt_and.total_len(), read_rss_mb());
+    let mut sum_pn = 0u64;
+    let mut min_dn = INF;
+    for c_idx in 0..half {
+        let (p0, d0) = *results[c_idx].lock().unwrap();
+        let (p1, d1) = eval_open_live(&tt_and, &total_nodes, c_idx as u32);
+        let (pn, dn) = if p0 == 0 || d0 == 0 { (p0, d0) } else { (p1, d1) };
+        println!("  opening col {}: {:9} | pn={:<8} dn={:<8}", c_idx,
+            if pn == 0 { "PROVED!!" } else if dn == 0 { "DISPROVED" } else { "BUDGET" }, pn, dn);
+        sum_pn = (sum_pn + pn as u64).min(INF as u64);
+        min_dn = min_dn.min(dn);
+    }
+    let overall = if sum_pn == 0 { "ALL PROVED!!" } else if min_dn == 0 { "DISPROVED" } else { "BUDGET" };
+    println!("OVERALL {}x({}+2m+{}): {} (root pn={}, dn={})", w, k, t, overall, sum_pn, min_dn);
+    if sum_pn == 0 {
+        summarize_and_emit_v4(w, k, t, win, None, shard_bits, stem, thm_name, exports_dir, &tt_and);
     }
 }
 
@@ -13286,5 +16732,1215 @@ mod tests {
                 assert!(stats.def_wins > 0);
             }
         }
+    }
+
+    fn verify_band_aftereven_plus_concrete(
+        w: u32,
+        h: u32,
+        k: u32,
+        m_val: u32,
+        mine: u128,
+        opp: u128,
+        heights: [u8; MAX_BAND_W],
+        plan: &AfterevenPlusPlan,
+        bi_active: u16,
+        seen: &mut std::collections::HashSet<(u128, u128, u16), std::hash::BuildHasherDefault<FxHasher>>,
+        stats: &mut ReplayStats,
+        draws: &mut u64,
+    ) -> Result<(), String> {
+        if !seen.insert((mine, opp, bi_active)) {
+            return Ok(());
+        }
+        stats.tce_nodes += 1;
+        let mut moved = false;
+        for c in 0..w {
+            let ci = c as usize;
+            let hc = heights[ci] as u32;
+            if hc >= h {
+                continue;
+            }
+            moved = true;
+            let opp1 = opp | (1u128 << bit(h, c, hc));
+            if four(h, opp1) {
+                return Err(format!(
+                    "SOUNDNESS BUG in BandAftereven+: opp wins at col {} row {} (h={}, m={})!",
+                    c, hc, h, m_val
+                ));
+            }
+            let mut h1 = heights;
+            h1[ci] += 1;
+            let trig_r = if plan.bi_trig_h[ci] != 255 {
+                plan.bi_trig_h[ci] as u32
+            } else if plan.bi_trig_h_top[ci] != 255 {
+                k + 2 * m_val + plan.bi_trig_h_top[ci] as u32
+            } else {
+                u32::MAX
+            };
+            let (dc, next_bi) = if ((plan.ce_stop_mask >> ci) & 1) == 0
+                && ((bi_active >> ci) & 1) != 0
+                && hc == trig_r
+            {
+                let mate = plan.bi_mate[ci] as usize;
+                (mate, active_clr(bi_active, ci, mate))
+            } else {
+                (ci, bi_active)
+            };
+            let hdc = h1[dc] as u32;
+            if hdc >= h {
+                return Err(format!(
+                    "SOUNDNESS BUG in BandAftereven+: reply col {} full ({}/{}, opp col {} row {}, bi_active={:#x})!",
+                    dc, hdc, h, c, hc, bi_active
+                ));
+            }
+            let mine2 = mine | (1u128 << bit(h, dc as u32, hdc));
+            if four(h, mine2) {
+                stats.def_wins += 1;
+                continue;
+            }
+            h1[dc] += 1;
+            verify_band_aftereven_plus_concrete(
+                w, h, k, m_val, mine2, opp1, h1, plan, next_bi, seen, stats, draws,
+            )?;
+        }
+        if !moved {
+            *draws += 1;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn band_aftereven_plus_exhaustive_concrete_replay() {
+        let fill_alt_top = |h: u32, to: u32, c: u32, from: u32, start_p: bool, cm: &mut u128, co: &mut u128| {
+            for r in from..to {
+                if ((r - from) % 2 == 0) == start_p {
+                    *cm |= 1u128 << bit(h, c, r);
+                } else {
+                    *co |= 1u128 << bit(h, c, r);
+                }
+            }
+        };
+
+        // Case 1: `Low(K - 1)` odd col stopped at `sr = K = 4` (downward diagonal `(0,4)-(1,3)-(2,2)-(3,1)`).
+        // Tests both `win = false` and `win = true` with zero draws across m = 2, 3, 4.
+        {
+            let (w, k, t) = (4u32, 4u32, 0u32);
+            let h_lo = k + 4;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            // col 0: Low(3) [P, Q, P]
+            mine_lo |= (1u128 << bit(h_lo, 0, 0)) | (1u128 << bit(h_lo, 0, 2));
+            opp_lo |= 1u128 << bit(h_lo, 0, 1);
+            // col 1: Top(0) [Q, P, Q, P] (r3=P)
+            opp_lo |= (1u128 << bit(h_lo, 1, 0)) | (1u128 << bit(h_lo, 1, 2));
+            mine_lo |= (1u128 << bit(h_lo, 1, 1)) | (1u128 << bit(h_lo, 1, 3));
+            // col 2: Top(0) [P, Q, P, Q] (r3=Q)
+            mine_lo |= (1u128 << bit(h_lo, 2, 0)) | (1u128 << bit(h_lo, 2, 2));
+            opp_lo |= (1u128 << bit(h_lo, 2, 1)) | (1u128 << bit(h_lo, 2, 3));
+            // col 3: Top(0) [P, P, Q, Q] (r3=Q)
+            mine_lo |= (1u128 << bit(h_lo, 3, 0)) | (1u128 << bit(h_lo, 3, 1));
+            opp_lo |= (1u128 << bit(h_lo, 3, 2)) | (1u128 << bit(h_lo, 3, 3));
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            cols[0] = ColBand2::Low(3);
+            let key = BandKey2 { mine_lo, opp_lo, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols };
+            assert!(band_aftereven_plan(w, h_lo, k, t, &key, true, false, None).is_none(), "V3 AE must fail (sr=K)");
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("AE+ Case 1 must stop Low(K-1) at sr=K!");
+            assert_eq!(plan.n_stops, 1);
+            assert_eq!(plan.stop_row[0], 4);
+            assert_eq!(plan.ce_stop_mask & 1, 1);
+            let plan_draw = band_aftereven_plus_plan(w, h_lo, k, t, &key, false, true, None)
+                .expect("AE+ Case 1 draw mode must succeed!");
+            assert_eq!(plan_draw.stop_row[0], 4);
+            for &m in &[2u32, 3u32, 4u32] {
+                let h = k + 2 * m + t;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                cm |= (1u128 << bit(h, 0, 0)) | (1u128 << bit(h, 0, 2));
+                co |= 1u128 << bit(h, 0, 1);
+                co |= (1u128 << bit(h, 1, 0)) | (1u128 << bit(h, 1, 2));
+                cm |= (1u128 << bit(h, 1, 1)) | (1u128 << bit(h, 1, 3));
+                fill_alt_top(h, h, 1, k, false, &mut cm, &mut co);
+                cm |= (1u128 << bit(h, 2, 0)) | (1u128 << bit(h, 2, 2));
+                co |= (1u128 << bit(h, 2, 1)) | (1u128 << bit(h, 2, 3));
+                fill_alt_top(h, h, 2, k, true, &mut cm, &mut co);
+                cm |= (1u128 << bit(h, 3, 0)) | (1u128 << bit(h, 3, 1));
+                co |= (1u128 << bit(h, 3, 2)) | (1u128 << bit(h, 3, 3));
+                fill_alt_top(h, h, 3, k, true, &mut cm, &mut co);
+                assert!(!four(h, cm) && !four(h, co), "Case 1 initial board must be non-terminal");
+                let heights = [3, h as u8, h as u8, h as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("Case 1 Low(K-1)->K concrete replay must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+        }
+
+        // Case 2: Even `Low(2)` stopped at `sr = K + 1 = 5` (diagonal `(0,5)-(1,4)-(2,3)-(3,2)`, `win = true`).
+        {
+            let (w, k, t) = (4u32, 4u32, 0u32);
+            let h_lo = k + 4;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            // col 0: Low(2) [P, Q]
+            mine_lo |= 1u128 << bit(h_lo, 0, 0);
+            opp_lo |= 1u128 << bit(h_lo, 0, 1);
+            // col 1: Top(0) [P, Q, P, Q] (P at 4,6)
+            mine_lo |= (1u128 << bit(h_lo, 1, 0)) | (1u128 << bit(h_lo, 1, 2));
+            opp_lo |= (1u128 << bit(h_lo, 1, 1)) | (1u128 << bit(h_lo, 1, 3));
+            // col 2: Top(0) [Q, P, Q, P] (P at 5,7)
+            opp_lo |= (1u128 << bit(h_lo, 2, 0)) | (1u128 << bit(h_lo, 2, 2));
+            mine_lo |= (1u128 << bit(h_lo, 2, 1)) | (1u128 << bit(h_lo, 2, 3));
+            // col 3: Top(0) [Q, P, P, P] (P at 2, 5, 7)
+            opp_lo |= 1u128 << bit(h_lo, 3, 0);
+            mine_lo |= (1u128 << bit(h_lo, 3, 1)) | (1u128 << bit(h_lo, 3, 2)) | (1u128 << bit(h_lo, 3, 3));
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            cols[0] = ColBand2::Low(2);
+            let key = BandKey2 { mine_lo, opp_lo, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols };
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("AE+ Case 2 (sr=K+1) must stop Low(2)!");
+            assert_eq!(plan.stop_row[0], 5);
+            assert_eq!(plan.ce_stop_mask & 1, 1);
+            for &m in &[2u32, 3u32, 4u32] {
+                let h = k + 2 * m + t;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                cm |= 1u128 << bit(h, 0, 0);
+                co |= 1u128 << bit(h, 0, 1);
+                cm |= (1u128 << bit(h, 1, 0)) | (1u128 << bit(h, 1, 2));
+                co |= (1u128 << bit(h, 1, 1)) | (1u128 << bit(h, 1, 3));
+                fill_alt_top(h, h, 1, k, true, &mut cm, &mut co);
+                co |= (1u128 << bit(h, 2, 0)) | (1u128 << bit(h, 2, 2));
+                cm |= (1u128 << bit(h, 2, 1)) | (1u128 << bit(h, 2, 3));
+                fill_alt_top(h, h, 2, k, false, &mut cm, &mut co);
+                co |= 1u128 << bit(h, 3, 0);
+                cm |= (1u128 << bit(h, 3, 1)) | (1u128 << bit(h, 3, 2)) | (1u128 << bit(h, 3, 3));
+                fill_alt_top(h, h, 3, k, false, &mut cm, &mut co);
+                assert!(!four(h, cm) && !four(h, co), "Case 2 initial board must be non-terminal");
+                let heights = [2, h as u8, h as u8, h as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("Case 2 (sr=K+1) failed!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+        }
+
+        // Case 3: `Low(K - 1)` odd col NOT stopped at K (paired in BI with col 4 `Low(3)`),
+        // post-trigger stopped at `sr = K + 1 = 5`. Plus negative test when Q wins at `(0, K = 4)`.
+        {
+            let (w, k, t) = (5u32, 4u32, 0u32);
+            let h_lo = k + 4;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            // col 0: Low(3) [Q, P, Q]
+            opp_lo |= (1u128 << bit(h_lo, 0, 0)) | (1u128 << bit(h_lo, 0, 2));
+            mine_lo |= 1u128 << bit(h_lo, 0, 1);
+            // col 4: Low(3) [P, Q, P]
+            mine_lo |= (1u128 << bit(h_lo, 4, 0)) | (1u128 << bit(h_lo, 4, 2));
+            opp_lo |= 1u128 << bit(h_lo, 4, 1);
+            // Diagonal (0,5)-(1,4)-(2,3)-(3,2): cols 1..3 are Top(0)
+            mine_lo |= (1u128 << bit(h_lo, 1, 0)) | (1u128 << bit(h_lo, 1, 2));
+            opp_lo |= (1u128 << bit(h_lo, 1, 1)) | (1u128 << bit(h_lo, 1, 3));
+            opp_lo |= (1u128 << bit(h_lo, 2, 0)) | (1u128 << bit(h_lo, 2, 2));
+            mine_lo |= (1u128 << bit(h_lo, 2, 1)) | (1u128 << bit(h_lo, 2, 3));
+            opp_lo |= 1u128 << bit(h_lo, 3, 0);
+            mine_lo |= (1u128 << bit(h_lo, 3, 1)) | (1u128 << bit(h_lo, 3, 2)) | (1u128 << bit(h_lo, 3, 3));
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            cols[0] = ColBand2::Low(3);
+            cols[4] = ColBand2::Low(3);
+            let key = BandKey2 { mine_lo, opp_lo, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols };
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("AE+ Case 3 must pair (0,4) in BI and post-trigger stop col 0 at K+1!");
+            assert_eq!(plan.bi_mate[0], 4);
+            assert_eq!(plan.bi_mate[4], 0);
+            assert_eq!(plan.ce_stop_mask & 1, 0, "col 0 must remain BI-active!");
+            assert_eq!(plan.stop_row[0], 5);
+            for &m in &[2u32, 3u32] {
+                let h = k + 2 * m + t;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                co |= (1u128 << bit(h, 0, 0)) | (1u128 << bit(h, 0, 2));
+                cm |= 1u128 << bit(h, 0, 1);
+                cm |= (1u128 << bit(h, 4, 0)) | (1u128 << bit(h, 4, 2));
+                co |= 1u128 << bit(h, 4, 1);
+                cm |= (1u128 << bit(h, 1, 0)) | (1u128 << bit(h, 1, 2));
+                co |= (1u128 << bit(h, 1, 1)) | (1u128 << bit(h, 1, 3));
+                fill_alt_top(h, h, 1, k, true, &mut cm, &mut co);
+                co |= (1u128 << bit(h, 2, 0)) | (1u128 << bit(h, 2, 2));
+                cm |= (1u128 << bit(h, 2, 1)) | (1u128 << bit(h, 2, 3));
+                fill_alt_top(h, h, 2, k, false, &mut cm, &mut co);
+                co |= 1u128 << bit(h, 3, 0);
+                cm |= (1u128 << bit(h, 3, 1)) | (1u128 << bit(h, 3, 2)) | (1u128 << bit(h, 3, 3));
+                fill_alt_top(h, h, 3, k, false, &mut cm, &mut co);
+                assert!(!four(h, cm) && !four(h, co), "Case 3 initial board must be non-terminal");
+                let heights = [3, h as u8, h as u8, h as u8, 3, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(
+                    w, h, k, m, cm, co, heights, &plan, (1u16 << 0) | (1u16 << 4), &mut seen, &mut stats, &mut draws,
+                ).expect("Case 3 Low(K-1) BI + post-trigger stop K+1 must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+            // Negative test: diagonal Q win at (0, 4) via (1,3)=Q, (2,2)=Q, (3,1)=Q.
+            let bad_m = mine_lo & !(1u128 << bit(h_lo, 3, 1));
+            let bad_o = opp_lo | (1u128 << bit(h_lo, 3, 1));
+            let bad_key = BandKey2 { mine_lo: bad_m, opp_lo: bad_o, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols };
+            assert!(
+                band_aftereven_plus_plan(w, h_lo, k, t, &bad_key, false, false, None).is_none(),
+                "Case 3 negative: v_lo MUST catch Q diagonal win at (0, K=4)!"
+            );
+        }
+
+        // Case 4: `MidLoose` stopped at `sr = K + 1 = 5`, plus negative test when Q wins at `(0, K = 4)`.
+        {
+            let (w, k, t) = (4u32, 4u32, 0u32);
+            let h_lo = k + 4;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            // col 0: MidLoose [P, Q, P, Q]
+            mine_lo |= (1u128 << bit(h_lo, 0, 0)) | (1u128 << bit(h_lo, 0, 2));
+            opp_lo |= (1u128 << bit(h_lo, 0, 1)) | (1u128 << bit(h_lo, 0, 3));
+            // Diagonal (0,5)-(1,4)-(2,3)-(3,2)
+            mine_lo |= (1u128 << bit(h_lo, 1, 0)) | (1u128 << bit(h_lo, 1, 2));
+            opp_lo |= (1u128 << bit(h_lo, 1, 1)) | (1u128 << bit(h_lo, 1, 3));
+            opp_lo |= (1u128 << bit(h_lo, 2, 0)) | (1u128 << bit(h_lo, 2, 2));
+            mine_lo |= (1u128 << bit(h_lo, 2, 1)) | (1u128 << bit(h_lo, 2, 3));
+            opp_lo |= 1u128 << bit(h_lo, 3, 0);
+            mine_lo |= (1u128 << bit(h_lo, 3, 1)) | (1u128 << bit(h_lo, 3, 2)) | (1u128 << bit(h_lo, 3, 3));
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            cols[0] = ColBand2::MidLoose;
+            let key = BandKey2 { mine_lo, opp_lo, mine_top: 0, opp_top: 0, shifted: 0, loose: 1, cols };
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("AE+ Case 4 must stop MidLoose at K+1!");
+            assert_eq!(plan.stop_row[0], 5);
+            assert_eq!(plan.ce_stop_mask & 1, 1);
+            for &m in &[2u32, 3u32, 4u32] {
+                let h = k + 2 * m + t;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                cm |= (1u128 << bit(h, 0, 0)) | (1u128 << bit(h, 0, 2));
+                co |= (1u128 << bit(h, 0, 1)) | (1u128 << bit(h, 0, 3));
+                cm |= (1u128 << bit(h, 1, 0)) | (1u128 << bit(h, 1, 2));
+                co |= (1u128 << bit(h, 1, 1)) | (1u128 << bit(h, 1, 3));
+                fill_alt_top(h, h, 1, k, true, &mut cm, &mut co);
+                co |= (1u128 << bit(h, 2, 0)) | (1u128 << bit(h, 2, 2));
+                cm |= (1u128 << bit(h, 2, 1)) | (1u128 << bit(h, 2, 3));
+                fill_alt_top(h, h, 2, k, false, &mut cm, &mut co);
+                co |= 1u128 << bit(h, 3, 0);
+                cm |= (1u128 << bit(h, 3, 1)) | (1u128 << bit(h, 3, 2)) | (1u128 << bit(h, 3, 3));
+                fill_alt_top(h, h, 3, k, false, &mut cm, &mut co);
+                assert!(!four(h, cm) && !four(h, co), "Case 4 initial board must be non-terminal");
+                let heights = [4, h as u8, h as u8, h as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("Case 4 MidLoose->K+1 concrete replay must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+            // Negative test: diagonal Q win at (0, 4) via (1,3)=Q, (2,2)=Q, (3,1)=Q.
+            let bad_m = mine_lo & !(1u128 << bit(h_lo, 3, 1));
+            let bad_o = opp_lo | (1u128 << bit(h_lo, 3, 1));
+            let bad_key = BandKey2 { mine_lo: bad_m, opp_lo: bad_o, mine_top: 0, opp_top: 0, shifted: 0, loose: 1, cols };
+            assert!(
+                band_aftereven_plus_plan(w, h_lo, k, t, &bad_key, false, false, None).is_none(),
+                "Case 4 negative: v_lo MUST catch Q win at MidLoose (0, K=4)!"
+            );
+        }
+
+        let set_str = |h: u32, c: u32, s: &str, cm: &mut u128, co: &mut u128| {
+            for (r, b) in s.bytes().enumerate() {
+                if b == b'P' {
+                    *cm |= 1u128 << bit(h, c, r as u32);
+                } else {
+                    *co |= 1u128 << bit(h, c, r as u32);
+                }
+            }
+        };
+
+        // Case 5: `def_ce_mid` Rule B diagonal line `(0,4)-(1,5)-(2,6)-(3,7)` killing Q horizontal threat at `Top` row `3 + 0`.
+        // `w = 4, k = 4, t = 2`, `cols = [Top(2), MidEven, Top(2), MidEven]` (tests both `r=K+1` and `r=K+3` in `ok_top`!).
+        {
+            let (w, k, t) = (4u32, 4u32, 2u32);
+            let h_lo = k + 4;
+            let h_top = t + 3;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            let mut mine_top = 0u128;
+            let mut opp_top = 0u128;
+            set_str(h_lo, 0, "PPPQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 1, "PPQP", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 2, "PPQQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 3, "QQPP", &mut mine_lo, &mut opp_lo);
+            for &c in &[0u32, 2u32] {
+                opp_top |= 1u128 << bit(h_top, c, 3);
+                mine_top |= 1u128 << bit(h_top, c, 4);
+            }
+            let mut cols = [ColBand2::Top(2); MAX_BAND_W];
+            cols[1] = ColBand2::MidEven;
+            cols[3] = ColBand2::MidEven;
+            let key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top, shifted: 0, loose: 0, cols };
+            assert!(
+                band_aftereven_plan(w, h_lo, k, t, &key, true, false, None).is_none(),
+                "V3 AE must fail Case 5 (needs def_ce_mid at (1,5) and (3,7))!"
+            );
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("AE+ Case 5 def_ce_mid Rule B must kill Top 3+0 horizontal threat!");
+            assert!(plan.n_ae_killed > 0, "Case 5 must kill threat lines via def_ce_mid Rule B!");
+            for &m in &[2u32, 3u32] {
+                let h = k + 2 * m + t;
+                let base = k + 2 * m;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                set_str(h, 0, "PPPQ", &mut cm, &mut co);
+                fill_alt_top(h, base, 0, k, true, &mut cm, &mut co);
+                co |= 1u128 << bit(h, 0, base);
+                cm |= 1u128 << bit(h, 0, base + 1);
+                set_str(h, 1, "PPQP", &mut cm, &mut co);
+                set_str(h, 2, "PPQQ", &mut cm, &mut co);
+                fill_alt_top(h, base, 2, k, true, &mut cm, &mut co);
+                co |= 1u128 << bit(h, 2, base);
+                cm |= 1u128 << bit(h, 2, base + 1);
+                set_str(h, 3, "QQPP", &mut cm, &mut co);
+                assert!(!four(h, cm) && !four(h, co), "Case 5 initial board must be non-terminal");
+                let heights = [h as u8, 4, h as u8, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("Case 5 def_ce_mid Rule B concrete replay must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+        }
+
+        // Case 6: `Top(tt)` odd-rem Rule A trial stop (`T = 4, tt = 1 -> top_stop_row = 2`, removing odd col!).
+        {
+            let (w, k, t) = (4u32, 4u32, 4u32);
+            let h_lo = k + 4;
+            let h_top = t + 3;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            let mut mine_top = 0u128;
+            let mut opp_top = 0u128;
+            set_str(h_lo, 0, "PQPQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 1, "PQPQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 2, "QPQP", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 3, "QPQP", &mut mine_lo, &mut opp_lo);
+            // col 0: Top(1) "Q"
+            opp_top |= 1u128 << bit(h_top, 0, 3);
+            // col 1: Top(4) "QQPQ", col 2: "QPPQ", col 3: "PQPP"
+            opp_top |= (1u128 << bit(h_top, 1, 3)) | (1u128 << bit(h_top, 1, 4)) | (1u128 << bit(h_top, 1, 6));
+            mine_top |= 1u128 << bit(h_top, 1, 5);
+            opp_top |= (1u128 << bit(h_top, 2, 3)) | (1u128 << bit(h_top, 2, 6));
+            mine_top |= (1u128 << bit(h_top, 2, 4)) | (1u128 << bit(h_top, 2, 5));
+            mine_top |= (1u128 << bit(h_top, 3, 3)) | (1u128 << bit(h_top, 3, 5)) | (1u128 << bit(h_top, 3, 6));
+            opp_top |= 1u128 << bit(h_top, 3, 4);
+            let mut cols = [ColBand2::Top(4); MAX_BAND_W];
+            cols[0] = ColBand2::Top(1);
+            let key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top, shifted: 0, loose: 0, cols };
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("AE+ Case 6 must stop odd Top(1) at top_stop_row=2!");
+            assert_eq!(plan.top_stop_mask & 1, 1);
+            assert_eq!(plan.top_stop_row[0], 2);
+            for &m in &[2u32, 3u32] {
+                let h = k + 2 * m + t;
+                let base = k + 2 * m;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                set_str(h, 0, "PQPQ", &mut cm, &mut co);
+                fill_alt_top(h, base, 0, k, true, &mut cm, &mut co);
+                set_str(h, 1, "PQPQ", &mut cm, &mut co);
+                fill_alt_top(h, base, 1, k, true, &mut cm, &mut co);
+                set_str(h, 2, "QPQP", &mut cm, &mut co);
+                fill_alt_top(h, base, 2, k, false, &mut cm, &mut co);
+                set_str(h, 3, "QPQP", &mut cm, &mut co);
+                fill_alt_top(h, base, 3, k, false, &mut cm, &mut co);
+                co |= 1u128 << bit(h, 0, base);
+                co |= (1u128 << bit(h, 1, base)) | (1u128 << bit(h, 1, base + 1)) | (1u128 << bit(h, 1, base + 3));
+                cm |= 1u128 << bit(h, 1, base + 2);
+                co |= (1u128 << bit(h, 2, base)) | (1u128 << bit(h, 2, base + 3));
+                cm |= (1u128 << bit(h, 2, base + 1)) | (1u128 << bit(h, 2, base + 2));
+                cm |= (1u128 << bit(h, 3, base)) | (1u128 << bit(h, 3, base + 2)) | (1u128 << bit(h, 3, base + 3));
+                co |= 1u128 << bit(h, 3, base + 1);
+                assert!(!four(h, cm) && !four(h, co), "Case 6 initial board must be non-terminal");
+                let heights = [(base + 1) as u8, h as u8, h as u8, h as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("Case 6 Top(1) odd-rem stop concrete replay must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+        }
+
+        // Case 7: `MidUsed(has_q_k1 && is_lo)` winning via `ptop_win` at `Top` row `2 = K + 2m - 1` (`T = 4`).
+        {
+            let (w, k, t) = (4u32, 4u32, 4u32);
+            let h_lo = k + 4;
+            let h_top = t + 3;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            // PPQQ/QQPP low zone (col 0 has Q@3 -> MidUsed, loose=1!)
+            set_str(h_lo, 0, "PQPQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 1, "PQPQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 2, "QPQP", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 3, "QPQP", &mut mine_lo, &mut opp_lo);
+            // Top diagonal (0,2)-(1,3)-(2,4)-(3,5): col 1 "PQQP", col 2 "PPQP", col 3 "QQPQ"
+            let mut mine_top = 0u128;
+            let mut opp_top = 0u128;
+            mine_top |= (1u128 << bit(h_top, 1, 3)) | (1u128 << bit(h_top, 1, 6));
+            opp_top |= (1u128 << bit(h_top, 1, 4)) | (1u128 << bit(h_top, 1, 5));
+            opp_top |= 1u128 << bit(h_top, 2, 5);
+            mine_top |= (1u128 << bit(h_top, 2, 3)) | (1u128 << bit(h_top, 2, 4)) | (1u128 << bit(h_top, 2, 6));
+            opp_top |= (1u128 << bit(h_top, 3, 3)) | (1u128 << bit(h_top, 3, 4)) | (1u128 << bit(h_top, 3, 6));
+            mine_top |= 1u128 << bit(h_top, 3, 5);
+            let mut cols = [ColBand2::Top(4); MAX_BAND_W];
+            cols[0] = ColBand2::MidUsed;
+            let key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top, shifted: 0, loose: 1, cols };
+            let (ps_lo, ps_top, _, _) = p_sure_basic_raw(w, h_lo, k, t, &key);
+            assert!(!four(h_lo, ps_lo) && !four(t + 3, ps_top), "raw p_sure must NOT already win Case 7!");
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("AE+ Case 7 MidUsed(q,lo) win at Top row 2 must succeed!");
+            assert_eq!(plan.n_stops, 0);
+            for &m in &[2u32, 3u32] {
+                let h = k + 2 * m + t;
+                let base = k + 2 * m;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                set_str(h, 0, "PQPQQP", &mut cm, &mut co);
+                set_str(h, 1, "PQPQ", &mut cm, &mut co);
+                fill_alt_top(h, base, 1, k, true, &mut cm, &mut co);
+                set_str(h, 2, "QPQP", &mut cm, &mut co);
+                fill_alt_top(h, base, 2, k, false, &mut cm, &mut co);
+                set_str(h, 3, "QPQP", &mut cm, &mut co);
+                fill_alt_top(h, base, 3, k, false, &mut cm, &mut co);
+                cm |= (1u128 << bit(h, 1, base)) | (1u128 << bit(h, 1, base + 3));
+                co |= (1u128 << bit(h, 1, base + 1)) | (1u128 << bit(h, 1, base + 2));
+                co |= 1u128 << bit(h, 2, base + 2);
+                cm |= (1u128 << bit(h, 2, base)) | (1u128 << bit(h, 2, base + 1)) | (1u128 << bit(h, 2, base + 3));
+                co |= (1u128 << bit(h, 3, base)) | (1u128 << bit(h, 3, base + 1)) | (1u128 << bit(h, 3, base + 3));
+                cm |= 1u128 << bit(h, 3, base + 2);
+                assert!(!four(h, cm) && !four(h, co), "Case 7 initial board must be non-terminal");
+                let heights = [(k + 2) as u8, h as u8, h as u8, h as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("Case 7 MidUsed(q,lo) win at Top row 2 concrete replay must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+        }
+
+        // Case 8: Deterministic PRNG concrete-replay soundness fuzzer across `w = 4, k = 4, t in {0, 2, 4}`,
+        // testing both `win = false` and `win = true` with `Low`, `MidLoose`, `MidEven`, `MidUsed`, `Top`.
+        {
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+            let mut next_u64 = || -> u64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let (w, k) = (4u32, 4u32);
+            let h_lo = k + 4;
+            let mut tested_plans = 0usize;
+            let mut tested_t = [0usize; 3];
+            let mut tested_win = [0usize; 2];
+            let mut tested_stops = 0usize;
+            let mut tested_top_stops = 0usize;
+            let mut tested_ae_killed = 0usize;
+            let mut tested_m3 = 0usize;
+            for iter in 0..80_000usize {
+                if tested_plans >= 120 && tested_t[0] >= 10 && tested_t[1] >= 10 && tested_t[2] >= 10
+                    && tested_win[0] >= 20 && tested_win[1] >= 20
+                {
+                    break;
+                }
+                let t_idx = iter % 3;
+                let t = (t_idx as u32) * 2;
+                let h_top = t + 3;
+                let win = ((iter / 3) & 1) != 0;
+                let mut mine_lo = 0u128;
+                let mut opp_lo = 0u128;
+                let mut mine_top = 0u128;
+                let mut opp_top = 0u128;
+                let mut loose = 0u16;
+                let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+                let mut col_lo_h = [0u32; 4];
+                let mut col_top_tt = [0u32; 4];
+                let mut est_empty = 0u32;
+                for c in 0..w {
+                    let ci = c as usize;
+                    let kind = (next_u64() % 10) as u32;
+                    let lo_h;
+                    let mut tt_val = 0u32;
+                    match kind {
+                        0..=2 => {
+                            let r = 1 + ((next_u64() % 3) as u32); // Low(1..=3)
+                            cols[ci] = ColBand2::Low(r as u8);
+                            lo_h = r;
+                            est_empty += (k - r) + 2 + t;
+                        }
+                        3 => {
+                            cols[ci] = ColBand2::MidLoose;
+                            lo_h = k;
+                            loose |= 1u16 << c;
+                            est_empty += 2 + t;
+                        }
+                        4 => {
+                            cols[ci] = ColBand2::MidEven;
+                            lo_h = k;
+                            est_empty += t;
+                        }
+                        5 => {
+                            cols[ci] = ColBand2::MidUsed;
+                            lo_h = k;
+                            loose |= 1u16 << c;
+                            est_empty += 2 + t;
+                        }
+                        _ => {
+                            let min_tt = t.saturating_sub(2);
+                            let span = t - min_tt + 1;
+                            tt_val = min_tt + ((next_u64() % (span as u64)) as u32);
+                            cols[ci] = ColBand2::Top(tt_val as u8);
+                            lo_h = k;
+                            est_empty += t - tt_val;
+                        }
+                    }
+                    col_lo_h[ci] = lo_h;
+                    col_top_tt[ci] = tt_val;
+                    for r in 0..lo_h {
+                        let is_p = if r == k - 1 && matches!(cols[ci], ColBand2::MidLoose | ColBand2::MidUsed) {
+                            false
+                        } else if r == k - 1 && matches!(cols[ci], ColBand2::MidEven) {
+                            true
+                        } else {
+                            (next_u64() & 1) != 0
+                        };
+                        if is_p {
+                            mine_lo |= 1u128 << bit(h_lo, c, r);
+                        } else {
+                            opp_lo |= 1u128 << bit(h_lo, c, r);
+                        }
+                    }
+                    if matches!(cols[ci], ColBand2::Top(_)) {
+                        for tr in 0..tt_val {
+                            if (next_u64() & 1) != 0 {
+                                mine_top |= 1u128 << bit(h_top, c, 3 + tr);
+                            } else {
+                                opp_top |= 1u128 << bit(h_top, c, 3 + tr);
+                            }
+                        }
+                    }
+                }
+                if est_empty > 9 {
+                    continue;
+                }
+                if four(h_lo, mine_lo) || four(h_lo, opp_lo)
+                    || (t >= 2 && (four(h_top, mine_top) || four(h_top, opp_top)))
+                {
+                    continue;
+                }
+                let key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top, shifted: 0, loose, cols };
+                let Some(plan) = band_aftereven_plus_plan(w, h_lo, k, t, &key, win, true, None) else {
+                    continue;
+                };
+                // Verify concrete board at m = 2 (and m = 3 for first 30 hits).
+                let max_m = if tested_m3 < 30 { 3u32 } else { 2u32 };
+                let mut skipped_init_four = false;
+                for m in 2..=max_m {
+                    let h = k + 2 * m + t;
+                    let base = k + 2 * m;
+                    let mut cm = 0u128;
+                    let mut co = 0u128;
+                    let mut heights = [0u8; MAX_BAND_W];
+                    for c in 0..w {
+                        let ci = c as usize;
+                        for r in 0..col_lo_h[ci] {
+                            let b_lo = bit(h_lo, c, r);
+                            if ((mine_lo >> b_lo) & 1) != 0 {
+                                cm |= 1u128 << bit(h, c, r);
+                            } else {
+                                co |= 1u128 << bit(h, c, r);
+                            }
+                        }
+                        let has_q_k1 = ((opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                        let is_lo = ((loose >> c) & 1) != 0;
+                        match cols[ci] {
+                            ColBand2::Low(r) => heights[ci] = r,
+                            ColBand2::MidLoose => heights[ci] = k as u8,
+                            ColBand2::MidEven => {
+                                fill_alt_top(h, base, c, k, has_q_k1, &mut cm, &mut co);
+                                heights[ci] = base as u8;
+                            }
+                            ColBand2::MidUsed => {
+                                if is_lo {
+                                    // Q@k, P@k+1 (matches Case 7)
+                                    co |= 1u128 << bit(h, c, k);
+                                    cm |= 1u128 << bit(h, c, k + 1);
+                                } else {
+                                    // P@k, Q@k+1
+                                    cm |= 1u128 << bit(h, c, k);
+                                    co |= 1u128 << bit(h, c, k + 1);
+                                }
+                                heights[ci] = (k + 2) as u8;
+                            }
+                            ColBand2::Top(tt) => {
+                                fill_alt_top(h, base, c, k, has_q_k1, &mut cm, &mut co);
+                                for tr in 0..(tt as u32) {
+                                    let b_t = bit(h_top, c, 3 + tr);
+                                    if ((mine_top >> b_t) & 1) != 0 {
+                                        cm |= 1u128 << bit(h, c, base + tr);
+                                    } else {
+                                        co |= 1u128 << bit(h, c, base + tr);
+                                    }
+                                }
+                                heights[ci] = (base + col_top_tt[ci]) as u8;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    if four(h, cm) || four(h, co) {
+                        skipped_init_four = true;
+                        break;
+                    }
+                    let mut bi_active = 0u16;
+                    for c in 0..w as usize {
+                        if plan.bi_mate[c] != 255 && ((plan.ce_stop_mask >> c) & 1) == 0 && ((plan.top_stop_mask >> c) & 1) == 0 {
+                            bi_active |= 1u16 << c;
+                        }
+                    }
+                    let mut seen = Default::default();
+                    let mut stats = ReplayStats::default();
+                    let mut draws = 0u64;
+                    verify_band_aftereven_plus_concrete(
+                        w, h, k, m, cm, co, heights, &plan, bi_active, &mut seen, &mut stats, &mut draws,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "AE+ fuzzer FAILED (iter={}, t={}, win={}, m={}, key={:?}, plan={:?}): {}",
+                            iter, t, win, m, key, plan, e
+                        )
+                    });
+                    if win {
+                        assert_eq!(draws, 0, "AE+ fuzzer win=true had draw (iter={}, t={}, m={})", iter, t, m);
+                        assert!(stats.def_wins > 0, "AE+ fuzzer win=true had 0 def_wins (iter={}, t={}, m={})", iter, t, m);
+                    }
+                }
+                if !skipped_init_four {
+                    tested_plans += 1;
+                    tested_t[t_idx] += 1;
+                    tested_win[win as usize] += 1;
+                    if plan.n_stops > 0 { tested_stops += 1; }
+                    if plan.top_stop_mask != 0 { tested_top_stops += 1; }
+                    if plan.n_ae_killed > 0 { tested_ae_killed += 1; }
+                    if max_m == 3 { tested_m3 += 1; }
+                }
+            }
+            assert!(
+                tested_plans >= 40,
+                "AE+ fuzzer tested too few plans: {} (t={:?}, win={:?}, stops={}, top_stops={}, ae_killed={}, m3={})",
+                tested_plans, tested_t, tested_win, tested_stops, tested_top_stops, tested_ae_killed, tested_m3
+            );
+            eprintln!(
+                "AE+ Case 8 fuzzer OK: plans={} t={:?} win={:?} stops={} top_stops={} ae_killed={} m3={}",
+                tested_plans, tested_t, tested_win, tested_stops, tested_top_stops, tested_ae_killed, tested_m3
+            );
+        }
+
+        // Case 9 (positive `def_ce_top` Rule B test):
+        // `w = 4, k = 4, t = 6`, `col 0 = Top(6)` (`Q@3`, `Top = "PPQQQP"` -> `v_top` at `3+4`),
+        // `cols 1..3 = Top(0)` (`P@3`). Horizontal `def_ce_top` at `3+1` kills Q horizontal threat at `3+4`.
+        {
+            let (w, k, t) = (4u32, 4u32, 6u32);
+            let h_lo = k + 4;
+            let h_top = t + 3;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            let mut mine_top = 0u128;
+            let mut opp_top = 0u128;
+            set_str(h_lo, 0, "PPQQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 1, "PPQP", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 2, "PPQP", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 3, "QQPP", &mut mine_lo, &mut opp_lo);
+            // col 0 Top(6) rows 3..8 = "PPQQQP"
+            for (i, b) in "PPQQQP".bytes().enumerate() {
+                if b == b'P' {
+                    mine_top |= 1u128 << bit(h_top, 0, 3 + i as u32);
+                } else {
+                    opp_top |= 1u128 << bit(h_top, 0, 3 + i as u32);
+                }
+            }
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            cols[0] = ColBand2::Top(6);
+            let key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top, shifted: 0, loose: 0, cols };
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("AE+ Case 9 def_ce_top Rule B must succeed!");
+            assert!(plan.n_ae_killed > 0, "Case 9 must kill Top threats via def_ce_top Rule B!");
+            for &m in &[2u32, 3u32] {
+                let h = k + 2 * m + t;
+                let base = k + 2 * m;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                set_str(h, 0, "PPQQ", &mut cm, &mut co);
+                fill_alt_top(h, base, 0, k, true, &mut cm, &mut co);
+                for (i, b) in "PPQQQP".bytes().enumerate() {
+                    if b == b'P' {
+                        cm |= 1u128 << bit(h, 0, base + i as u32);
+                    } else {
+                        co |= 1u128 << bit(h, 0, base + i as u32);
+                    }
+                }
+                set_str(h, 1, "PPQP", &mut cm, &mut co);
+                fill_alt_top(h, base, 1, k, false, &mut cm, &mut co);
+                set_str(h, 2, "PPQP", &mut cm, &mut co);
+                fill_alt_top(h, base, 2, k, false, &mut cm, &mut co);
+                set_str(h, 3, "QQPP", &mut cm, &mut co);
+                fill_alt_top(h, base, 3, k, false, &mut cm, &mut co);
+                assert!(!four(h, cm) && !four(h, co), "Case 9 initial board must be non-terminal");
+                let heights = [h as u8, base as u8, base as u8, base as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("Case 9 def_ce_top Rule B concrete replay must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn band_claim_odd_exhaustive_concrete_replay() {
+        let fill_alt_top = |h: u32, to: u32, c: u32, from: u32, start_p: bool, cm: &mut u128, co: &mut u128| {
+            let mut r = from;
+            let mut p_turn = start_p;
+            while r < to {
+                if p_turn {
+                    *cm |= 1u128 << bit(h, c, r);
+                } else {
+                    *co |= 1u128 << bit(h, c, r);
+                }
+                p_turn = !p_turn;
+                r += 1;
+            }
+        };
+        let set_str = |h: u32, c: u32, s: &str, cm: &mut u128, co: &mut u128| {
+            for (r, b) in s.bytes().enumerate() {
+                if b == b'P' {
+                    *cm |= 1u128 << bit(h, c, r as u32);
+                } else {
+                    *co |= 1u128 << bit(h, c, r as u32);
+                }
+            }
+        };
+
+        // Explicit MidOdd Rule A stop test at sr = K + 2 = 6 (w=4, k=4, t=0):
+        // col 0 = MidOdd (Q@3, P@4 -> stops at (0,6)!), col 3 = MidEven (len=4, def_ce_mid at (3,5) kills Q diag (0,3)-(3,6)!).
+        {
+            let (w, k, t) = (4u32, 4u32, 0u32);
+            let h_lo = k + 4;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            set_str(h_lo, 0, "QPPQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 1, "QQPP", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 2, "PQQQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 3, "QQPP", &mut mine_lo, &mut opp_lo);
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            cols[0] = ColBand2::MidOdd;
+            cols[3] = ColBand2::MidEven;
+            let key = BandKey2 { mine_lo, opp_lo, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols };
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("MidOdd Rule A stop at K+2 must succeed!");
+            assert_eq!(plan.ce_stop_mask & 1, 1);
+            assert_eq!(plan.stop_row[0], (k + 2) as u8);
+            for &m in &[2u32, 3u32] {
+                let h = k + 2 * m + t;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                set_str(h, 0, "QPPQP", &mut cm, &mut co);
+                set_str(h, 1, "QQPP", &mut cm, &mut co);
+                fill_alt_top(h, h, 1, k, false, &mut cm, &mut co);
+                set_str(h, 2, "PQQQ", &mut cm, &mut co);
+                fill_alt_top(h, h, 2, k, true, &mut cm, &mut co);
+                set_str(h, 3, "QQPP", &mut cm, &mut co);
+                assert!(!four(h, cm) && !four(h, co), "MidOdd stop initial board must be non-terminal");
+                let heights = [(k + 1) as u8, h as u8, h as u8, k as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("MidOdd stop K+2 concrete replay must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+        }
+
+        // Explicit MidOdd Rule A stop test at Top row 1 (w=4, k=4, t=2):
+        // col 0 = MidOdd (Q@3 -> P@4, Q@5, ... -> wins via Top row 1 diagonal (0,1)-(1,2)-(2,3)-(3,4)!).
+        {
+            let (w, k, t) = (4u32, 4u32, 2u32);
+            let h_lo = k + 4;
+            let h_top = t + 3;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            let mut mine_top = 0u128;
+            let mut opp_top = 0u128;
+            set_str(h_lo, 0, "PQQQ", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 1, "QPPP", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 2, "PPQP", &mut mine_lo, &mut opp_lo);
+            set_str(h_lo, 3, "QQPQ", &mut mine_lo, &mut opp_lo);
+            // col 1 Top(2): "QQ"
+            opp_top |= (1u128 << bit(h_top, 1, 3)) | (1u128 << bit(h_top, 1, 4));
+            // col 2 Top(2): "PQ"
+            mine_top |= 1u128 << bit(h_top, 2, 3);
+            opp_top |= 1u128 << bit(h_top, 2, 4);
+            // col 3 Top(2): "QP"
+            opp_top |= 1u128 << bit(h_top, 3, 3);
+            mine_top |= 1u128 << bit(h_top, 3, 4);
+            let mut cols = [ColBand2::Top(2); MAX_BAND_W];
+            cols[0] = ColBand2::MidOdd;
+            let key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top, shifted: 0, loose: 0, cols };
+            let plan = band_aftereven_plus_plan(w, h_lo, k, t, &key, true, true, None)
+                .expect("MidOdd Rule A stop at Top row 1 must succeed!");
+            assert_eq!(plan.ce_stop_mask & 1, 1);
+            assert_eq!(plan.stop_row[0], 254);
+            for &m in &[2u32, 3u32] {
+                let h = k + 2 * m + t;
+                let base = k + 2 * m;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                set_str(h, 0, "PQQQP", &mut cm, &mut co);
+                set_str(h, 1, "QPPP", &mut cm, &mut co);
+                fill_alt_top(h, base, 1, k, false, &mut cm, &mut co);
+                co |= (1u128 << bit(h, 1, base)) | (1u128 << bit(h, 1, base + 1));
+                set_str(h, 2, "PPQP", &mut cm, &mut co);
+                fill_alt_top(h, base, 2, k, false, &mut cm, &mut co);
+                cm |= 1u128 << bit(h, 2, base);
+                co |= 1u128 << bit(h, 2, base + 1);
+                set_str(h, 3, "QQPQ", &mut cm, &mut co);
+                fill_alt_top(h, base, 3, k, true, &mut cm, &mut co);
+                co |= 1u128 << bit(h, 3, base);
+                cm |= 1u128 << bit(h, 3, base + 1);
+                assert!(!four(h, cm) && !four(h, co), "MidOdd Top1 initial board must be non-terminal");
+                let heights = [(k + 1) as u8, h as u8, h as u8, h as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_band_aftereven_plus_concrete(w, h, k, m, cm, co, heights, &plan, 0, &mut seen, &mut stats, &mut draws)
+                    .expect("MidOdd stop Top row 1 concrete replay must pass!");
+                assert_eq!(draws, 0);
+                assert!(stats.def_wins > 0);
+            }
+        }
+
+        // Concrete cascade simulator for `band_claim_odd_plan`:
+        fn verify_claim_odd_concrete(
+            w: u32,
+            h: u32,
+            mine: u128,
+            opp: u128,
+            heights: [u8; MAX_BAND_W],
+            active_odd: u32,
+            seen: &mut std::collections::HashSet<(u128, u128, u32), std::hash::BuildHasherDefault<FxHasher>>,
+            stats: &mut ReplayStats,
+            draws: &mut u64,
+        ) -> Result<(), String> {
+            if !seen.insert((mine, opp, active_odd)) {
+                return Ok(());
+            }
+            stats.tce_nodes += 1;
+            let mut moved = false;
+            for c in 0..w {
+                let ci = c as usize;
+                let hc = heights[ci] as u32;
+                if hc >= h {
+                    continue;
+                }
+                moved = true;
+                let opp1 = opp | (1u128 << bit(h, c, hc));
+                if four(h, opp1) {
+                    return Err(format!("SOUNDNESS BUG in BandClaimOdd: opp wins at c={} r={} (h={}, active_odd={})", c, hc, h, active_odd));
+                }
+                let mut h1 = heights;
+                h1[ci] += 1;
+                if c == active_odd && hc + 1 == h {
+                    // Cascade: Defender plays lowest empty cell of first non-full col `d`, switching `active_odd = d`.
+                    if let Some(d) = (0..w).find(|&cc| (h1[cc as usize] as u32) < h) {
+                        let hd = h1[d as usize] as u32;
+                        let mine2 = mine | (1u128 << bit(h, d, hd));
+                        if four(h, mine2) {
+                            stats.def_wins += 1;
+                            continue;
+                        }
+                        h1[d as usize] += 1;
+                        verify_claim_odd_concrete(w, h, mine2, opp1, h1, d, seen, stats, draws)?;
+                    } else {
+                        *draws += 1;
+                    }
+                } else {
+                    let hdc = h1[ci] as u32;
+                    if hdc >= h {
+                        return Err(format!("SOUNDNESS BUG in BandClaimOdd: reply col {} full (active_odd={})", c, active_odd));
+                    }
+                    let mine2 = mine | (1u128 << bit(h, c, hdc));
+                    if four(h, mine2) {
+                        stats.def_wins += 1;
+                        continue;
+                    }
+                    h1[ci] += 1;
+                    verify_claim_odd_concrete(w, h, mine2, opp1, h1, active_odd, seen, stats, draws)?;
+                }
+            }
+            if !moved {
+                *draws += 1;
+            }
+            Ok(())
+        }
+
+        // Deterministic PRNG concrete-replay fuzzer (>= 150 plans) across w={4,5}, k={4,5}, t={0,2}, m={2,3}, win={false,true}.
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut tested = 0usize;
+        let mut tested_win = [0usize; 2];
+        let mut tested_t = [0usize; 2];
+        let mut tested_kinds = [0usize; 4]; // Low, MidOdd, MidEvenShifted, Top
+        let mut tested_m3 = 0usize;
+
+        for iter in 0..250_000usize {
+            if tested >= 200 && tested_win[0] >= 40 && tested_win[1] >= 40 && tested_t[0] >= 40 && tested_t[1] >= 40 {
+                break;
+            }
+            let w = if (iter & 1) == 0 { 4u32 } else { 5u32 };
+            let k = if ((iter >> 1) & 1) == 0 { 4u32 } else { 5u32 };
+            let t = if ((iter >> 2) & 1) == 0 { 0u32 } else { 2u32 };
+            let win = ((iter >> 3) & 1) != 0;
+            let h_lo = k + 4;
+            let h_top = t + 3;
+            let cs = (next_u64() % (w as u64)) as u32;
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            let mut mine_top = 0u128;
+            let mut opp_top = 0u128;
+            let mut shifted = 0u16;
+            let mut loose = 0u16;
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            let mut col_lo_h = [0u32; MAX_BAND_W];
+            let mut col_top_tt = [0u32; MAX_BAND_W];
+            let mut est_empty = 0u32;
+            let mut cs_kind = 0usize;
+
+            for c in 0..w {
+                let ci = c as usize;
+                let lo_h;
+                let mut tt_val = 0u32;
+                if c == cs {
+                    let pick = (next_u64() % (if t >= 2 { 4 } else { 3 })) as usize;
+                    cs_kind = pick;
+                    match pick {
+                        0 => {
+                            // Low(r) with odd rem
+                            let r = k - 1;
+                            cols[ci] = ColBand2::Low(r as u8);
+                            lo_h = r;
+                            est_empty += 1 + 4 + t;
+                        }
+                        1 => {
+                            cols[ci] = ColBand2::MidOdd;
+                            lo_h = k;
+                            est_empty += 3 + t;
+                        }
+                        2 => {
+                            cols[ci] = ColBand2::MidEvenShifted;
+                            lo_h = k;
+                            shifted |= 1u16 << c;
+                            est_empty += 3 + t;
+                        }
+                        _ => {
+                            tt_val = t - 1; // odd rem
+                            cols[ci] = ColBand2::Top(tt_val as u8);
+                            lo_h = k;
+                            est_empty += 1;
+                        }
+                    }
+                } else {
+                    let pick = (next_u64() % 10) as u32;
+                    match pick {
+                        0 => {
+                            let r = k - 2; // even rem
+                            cols[ci] = ColBand2::Low(r as u8);
+                            lo_h = r;
+                            est_empty += 2 + 4 + t;
+                        }
+                        1 => {
+                            cols[ci] = ColBand2::MidLoose;
+                            lo_h = k;
+                            loose |= 1u16 << c;
+                            est_empty += 4 + t;
+                        }
+                        2 => {
+                            cols[ci] = ColBand2::MidEven;
+                            lo_h = k;
+                            est_empty += t;
+                        }
+                        3 => {
+                            cols[ci] = ColBand2::MidUsed;
+                            lo_h = k;
+                            loose |= 1u16 << c;
+                            est_empty += 2 + t;
+                        }
+                        4 if t >= 2 => {
+                            tt_val = 0; // even rem, non-full Top(0)
+                            cols[ci] = ColBand2::Top(0);
+                            lo_h = k;
+                            est_empty += t;
+                        }
+                        _ => {
+                            tt_val = t; // frozen Top(T)
+                            cols[ci] = ColBand2::Top(t as u8);
+                            lo_h = k;
+                        }
+                    }
+                }
+                col_lo_h[ci] = lo_h;
+                col_top_tt[ci] = tt_val;
+                for r in 0..lo_h {
+                    let is_p = if r == k - 1 && matches!(cols[ci], ColBand2::MidLoose | ColBand2::MidUsed | ColBand2::MidOdd) {
+                        false
+                    } else if r == k - 1 && matches!(cols[ci], ColBand2::MidEven | ColBand2::MidEvenShifted) {
+                        true
+                    } else {
+                        (next_u64() & 1) != 0
+                    };
+                    if is_p {
+                        mine_lo |= 1u128 << bit(h_lo, c, r);
+                    } else {
+                        opp_lo |= 1u128 << bit(h_lo, c, r);
+                    }
+                }
+                if matches!(cols[ci], ColBand2::Top(_)) {
+                    for tr in 0..tt_val {
+                        if (next_u64() & 1) != 0 {
+                            mine_top |= 1u128 << bit(h_top, c, 3 + tr);
+                        } else {
+                            opp_top |= 1u128 << bit(h_top, c, 3 + tr);
+                        }
+                    }
+                }
+            }
+            if est_empty > 8 {
+                continue;
+            }
+            if four(h_lo, mine_lo) || four(h_lo, opp_lo) || (t >= 2 && (four(h_top, mine_top) || four(h_top, opp_top))) {
+                continue;
+            }
+            let key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top, shifted, loose, cols };
+            if !quiet_lo2_exact(w, h_lo, k, mine_lo, opp_lo, shifted, loose)
+                || !quiet_top2_exact(w, h_lo, k, t, mine_lo, opp_lo, opp_top, shifted, loose)
+            {
+                continue;
+            }
+            let Some(got_cs) = band_claim_odd_plan(w, h_lo, k, t, &key, win, None) else {
+                continue;
+            };
+            assert_eq!(got_cs as u32, cs);
+            let max_m = if tested_m3 < 30 { 3u32 } else { 2u32 };
+            let mut skip = false;
+            for m in 2..=max_m {
+                let h = k + 2 * m + t;
+                let base = k + 2 * m;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                let mut heights = [0u8; MAX_BAND_W];
+                for c in 0..w {
+                    let ci = c as usize;
+                    for r in 0..col_lo_h[ci] {
+                        let b_lo = bit(h_lo, c, r);
+                        if ((mine_lo >> b_lo) & 1) != 0 {
+                            cm |= 1u128 << bit(h, c, r);
+                        } else {
+                            co |= 1u128 << bit(h, c, r);
+                        }
+                    }
+                    let has_q_k1 = ((opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                    match cols[ci] {
+                        ColBand2::Low(r) => heights[ci] = r,
+                        ColBand2::MidLoose => heights[ci] = k as u8,
+                        ColBand2::MidEven => {
+                            fill_alt_top(h, base, c, k, false, &mut cm, &mut co);
+                            heights[ci] = base as u8;
+                        }
+                        ColBand2::MidUsed => {
+                            co |= 1u128 << bit(h, c, k);
+                            cm |= 1u128 << bit(h, c, k + 1);
+                            heights[ci] = (k + 2) as u8;
+                        }
+                        ColBand2::MidOdd | ColBand2::MidEvenShifted => {
+                            cm |= 1u128 << bit(h, c, k);
+                            heights[ci] = (k + 1) as u8;
+                        }
+                        ColBand2::Top(tt) => {
+                            fill_alt_top(h, base, c, k, has_q_k1, &mut cm, &mut co);
+                            for tr in 0..(tt as u32) {
+                                let b_t = bit(h_top, c, 3 + tr);
+                                if ((mine_top >> b_t) & 1) != 0 {
+                                    cm |= 1u128 << bit(h, c, base + tr);
+                                } else {
+                                    co |= 1u128 << bit(h, c, base + tr);
+                                }
+                            }
+                            heights[ci] = (base + col_top_tt[ci]) as u8;
+                        }
+                    }
+                }
+                if four(h, cm) || four(h, co) {
+                    skip = true;
+                    break;
+                }
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                let mut draws = 0u64;
+                verify_claim_odd_concrete(w, h, cm, co, heights, cs, &mut seen, &mut stats, &mut draws)
+                    .unwrap_or_else(|e| {
+                        panic!("BandClaimOdd fuzzer FAILED (iter={}, w={}, k={}, t={}, win={}, m={}, cs={}, key={:?}): {}", iter, w, k, t, win, m, cs, key, e)
+                    });
+                if win {
+                    assert_eq!(draws, 0, "BandClaimOdd win=true had draw (iter={}, m={})", iter, m);
+                    assert!(stats.def_wins > 0, "BandClaimOdd win=true had 0 def_wins (iter={}, m={})", iter, m);
+                }
+            }
+            if !skip {
+                tested += 1;
+                tested_win[win as usize] += 1;
+                tested_t[(t / 2) as usize] += 1;
+                tested_kinds[cs_kind] += 1;
+                if max_m == 3 { tested_m3 += 1; }
+            }
+        }
+        assert!(
+            tested >= 150,
+            "BandClaimOdd fuzzer tested too few plans: {} (win={:?}, t={:?}, kinds={:?})",
+            tested, tested_win, tested_t, tested_kinds
+        );
+        eprintln!(
+            "BandClaimOdd fuzzer OK: plans={} win={:?} t={:?} kinds={:?} m3={}",
+            tested, tested_win, tested_t, tested_kinds, tested_m3
+        );
     }
 }
