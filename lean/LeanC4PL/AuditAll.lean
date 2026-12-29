@@ -10,6 +10,10 @@ import LeanC4PL.Exports.Band4x3m2Cert
 import LeanC4PL.Exports.Band5x2m2Cert
 import LeanC4PL.Exports.Band6x2m2Cert
 import LeanC4PL.Exports.Band4xOddDrawCert
+import LeanC4PL.BandV2Sound
+import LeanC4PL.Exports.Band5x3m0FirstCert
+import LeanC4PL.Exports.Band6x3m0FirstCert
+import LeanC4PL.Exports.Band7x3m0FirstCert
 
 /-!
 # Complete Axiom & Kernel Audit (`LeanC4PL.AuditAll`)
@@ -26,7 +30,7 @@ with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
 #print axioms LeanC4PL.secondWins_of_typecheck
 #print axioms LeanC4PL.draw_of_typecheck
 
--- 2. Two-Ended Symbolic Infinite-Height Band Calculus Soundness
+-- 2. Two-Ended Symbolic Infinite-Height Band Calculus Soundness (v1 & v2)
 #print axioms LeanC4PL.Band.band_table_sound
 #print axioms LeanC4PL.Band.band_firstWins_all
 #print axioms LeanC4PL.Band.band_secondWins_all
@@ -34,6 +38,12 @@ with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
 #print axioms LeanC4PL.Band.band_not_secondWins_all
 #print axioms LeanC4PL.Band.band_draw_all
 #print axioms LeanC4PL.Band.band_draw_of_tables
+#print axioms LeanC4PL.BandV2.band2_table_sound
+#print axioms LeanC4PL.BandV2.band2_firstWins_all
+#print axioms LeanC4PL.BandV2.band2_secondWins_all
+#print axioms LeanC4PL.BandV2.band2_not_firstWins_all
+#print axioms LeanC4PL.BandV2.band2_not_secondWins_all
+#print axioms LeanC4PL.BandV2.band2_draw_of_tables
 
 -- 3. Gate 1 & Gate 4A Certified Board Proofs
 #print axioms LeanC4PL.Exports.B7x4.board_7x4
@@ -45,7 +55,7 @@ with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
 #print axioms LeanC4PL.Exports.DiscoveredRules.rule_10_7x6_first_wins_p77
 #print axioms LeanC4PL.Exports.DiscoveredRules.rule_30_6x5_second_draws_p46_d1
 
--- 5. Gate 4B Certified Infinite-Height Two-Ended Theorems
+-- 5. Gate 4B Certified Infinite-Height Two-Ended Theorems (Band v1 + BandV2)
 #print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_4_even_all
 #print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_5_even_all
 #print axioms LeanC4PL.Exports.InfiniteHeights.not_firstWins_4_even_band
@@ -54,3 +64,6 @@ with zero `sorry`, zero `native_decide`, zero custom axioms, and unchanged
 #print axioms LeanC4PL.Exports.Band6x2m2Cert.not_firstWins_6_even_band
 #print axioms LeanC4PL.Exports.Band4x3m0FirstCert.not_secondWins_4_odd_all
 #print axioms LeanC4PL.Exports.Band4xOddDrawCert.draw_4_odd_band
+#print axioms LeanC4PL.Exports.Band5x3m0FirstCert.not_secondWins_5_odd_band
+#print axioms LeanC4PL.Exports.Band6x3m0FirstCert.not_secondWins_6_odd_band
+#print axioms LeanC4PL.Exports.Band7x3m0FirstCert.not_secondWins_7_odd_band

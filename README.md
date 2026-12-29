@@ -8,13 +8,13 @@ Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v
 
 `c4pl` pairs a **one-time kernel-verified Lean 4 soundness layer** (`LeanC4PL`) with two specialized Rust search engines — both targeting the unchanged `Connect4/Rules.lean` TCB (`sha256: a2e1cb29...`) and passing both official `leanchecker` and independent `slean`:
 
-| Layer | **Finite Row×Col Engine** (`fast_ab.rs` + `dfpn.rs`) | **Infinite-Height Band Engine** (`band_opt.rs` + `Band.lean`) |
+| Layer | **Finite Row×Col Engine** (`fast_ab.rs` + `dfpn.rs`) | **Infinite-Height Band Engine** (`band_opt.rs` + `Band.lean` / `BandV2.lean`) |
 |---|---|---|
 | **Target** | Exact finite `W × H` boards (`W·(H+1) ≤ 127` bits, covering **14 / 20** open boards in `4–12 × 4–12`) | All heights $H(m) = K + 2m + T$ ($\forall m \ge 2$) simultaneously |
-| **Formal Calculus** | `C4Lang` (`ClaimEven`, `Pair`, `Switch`, `TooLate`, `SafePairs`, `Steady`, `Duel`, `Frame`, `Handoff`, `DagTree`, `Mirror`) | Two-ended symbolic `Band.lean` ($K$ bottom + $2m$ middle + $T$ top, `TopClaimEven`, `eqColsRev`) |
+| **Formal Calculus** | `C4Lang` (`ClaimEven`, `Pair`, `Switch`, `TooLate`, `SafePairs`, `Steady`, `Duel`, `Frame`, `Handoff`, `DagTree`, `Mirror`) | Two-ended symbolic `Band` + `BandV2` (`MidEvenShifted`, `MidLoose` `FR=1`, `checkPSureWin2`, `checkTopQuietAll2`, `checkBandBaseInverse2`) |
 | **Search & Memory** | Lock-free Lazy-SMP zero-window Alpha-Beta (`ABTT`) & cooperative `df-pn` (`PackedTT`) at **8 B/entry** (8B slots / 64 GB RAM) | 256-shard cooperative `df-pn` (`SharedBandTT`) with 64-byte cache-line `PackedBandKey` (**82.1 B/state**) |
-| **PL Pruning Mechanism** | Sound `h ≥ 4` `Mu`/`Nu` `TooLate` + Allis `Victor` Set-Cover (`victor.rs`: `Base`/`Low`/`HighInverse`, `Aftereven`, `PairWin`) + Dynamic `Frame` Decomposition + `rem ≤ 3` cutoffs | `+EvenFree`, `FR=1` (`H_lo = K + 4`), `FullClaimEven`/`FullQuietAll`, Exact `MidOdd` Parity (`quiet_lo2_exact`/`quiet_top2_exact`), `p_sure` + `INNER` |
-| **Proof Export** | Direct `C4Lang`-typechecked `DagTree` → Lean 4 (`extract_ab_dag` / `extract_dag`) | Sharded $O(\log N)$ balanced tree → Lean 4 (`Band*Cert.lean`) |
+| **PL Pruning Mechanism** | Sound `h ≥ 4` `Mu`/`Nu` `TooLate` + Allis `Victor` Set-Cover (`victor.rs`: `Base`/`Low`/`HighInverse`, `Aftereven`, `PairWin`) + Dynamic `Frame` Decomposition + `rem ≤ 3` cutoffs | `+EvenFree`, `FR=1` (`H_lo = K + 4`), `TopClaimEven`/`TopQuietAll`, Exact `MidOdd` Parity, Generalized `BandBaseInverse`, `p_sure` + `INNER` |
+| **Proof Export** | Direct `C4Lang`-typechecked `DagTree` → Lean 4 (`extract_ab_dag` / `extract_dag`) | Sharded $O(\log N)$ balanced tree → Lean 4 (`Band*Cert.lean`, `:= Eq.refl true`, 4.8× faster kernel) |
 
 ## Verified Wins
 
@@ -58,9 +58,12 @@ Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v
   - `c4pl` matched 4-col (20k nodes, 300 states): **384 / 600** (64.0%) settled (**+21** over matched 4-col baseline, including **+13** on `8x8` and **+7** on `8x7`).
   - Published `c4pl` (40k nodes, 600 states): **386 / 600** (64.3%) settled — **147 / 361 (40.7%)** of 3-col-unsettled positions, with 30 top ROI rules certified in Lean 4 (`Est Ops` in `GATE3_REPORT.md` are static estimates).
 
-### 2. Infinite-Height Band Wins (`Band.lean`, `PARETO_REPORT.md`)
+### 2. Infinite-Height Band Wins (`Band.lean`, `BandV2.lean`, `BandV2Sound.lean`, `PARETO_REPORT.md`)
 
-- **Formally Verified Two-Ended Infinite-Height Theorems (`AuditAll.lean`, 151/151 dual-verified Lean jobs — official `leanchecker` + independent `slean`):**
+- **Formally Verified Two-Ended Infinite-Height Theorems (`AuditAll.lean` — all dual-verified by BOTH official `leanprover/lean4:v4.36.0` `leanchecker` AND independent `vjeux/slean:v4.36.0-slean.1.22.0`):**
+  - **NEW — OPEN STANDARD-WIDTH `not_secondWins_7_odd_band` (`Band7x3m0FirstCert.lean`):** $\forall m \ge 2,\; \neg\text{SecondWins}\; 7\; (3 + 2m + 0)$ (**82,102** states: `branch=47,542`, `pSure=158`, `tce=5,111`, `bi=29,291`, `open=3`, `FR=1`, `+BI`, 32 shards; built in **254s** on 32-vCPU Spot, **71/71 modules passed official `leanchecker` in 84s and independent `slean` in 58s**). First formally verified infinite-height theorem at standard Connect Four width 7 — settles the first half of **open `7×11`** and all taller odd heights (`7×7, 7×9, 7×11, 7×13, ..., 7×∞`).
+  - **NEW — `not_secondWins_6_odd_band` (`Band6x3m0FirstCert.lean`):** $\forall m \ge 2,\; \neg\text{SecondWins}\; 6\; (3 + 2m + 0)$ (**17,837** states, `open=2`, `FR=0`, `+EF +TQA`, 8 shards, dual-verified!).
+  - **NEW — `not_secondWins_5_odd_band` (`Band5x3m0FirstCert.lean`):** $\forall m \ge 2,\; \neg\text{SecondWins}\; 5\; (3 + 2m + 0)$ (**1,430** states, `open=0`, `FR=0`, `+EF +BI`, 2 shards, dual-verified!).
   - **`draw_4_odd_band` (`Band4xOddDrawCert.lean`) — `c4pl`'s first machine-checked infinite-height `Draw` theorem:** $\forall m \ge 2,\; \text{Draw}\; 4\; (3 + 2m + 2)$ (all odd heights $H \ge 9$, combining `Band4x3m0FirstCert` and `Band4x3m2Cert` via `band_draw_of_tables`!)
   - **`not_secondWins_4_odd_all` (`Band4x3m0FirstCert.lean`):** $\forall m \ge 2,\; \neg\text{SecondWins}\; 4\; (3 + 2m + 0)$ (**521** states, 2 shards, certified via kernel-verified parity-free `checkTopQuietAll` / `topQuietAll_sound` in `Band.lean`!)
   - `not_firstWins_4_even_all` ($\forall m \ge 2,\; \neg\text{FirstWins}\; 4\; (2 + 2m + 0)$)
@@ -87,14 +90,15 @@ All runs use identical `Band.lean` base rules (`EF = false, FR = false`) and a m
 
 Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ also prove (773 / 1,318 states). On 7-col full-center-column `FirstWins` (`band-seven-full`), exact `MidOdd` parity (`quiet_lo2_exact`/`quiet_top2_exact`) cuts `7×(6+2m+0)` `pn` by **−36%** (`5,301 → 3,393`, `dn=49,402` at 15M nodes) and reaches `pn=3,972, dn=56,510` on `7×(6+2m+2)`.
 
-## Experimental `+EvenFree + FR=1 + Generalized BandBaseInverse` (`H_lo = K + 4`) Breakthroughs (`band-first-attack`, `band-8-attack`, `band-verify-first`)
+## `BandV2` Kernel Verifier (`BandV2.lean` + `BandV2Sound.lean`) & Frontier Probing
 
-The experimental Rust solver extends `Band` with even-row free moves (`MidEven -> MidEvenShifted`), `FR=1` (`MidLoose`, `H_lo = K + 4`), `FullClaimEvenNu`/`Mu`, `FullQuietAllNu`, **Exact `MidOdd` + `MidLoose/MidUsed` Parity** (`quiet_lo2_exact`/`quiet_top2_exact` + `even_cols`/`odd_cols` at **0 extra bytes** per 64B cache-line state), and **Generalized `BandBaseInverse`** (`Low(odd)` + `Top(odd)` + `MidOdd` + `MidEvenShifted` + killed horizontal/diagonal lines + `SecondWins` $\mu$-mode). Verified **14/14** on Second-player boards (`band-verify-fr1`, up to `4.51M` paths on `6×8`) and **12/12** on First-player boards (`band-verify-first`, up to **`163.1M`** concrete paths on `7×7`)!
+`BandV2` formalizes the full Rust `band_opt.rs` abstract interpreter directly in Lean 4 — adding `MidEvenShifted` (`EvenFree`), `MidLoose` (`FR=1`, `H_lo = K + 4`), `checkPSureWin2`, `checkTopQuietAll2`, and `checkBandBaseInverse2` (with killed horizontal/diagonal lines across paired odd columns), plus **4.8× Lean 4 kernel checking optimizations** (`List`-based `eqCols2`/`eqColsRev2`/`looseColsMaskList`, structural recursion `allTopFull2Aux`/`hasPlayable2Aux`, fast-zero shortcuts, and `:= Eq.refl true` shards).
 
-- **NEW — Proved Open Infinite-Height Odd-Column `¬SecondWins` Families Locally at \$0 (4 Cores, Exhaustively Concrete-Verified!):**
-  - **`7×(3+2m+0)` `¬SecondWins` (`open col 3`, $+EF +FR=1 +TQA +BI$) — ALL PROVED in `38.04s` (`8.03M` nodes, `1.90M` unique AND states, `250 MB` RSS)!** Resolves half of the entire **open** odd-height 7-column family ($H = 7, 9, 11, 13, 15, 17, \dots, \infty$): opening center guarantees Second Player can **never** win on any odd-height 7-column Connect Four board. Exhaustively concrete-verified across **`163.1M` `7×7` adversary paths** (`77.9M` Defender wins, `47.5k` `MidLoose` deferrals, `23.8k` `EvenFree` moves, **0 soundness bugs**). (`FR=1` was decisive: `FR=0` disproved `opp reply col 3` in `19.93s`.)
-  - **`6×(3+2m+0)` `¬SecondWins` (`open col 2`, `+EF`, `FR=0`) — ALL PROVED in `8.02s` (`1.92M` nodes, `547k` unique AND states, `108 MB` RSS)!** Exhaustively concrete-verified on `6×7` (`168k` concrete nodes, `95.0k` Defender wins, 0 bugs).
-  - **`5×(3+2m+0)` `¬SecondWins` (`open col 0`, `+EF`, `FR=0`) — ALL PROVED in `0.25s` (`24.3k` nodes, `6.2k` unique AND states)!** Exhaustively concrete-verified on `5×7` and `5×9` (`2.51M` paths, 0 bugs).
+- **Dual-Verified `BandV2` Odd-Height `¬SecondWins` Frontier (`band-export-v2`):**
+  - **`7×(3+2m+0)` `¬SecondWins` (`open col 3`, `+EF +FR=1 +TQA +BI`):** **PROVED & LEAN 4 DUAL-VERIFIED** (`Band7x3m0FirstCert.lean`, **82,102** states, 32 shards; Rust search `38.04s` / `8.03M` nodes locally, exhaustive concrete replay across `163.1M` `7×7` paths; 71/71 Lean modules verified by official `leanchecker` in `84s` + independent `slean` in `58s`!).
+  - **`6×(3+2m+0)` `¬SecondWins` (`open col 2`, `+EF`, `FR=0`):** **PROVED & LEAN 4 DUAL-VERIFIED** (`Band6x3m0FirstCert.lean`, **17,837** states, 8 shards; `8.02s` locally).
+  - **`5×(3+2m+0)` `¬SecondWins` (`open col 0`, `+EF +BI`, `FR=0`):** **PROVED & LEAN 4 DUAL-VERIFIED** (`Band5x3m0FirstCert.lean`, **1,430** states, 2 shards; `0.25s` locally).
+  - **`8×(3+2m+0)` `¬SecondWins` (`open col 3`, `+EF +FR=1 +TQA +BI`):** **ALIVE** past `8M` local nodes (`55.5s`, 0 disproofs, `r0..r3 dn >> pn`: `1296/8334`, `2081/7391`, `3518/4523`, `1928/3745`) — next width-8 target!
 - **Wave 5B Genoa Spot (`c2340ed`, `Exact MidOdd + MidLoose Parity`, `c3d-highmem-16`, `us-east1-b`, 29m, ~\$0.145, `3.2B` total Band nodes):**
   - **`6×(4+2m+2)` `SecondWins` (all even $H \ge 10$):** survived **`200M` nodes** (`60s`, `2.90M n/s`, `5.8 GB` RSS) with **zero disproofs** across all 3 symmetric openings (`c0..c2 dn = 7.4k / 5.0k / 4.4k` — **64× deeper** than `6×(2+2m+4)`!).
   - **`7×(5+2m+2)` `¬FirstWins` (open odd $H \ge 15$):** survived **`1.50B` nodes** (`385.5M` unique states, `34.2 GB` RSS = **`88.7 B/state`**) with **zero disproofs** (`c0..c3 dn = 65.5k / 40.7k / 25.2k / 5.2k`, peak `c3 dn = 28.6k`).
@@ -110,15 +114,15 @@ The experimental Rust solver extends `Band` with even-row free moves (`MidEven -
 - `crates/c4pl-oracle/` — Local `Duel` solver, compositional `Frame`/`Handoff`/`Exchange` synthesizer, exact solver (with fail-soft alpha-beta TT bounds)
 - `crates/c4pl-miner/` — Strategy DAG compressor and rule miner (`GATE3_REPORT.md`)
 - `crates/c4pl-export/` — Sharded Lean 4 proof emitter
-- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `ab-bench`, `ab-frontier`, `ab-gap-mine`, `finite-bench`, `finite-frontier`, `band-discover`, `band-export-opt`, `band-export-draw`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-verify-first`, `band-gap-mine`, `band-8-attack`, `band-first-attack`, `band-pareto`, `dfpn-probe`, `window-probe`) + `victor.rs` Allis set-cover oracle
+- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `ab-bench`, `ab-frontier`, `ab-gap-mine`, `finite-bench`, `finite-frontier`, `band-discover`, `band-export-opt`, `band-export-draw`, `band-v2-probe`, `band-export-v2`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-verify-first`, `band-gap-mine`, `band-8-attack`, `band-first-attack`, `band-pareto`, `dfpn-probe`, `window-probe`) + `victor.rs` Allis set-cover oracle
 - `lean/Connect4/Rules.lean` — Unchanged TCB rules (MIT, upstream `vjeux/slean-connect4`)
-- `lean/LeanC4PL/` — Formal `C4Lang` typechecker, soundness proof, two-ended `Band` calculus (`checkTopClaimEven` + `checkTopQuietAll`), differential tests, certified exports, and `AuditAll.lean`
+- `lean/LeanC4PL/` — Formal `C4Lang` typechecker, soundness proof, two-ended `Band` + `BandV2` calculi (`Band.lean`, `BandV2.lean`, `BandV2Sound.lean`), differential tests, certified exports (`Band5x3m0FirstCert`, `Band6x3m0FirstCert`, `Band7x3m0FirstCert`, etc.), and `AuditAll.lean`
 - `RECON.md`, `GATE3_REPORT.md`, `PARETO_REPORT.md`, `LICENSE` — Recon notes, Gate 3 report, Spot Pareto & frontier report, MIT license & upstream attribution
 
 ## Verification
 
 ```bash
-# Rust workspace build & regression tests (15/15 incl. invalid-cert rejections & BandBaseInverseMu)
+# Rust workspace build & regression tests (16/16 incl. BandV2 invalid-cert rejections & BandBaseInverseMu)
 cargo build --release --workspace
 cargo test --workspace --release
 
@@ -129,9 +133,10 @@ cargo test --workspace --release
 # Controlled T=0 vs T=2 matched-exact-row ablation
 ./target/release/c4pl-cli band-ablation
 
-# Lean 4.36.0 build + official leanchecker audit (single-threaded with larger stack)
+# Lean 4.36.0 build + official leanchecker & independent slean dual audit
 cd lean
-lake build
+lake build LeanC4PL.AuditAll
 ulimit -s unlimited
-LEAN_PATH=.lake/build/lib/lean leanchecker -j1 LeanC4PL.AuditAll
+lake env leanchecker -j1 LeanC4PL.AuditAll
+elan run vjeux/slean:v4.36.0-slean.1.22.0 lake env leanchecker -j1 LeanC4PL.AuditAll
 ```

@@ -83,6 +83,13 @@ fn main() {
         "band-export-draw" => band_opt::run_band_export_draw(
             args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
         ),
+        "band-v2-probe" => band_opt::run_band_v2_probe(
+            args.get(2).map(|s| s.as_str()).unwrap_or("56"),
+        ),
+        "band-export-v2" => band_opt::run_band_export_v2(
+            args.get(2).map(|s| s.as_str()).unwrap_or("56"),
+            args.get(3).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
+        ),
         "dfpn-probe" => dfpn::run_probe_big(),
         "window-probe" => dfpn::run_window_probe(),
         "bench-tt" => dfpn::run_bench_tt(),

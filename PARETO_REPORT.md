@@ -229,6 +229,28 @@ Following Wave 1, we paused cloud spend (~\$0.59 / \$10.00 spent total; 0 active
 | **`7×(3+2m+0)`** | `¬SecondWins` (`open=3`, **`+EF +FR=1 +TQA +BI`**) | **38.04s** (4c) | **`8.03M` / `1.90M` AND** (`250 MB`) | **`7×7` (`163.1M` paths, `77.9M` wins, `47.5k` `MidLoose`, 0 bugs!)** | **ALL PROVED!! (OPEN $H \ge 15$!)** |
 | **`8×(3+2m+0)`** | `¬SecondWins` (`open=3`, `+EF`, `FR=0`) | 126.59s (4c) | `20.0M` / `4.51M` AND | — | `BUDGET` (`0` disproofs, `FR=1` next!) |
 
+---
+
+## 13. Formal `BandV2` Lean 4 Certification of Open `7×(3+2m+0)` + `5×`/`6×` Odd Theorems
+
+- **Kernel-Verified `BandV2` Calculus (`lean/LeanC4PL/BandV2.lean` + `lean/LeanC4PL/BandV2Sound.lean`, 0 `sorry`, 0 `native_decide`, unchanged `Connect4/Rules.lean`):**
+  - Formally proved soundness of `MidEvenShifted` (`EvenFree`), `MidLoose` (`FR=1`, `H_lo = K + 4`), `checkPSureWin2`, `checkTopQuietAll2`, and `checkBandBaseInverse2` (killed horizontal/diagonal lines across paired odd columns).
+  - **4.8× Lean 4 Kernel Checking Speedup (`195s → 41s` on `Band5x3m0First.Chk0`):** Replaced `Array.beq`/`Array.any` with structural `List` pattern matching (`eqCols2`, `eqColsRev2`, `looseColsMaskList`) and structural `Nat` recursion (`allTopFull2Aux`, `hasPlayable2Aux`), added proved fast-zero shortcuts (`oppTop == 0 → true`, `shifted == 0 && loose == 0 → quietLo2Fast`, etc.), and emitted compact positional `⟨...⟩` state literals with `:= Eq.refl true`.
+- **Dual-Verified `BandV2` Certificates (Official `leanprover/lean4:v4.36.0` `leanchecker` + Independent `vjeux/slean:v4.36.0-slean.1.22.0`):**
+
+| Certified Theorem (`AuditAll.lean`) | Opening / Rules | States (`branch / pSure / tqa / tce / bi`) | Shards | Build Time | Dual-Kernel Verification |
+|---|---|---:|---:|---|---|
+| **`Band5x3m0FirstCert.not_secondWins_5_odd_band`** ($\forall m \ge 2, \neg\text{SecondWins}\; 5\; (3+2m+0)$) | `open=0`, `FR=0`, `+EF +BI` | **1,430** (`572 / 98 / 0 / 138 / 622`) | 2 | 65s (4c local) | **PASS** (`leanchecker` + `slean`) |
+| **`Band6x3m0FirstCert.not_secondWins_6_odd_band`** ($\forall m \ge 2, \neg\text{SecondWins}\; 6\; (3+2m+0)$) | `open=2`, `FR=0`, `+EF +TQA` | **17,837** (`13,755 / 1,079 / 3,003 / 0 / 0`) | 8 | 8.5m (4c local) | **PASS** (`leanchecker` + `slean`) |
+| **OPEN `Band7x3m0FirstCert.not_secondWins_7_odd_band`** ($\forall m \ge 2, \neg\text{SecondWins}\; 7\; (3+2m+0)$) | `open=3`, **`FR=1`, `+EF +BI`** | **82,102** (`47,542 / 158 / 0 / 5,111 / 29,291`) | 32 | **254s** (`c2d-highcpu-32` Spot, ~\$0.05) | **PASS ALL 71 MODULES** (`leanchecker` **84s** + `slean` **58s**) |
+
+- **Next Local \$0 Frontier Probes (`+EF +FR=1 +TQA +BI`, 4 local cores):**
+  - **`7×(4+2m+0) ¬SecondWins` (`open=3`, all even heights ≥ 8: `7×8, 7×10, 7×12, ...`):** Survived `10.0M` nodes (`48.0s`, `3.00M` states, `262 MB` RSS) with **0 disproofs** and **strong `dn >> pn` across all 4 replies** (`r0: 1105/11852` [10.7×], `r1: 1778/8461` [4.8×], `r2: 3116/6936` [2.2×], `r3: 2455/6866` [2.8×]). (By contrast, `7×(2+2m+0)` disproved in `4.0s` and `7×(2+2m+2)` had `pn=90.9k >> dn=654`.)
+  - **`8×(3+2m+0) ¬SecondWins` (`open=3`, all odd heights ≥ 7: `8×7, 8×9, 8×11, ...`):** Survived `8.00M` nodes (`55.5s`, `1.94M` states, `262 MB` RSS) with **0 disproofs** and strong `dn >> pn` across all active replies (`r0: 1296/8334`, `r1: 2081/7391`, `r2: 3518/4523`, `r3: 1928/3745`).
+  - **`5×(5+2m+0) ¬FirstWins` (for full infinite `5×(odd) = Draw`):** Survived `10.0M` nodes (`39.6s`, `2.77M` states, `262 MB` RSS) with **0 disproofs** (`c0: 3935/3292`, `c1: 2169/1499`, `c2: 3574/2649`). (At `K=3`, `5×(3+2m+0)` proved `c0` & `c2` in `1.2s` and disproved `c1`.)
+
+
+
 
 
 
