@@ -54,7 +54,8 @@ fn main() {
             let fr1 = args.get(6).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) != 0;
             let threads = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
             let win = args.get(8).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
-            band_opt::run_band8_attack_win(w, k, t, budget, fr1, threads, win);
+            let use_aftereven = args.get(9).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            band_opt::run_band8_attack_win_ae(w, k, t, budget, fr1, threads, win, use_aftereven);
         }
         "band-pareto" => {
             let threads = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -65,6 +66,24 @@ fn main() {
         "band-seven-full" => band_opt::run_band_seven_full_experiment(),
         "band-ablation" => band_opt::run_band_ablation(),
         "band-gap-mine" => band_opt::run_band_gap_mine(),
+        "band-gap-mine-first" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let oc = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(w / 2);
+            let opp = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(oc);
+            let budget = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(2_000_000);
+            band_opt::run_band_gap_mine_first(w, k, t, oc, opp, budget);
+        }
+        "band-gap-mine-second" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let oc = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let budget = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(5_000_000);
+            let ae = args.get(7).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) != 0;
+            band_opt::run_band_gap_mine_second(w, k, t, oc, budget, ae);
+        }
         "band-export-opt" => band_opt::run_band_export_opt(
             args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
         ),
@@ -79,7 +98,8 @@ fn main() {
             let threads = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(0);
             let win = args.get(9).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
             let use_cross = args.get(10).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
-            band_opt::run_band_first_attack(w, k, t, oc, budget, fr1, threads, win, use_cross);
+            let use_aftereven = args.get(11).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            band_opt::run_band_first_attack(w, k, t, oc, budget, fr1, threads, win, use_cross, use_aftereven);
         }
         "band-export-draw" => band_opt::run_band_export_draw(
             args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
@@ -103,6 +123,33 @@ fn main() {
             let thm = args.get(10).map(|s| s.as_str()).unwrap_or("not_secondWins_8_odd_band");
             let exports_dir = args.get(11).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports");
             band_opt::run_band_first_export_par(w, k, t, oc, budget, threads, shard_bits, stem, thm, exports_dir);
+        }
+        "band-first-export-v3" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(6);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let oc = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(2);
+            let budget = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(200_000_000);
+            let threads = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let win = args.get(8).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) != 0;
+            let shard_bits = args.get(9).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let stem = args.get(10).map(|s| s.as_str()).unwrap_or("Band6x5m0FirstWin");
+            let thm = args.get(11).map(|s| s.as_str()).unwrap_or("firstWins_6_5_2m");
+            let exports_dir = args.get(12).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports");
+            band_opt::run_band_first_export_v3(w, k, t, oc, budget, threads, win, shard_bits, stem, thm, exports_dir);
+        }
+        "band-second-export-v3" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(6);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(2);
+            let budget = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(200_000_000);
+            let threads = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let win = args.get(7).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) != 0;
+            let shard_bits = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let stem = args.get(9).map(|s| s.as_str()).unwrap_or("Band6x4m2SecondWin");
+            let thm = args.get(10).map(|s| s.as_str()).unwrap_or("secondWins_6_4_2m_2");
+            let exports_dir = args.get(11).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports");
+            band_opt::run_band_second_export_v3(w, k, t, budget, threads, win, shard_bits, stem, thm, exports_dir);
         }
         "dfpn-probe" => dfpn::run_probe_big(),
         "window-probe" => dfpn::run_window_probe(),
