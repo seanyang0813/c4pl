@@ -165,14 +165,21 @@ Recording what *didn't* work is just as valuable—it stops us from bloating the
 
 ---
 
-## 7. Current Frontier Experiment (`W = 8..12`, `K = 3, T = 0`)
+## 7. Completed `W = 8..12` Scaling Experiment (`c4pl-band-w8-12`, 5.62B Nodes, ~\$0.38)
 
-With `BandV2` stabilized and direct multi-core `SharedBandTT → BandV2` Lean export (`band-first-export-par`, commit `d544a4f`) verified end-to-end on `7×(3+2m+0)`, the current cloud Spot run (`c4pl-band-w8-12`, 32-vCPU / 256 GB RAM `n2-highmem-32`, 2-hour auto-delete cap) attacks **all five infinite odd-height families `W = 8, 9, 10, 11, 12` in parallel**:
+With `BandV2` stabilized and direct multi-core `SharedBandTT → BandV2` Lean export (`band-first-export-par`, commit `d544a4f`) verified end-to-end on `7×(3+2m+0)`, we ran all five infinite odd-height families `W = 8, 9, 10, 11, 12` (`K = 3, T = 0`, `¬SecondWins`, exact `BandV2.lean` mode) simultaneously on a single 32-vCPU / 256 GB `n2-highmem-32` Spot VM (`57m 30s` wall time, `116 GB` peak RAM, `0 B` swap, **~\$0.38 total**):
 
-- `8×(3+2m+0)` (`open=3`, 6 threads, `1.2B` nodes) → settles `8×7, 8×9, 8×11, ..., 8×∞`
-- `9×(3+2m+0)` (`open=4`, 6 threads, `1.2B` nodes) → hits open `12×12` frontier `9×11` + `9×13..9×∞`
-- `10×(3+2m+0)` (`open=4`, 6 threads, `1.2B` nodes) → hits `10×9, 10×11, ..., 10×∞`
-- `11×(3+2m+0)` (`open=5`, 6 threads, `1.2B` nodes) → hits `11×7, 11×9, 11×11, ..., 11×∞`
-- `12×(3+2m+0)` (`open=5`, 8 threads, `1.5B` nodes) → hits `12×7, 12×9, 12×11, ..., 12×∞`
+| Width (`K=3, T=0`) | Open | Nodes | Time | Speed | Unique AND States | Result & Key Replies |
+|---|---:|---:|---:|---:|---:|---|
+| **`W = 4..7`** | center | `≤ 8.68M` | `≤ 38s` | `244k n/s` | `≤ 2.15M` | **ALL 4 PROVED & DUAL-VERIFIED IN LEAN 4** (`Band4x3m0`..`Band7x3m0`) |
+| **`W = 8`** | `3` | `517.3M` | `1,150s` | `450k n/s` | `122.3M` (`159 B/st`) | **`DISPROVED`** (`r1, r2, r5` proved; **`r3, r4, r6` disproved**) |
+| **`W = 9`** | `4` | `1.20B` | `3,342s` | `359k n/s` | `256.6M` (`152 B/st`) | **`DISPROVED`** (**`r1, r2, r3, r4` all disproved**; `r0: 143k/4.8k`) |
+| **`W = 10`** | `4` | `1.20B` | `2,151s` | `558k n/s` | `262.2M` (`149 B/st`) | **`BUDGET`** (`root pn=633,279`; `r3..r6` all `109k–145k / 8.7k–22.5k`) |
+| **`W = 11`** | `5` | `1.20B` | `3,088s` | `389k n/s` | `266.0M` (`147 B/st`) | **`BUDGET`** (`root pn=349,317, dn=24,023`; 0 disproofs) |
+| **`W = 12`** | `5` | `1.50B` | `2,414s` | `621k n/s` | `347.9M` (`113 B/st`) | **`BUDGET`** (`root pn=308,974`; `r2, r4, r5, r6` still `dn > pn`, 0 disproofs) |
 
-Any width that proves automatically extracts, Rust-verifies, compiles in Lean 4, and dual-certifies with both `leanchecker` and `slean` before packaging for local pull and GitHub push.
+### Key Structural Discovery: The `W = 7` Flank-Width Phase Transition for `K = 3, T = 0`
+- For **`W = 4, 5, 6, 7`**, a center opening leaves flanks of width **`≤ 3 < 4`**, so Opponent can never build an independent horizontal 4-in-a-row inside a single flank on rows `0..2` — **all four proved and dual-verified in Lean 4**.
+- At **`W = 8`** (`open=3` → right flank `4..7` has width 4) and **`W = 9`** (`open=4` → *both* flanks have width 4), Opponent gets independent 4-column bottom-zone threats, causing `K = 3, T = 0` to **formally disprove** (`W = 8` and `W = 9` both disproved!).
+- **What comes next for `W ≥ 8`:** Rather than throwing more raw nodes at `K = 3, T = 0`, crossing the `W ≥ 8` infinite frontier calls for a **structural PL upgrade** — either deeper exact windows (`K = 5` / `T = 2`), **horizontal `BandFrame` decomposition** (splitting a wide infinite band across a dead/ClaimEven separator column into width-`≤ 7` sub-bands), or targeting the finite `12×12` frontier directly with `dfpn.rs` (`ClaimOdd + Aftereven + Frame`).
+
