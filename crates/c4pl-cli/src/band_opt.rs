@@ -1332,35 +1332,42 @@ pub fn band_aftereven_plan(
 
     let (p_sure_lo, p_sure_top, p_even_cols, p_odd_cols) =
         p_sure_opt.unwrap_or_else(|| p_sure_basic_raw(w, h_lo, k, t, key));
-    let win_sq = winning_squares(h_lo, p_sure_lo);
-    if skip_if_plain {
-        let mut n_odd_pre = 0u32;
-        let mut low_ce_mask = 0u128;
-        let stride_lo = h_lo + 1;
-        for c in 0..w {
-            match key.cols[c as usize] {
-                ColBand2::Low(r) => {
-                    let ru = r as u32;
-                    if ((k - ru) & 1) != 0 {
-                        n_odd_pre += 1;
-                    }
-                    if ru + 1 < k {
-                        let col_bits = ((1u128 << k) - 1) ^ ((1u128 << (ru + 1)) - 1);
-                        low_ce_mask |= col_bits << (c * stride_lo);
-                    }
+    let mut n_odd_pre = 0u32;
+    let mut low_ce_mask = 0u128;
+    let stride_lo = h_lo + 1;
+    let k_mask = (1u128 << k) - 1;
+    for c in 0..w {
+        match key.cols[c as usize] {
+            ColBand2::Low(r) => {
+                let ru = r as u32;
+                if ((k - ru) & 1) != 0 {
+                    n_odd_pre += 1;
                 }
-                ColBand2::MidOdd | ColBand2::MidEvenShifted => n_odd_pre += 1,
-                ColBand2::Top(tt) => {
-                    if ((t - tt as u32) & 1) != 0 {
-                        n_odd_pre += 1;
-                    }
+                if ru + 1 < k {
+                    let col_bits = k_mask ^ ((1u128 << (ru + 1)) - 1);
+                    low_ce_mask |= col_bits << (c * stride_lo);
                 }
-                _ => {}
             }
+            ColBand2::MidOdd | ColBand2::MidEvenShifted => n_odd_pre += 1,
+            ColBand2::Top(tt) => {
+                if ((t - tt as u32) & 1) != 0 {
+                    n_odd_pre += 1;
+                }
+            }
+            _ => {}
         }
-        if (n_odd_pre & 1) != 0 && (win_sq & low_ce_mask) == 0 {
-            return None;
-        }
+    }
+    let can_low_four = low_ce_mask != 0 && four(h_lo, p_sure_lo | low_ce_mask);
+    if skip_if_plain && !can_low_four && !(win && n_odd_pre >= 2 && (n_odd_pre & 1) == 0) {
+        return None;
+    }
+    let win_sq = if can_low_four {
+        winning_squares(h_lo, p_sure_lo)
+    } else {
+        0u128
+    };
+    if skip_if_plain && (n_odd_pre & 1) != 0 && (win_sq & low_ce_mask) == 0 {
+        return None;
     }
 
     let mut mine_lo_all = key.mine_lo;
@@ -8743,6 +8750,11 @@ impl<'a> SharedBandWorker<'a> {
             false
         };
         if settled
+            || (self.use_claim_odd
+                && self.allow_even_free
+                && (self.t & 1) == 0
+                && n_odd == 1
+                && band_claim_odd_plan(self.w, self.h_lo, self.k, self.t, key, self.win, p_sure_opt).is_some())
             || (self.use_aftereven
                 && self.allow_even_free
                 && (self.t & 1) == 0
@@ -8756,11 +8768,6 @@ impl<'a> SharedBandWorker<'a> {
                     || (n_odd & 1) == 0
                     || (0..self.w as usize).any(|c| matches!(key.cols[c], ColBand2::Low(_) | ColBand2::MidLoose | ColBand2::MidOdd)))
                 && band_aftereven_plus_plan(self.w, self.h_lo, self.k, self.t, key, self.win, true, p_sure_opt).is_some())
-            || (self.use_claim_odd
-                && self.allow_even_free
-                && (self.t & 1) == 0
-                && n_odd == 1
-                && band_claim_odd_plan(self.w, self.h_lo, self.k, self.t, key, self.win, p_sure_opt).is_some())
             || (self.use_cross
                 && !self.win
                 && self.allow_even_free
