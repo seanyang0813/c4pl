@@ -78,7 +78,8 @@ fn main() {
             let fr1 = args.get(7).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
             let threads = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(0);
             let win = args.get(9).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
-            band_opt::run_band_first_attack(w, k, t, oc, budget, fr1, threads, win);
+            let use_cross = args.get(10).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) != 0;
+            band_opt::run_band_first_attack(w, k, t, oc, budget, fr1, threads, win, use_cross);
         }
         "band-export-draw" => band_opt::run_band_export_draw(
             args.get(2).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
@@ -90,6 +91,19 @@ fn main() {
             args.get(2).map(|s| s.as_str()).unwrap_or("56"),
             args.get(3).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports"),
         ),
+        "band-first-export-par" => {
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8);
+            let k = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3);
+            let t = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let oc = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(w / 2);
+            let budget = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(200_000_000);
+            let threads = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let shard_bits = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let stem = args.get(9).map(|s| s.as_str()).unwrap_or("Band8x3m0First");
+            let thm = args.get(10).map(|s| s.as_str()).unwrap_or("not_secondWins_8_odd_band");
+            let exports_dir = args.get(11).map(|s| s.as_str()).unwrap_or("lean/LeanC4PL/Exports");
+            band_opt::run_band_first_export_par(w, k, t, oc, budget, threads, shard_bits, stem, thm, exports_dir);
+        }
         "dfpn-probe" => dfpn::run_probe_big(),
         "window-probe" => dfpn::run_window_probe(),
         "bench-tt" => dfpn::run_bench_tt(),
