@@ -652,13 +652,13 @@ pub fn emit_dag_board_proof_parts(
 
     files.extend(chk_files);
 
-    // Emit main <stem>.lean
+    // Emit main <stem>Cert.lean (distinct from <stem>/ directory so leanchecker checks it cleanly)
     let mut main_src = String::new();
     for idx in 0..leaves.len() {
         writeln!(main_src, "import {}.Chk{}", full_ns, idx).unwrap();
     }
-    writeln!(main_src, "\nnamespace {}", full_ns).unwrap();
-    writeln!(main_src, "open Connect4 LeanC4PL\n").unwrap();
+    writeln!(main_src, "\nnamespace {}Cert", full_ns).unwrap();
+    writeln!(main_src, "open Connect4 LeanC4PL {}\n", full_ns).unwrap();
     for l in &main_lemmas {
         writeln!(main_src, "{}\n", l).unwrap();
     }
@@ -714,8 +714,8 @@ pub fn emit_dag_board_proof_parts(
         }
     }
 
-    writeln!(main_src, "end {}", full_ns).unwrap();
-    files.push((format!("{}.lean", stem), main_src));
+    writeln!(main_src, "end {}Cert", full_ns).unwrap();
+    files.push((format!("{}Cert.lean", stem), main_src));
     files
 }
 
