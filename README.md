@@ -102,7 +102,10 @@ Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ al
   - **`7×(3+2m+0)` `¬SecondWins` (`open col 3`, `+EF +FR=1 +TQA +BI`):** **PROVED & LEAN 4 DUAL-VERIFIED** (`Band7x3m0FirstCert.lean`, **82,102** states, 32 shards; Rust search `38.04s` / `8.03M` nodes locally, exhaustive concrete replay across `163.1M` `7×7` paths; 71/71 Lean modules verified by official `leanchecker` in `84s` + independent `slean` in `58s`!).
   - **`6×(3+2m+0)` `¬SecondWins` (`open col 2`, `+EF`, `FR=0`):** **PROVED & LEAN 4 DUAL-VERIFIED** (`Band6x3m0FirstCert.lean`, **17,837** states, 8 shards; `8.02s` locally).
   - **`5×(3+2m+0)` `¬SecondWins` (`open col 0`, `+EF +BI`, `FR=0`):** **PROVED & LEAN 4 DUAL-VERIFIED** (`Band5x3m0FirstCert.lean`, **1,430** states, 2 shards; `0.25s` locally).
-  - **`8×(3+2m+0)` `¬SecondWins` (`open col 3`, `+EF +FR=1 +TQA +BI`):** **ALIVE** past `8M` local nodes (`55.5s`, 0 disproofs, `r0..r3 dn >> pn`: `1296/8334`, `2081/7391`, `3518/4523`, `1928/3745`) — next width-8 target!
+  - **`W = 8..12` `K = 3, T = 0` `¬SecondWins` Phase-Transition Sweep (`c4pl-band-w8-12`, 32-vCPU / 256 GB `n2-highmem-32` Spot, `5.62B` nodes, `57.5m`, ~\$0.38):**
+    - **`8×(3+2m+0)` (`open=3`, `517.3M` nodes):** **`DISPROVED`** in `BandV2` (`r1, r2, r5` proved; `r3, r4, r6` disproved).
+    - **`9×(3+2m+0)` (`open=4`, `1.20B` nodes):** **`DISPROVED`** in `BandV2` (`r1, r2, r3, r4` all disproved; `r0: 143k/4.8k`).
+    - **`10× / 11× / 12×(3+2m+0)` (`1.2B / 1.2B / 1.5B` nodes):** `BUDGET` (`root pn = 633k / 349k / 309k`, `113–149 B/state`, 0 disproofs on `W = 11, 12`). Confirms the sharp **`W = 7` flank-width phase transition** for `K = 3, T = 0` (`W ≤ 7` leaves flanks of width `≤ 3 < 4`; `W ≥ 8` exposes width-4 flanks — see [`THEORY_AND_EXPERIMENTS.md`](THEORY_AND_EXPERIMENTS.md)).
 - **Wave 5B Genoa Spot (`c2340ed`, `Exact MidOdd + MidLoose Parity`, `c3d-highmem-16`, `us-east1-b`, 29m, ~\$0.145, `3.2B` total Band nodes):**
   - **`6×(4+2m+2)` `SecondWins` (all even $H \ge 10$):** survived **`200M` nodes** (`60s`, `2.90M n/s`, `5.8 GB` RSS) with **zero disproofs** across all 3 symmetric openings (`c0..c2 dn = 7.4k / 5.0k / 4.4k` — **64× deeper** than `6×(2+2m+4)`!).
   - **`7×(5+2m+2)` `¬FirstWins` (open odd $H \ge 15$):** survived **`1.50B` nodes** (`385.5M` unique states, `34.2 GB` RSS = **`88.7 B/state`**) with **zero disproofs** (`c0..c3 dn = 65.5k / 40.7k / 25.2k / 5.2k`, peak `c3 dn = 28.6k`).
@@ -118,15 +121,15 @@ Note: At $K=2, T=0$ (2 exact rows) `5-col` and `6-col` $\neg\text{FirstWins}$ al
 - `crates/c4pl-oracle/` — Local `Duel` solver, compositional `Frame`/`Handoff`/`Exchange` synthesizer, exact solver (with fail-soft alpha-beta TT bounds)
 - `crates/c4pl-miner/` — Strategy DAG compressor and rule miner (`GATE3_REPORT.md`)
 - `crates/c4pl-export/` — Sharded Lean 4 proof emitter
-- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `ab-bench`, `ab-frontier`, `ab-gap-mine`, `finite-bench`, `finite-frontier`, `band-discover`, `band-export-opt`, `band-export-draw`, `band-v2-probe`, `band-export-v2`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-verify-first`, `band-gap-mine`, `band-8-attack`, `band-first-attack`, `band-pareto`, `dfpn-probe`, `window-probe`) + `victor.rs` Allis set-cover oracle
+- `crates/c4pl-cli/` — CLI (`diff-test`, `translate`, `translate-draw`, `mine`, `solve-draw`, `ab-bench`, `ab-frontier`, `ab-gap-mine`, `finite-bench`, `finite-frontier`, `band-discover`, `band-export-opt`, `band-export-draw`, `band-v2-probe`, `band-export-v2`, `band-first-export-par`, `band-ablation`, `band-seven-full`, `band-verify-fr1`, `band-verify-first`, `band-gap-mine`, `band-8-attack`, `band-first-attack`, `band-pareto`, `dfpn-probe`, `window-probe`) + `victor.rs` Allis set-cover oracle
 - `lean/Connect4/Rules.lean` — Unchanged TCB rules (MIT, upstream `vjeux/slean-connect4`)
-- `lean/LeanC4PL/` — Formal `C4Lang` typechecker, soundness proof, two-ended `Band` + `BandV2` calculi (`Band.lean`, `BandV2.lean`, `BandV2Sound.lean`), differential tests, certified exports (`Band5x3m0FirstCert`, `Band6x3m0FirstCert`, `Band7x3m0FirstCert`, etc.), and `AuditAll.lean`
-- `RECON.md`, `GATE3_REPORT.md`, `PARETO_REPORT.md`, `LICENSE` — Recon notes, Gate 3 report, Spot Pareto & frontier report, MIT license & upstream attribution
+- `lean/LeanC4PL/` — Formal `C4Lang` typechecker, soundness proof, two-ended `Band` + `BandV2` calculi (`Band.lean`, `BandV2.lean`, `BandV2Sound.lean`), differential tests, certified exports (`Band4xAllDrawCert`, `Band5x3m0FirstCert`, `Band6x3m0FirstCert`, `Band7x3m0FirstCert`, etc.), and `AuditAll.lean`
+- `THEORY_AND_EXPERIMENTS.md`, `RECON.md`, `GATE3_REPORT.md`, `PARETO_REPORT.md`, `LICENSE` — Theory/DSL/experimental log, recon notes, Gate 3 report, Spot Pareto & frontier report, MIT license & upstream attribution
 
 ## Verification
 
 ```bash
-# Rust workspace build & regression tests (16/16 incl. BandV2 invalid-cert rejections & BandBaseInverseMu)
+# Rust workspace build & regression tests (18/18 incl. BandV2 invalid-cert rejections, BandBaseInverseMu & BandCross2x2)
 cargo build --release --workspace
 cargo test --workspace --release
 
