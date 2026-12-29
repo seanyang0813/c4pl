@@ -183,3 +183,20 @@ With `BandV2` stabilized and direct multi-core `SharedBandTT → BandV2` Lean ex
 - At **`W = 8`** (`open=3` → right flank `4..7` has width 4) and **`W = 9`** (`open=4` → *both* flanks have width 4), Opponent gets independent 4-column bottom-zone threats, causing `K = 3, T = 0` to **formally disprove** (`W = 8` and `W = 9` both disproved!).
 - **What comes next for `W ≥ 8`:** Rather than throwing more raw nodes at `K = 3, T = 0`, crossing the `W ≥ 8` infinite frontier calls for a **structural PL upgrade** — either deeper exact windows (`K = 5` / `T = 2`), **horizontal `BandFrame` decomposition** (splitting a wide infinite band across a dead/ClaimEven separator column into width-`≤ 7` sub-bands), or targeting the finite `12×12` frontier directly with `dfpn.rs` (`ClaimOdd + Aftereven + Frame`).
 
+---
+
+## 8. `BandV3` (`+BandAftereven`) & Universal Even-Height Width-5 Draw (`∀ h ≥ 10 even, Draw 5 h`)
+
+Building directly on `BandV2`, **`BandV3`** ([`BandV3.lean`](lean/LeanC4PL/BandV3.lean) + [`BandV3Sound.lean`](lean/LeanC4PL/BandV3Sound.lean)) formally lifts Victor Allis's **`Aftereven`** rule into the infinite-height symbolic band calculus with zero extra state bits:
+- **Rule A (`def_win`-stopped `ClaimEven` inside `Low`):** Stops any `Low(r)` column (even- or odd-remaining) early at row `sr < K` whenever `pSureLo2 | (c, sr)` forms a 4-in-a-row, removing all `Mid`/`Top` projections and turning odd-remaining columns even.
+- **Rule B (Multi-cell `BandAftereven` `TooLate`):** Any Opponent threat line in `lo_lines` or `top_lines` passing strictly above every empty Defender `ClaimEven` square of some 4-cell line `L ⊆ pSureLo2 | defCeLo` is eliminated before `BaseInverse` matching.
+- **Soundness certification:** Zero errors, zero warnings, zero `sorry`; all 6 top theorems (`band3_table_sound`, `band3_firstWins_all`, `band3_secondWins_all`, `band3_not_firstWins_all`, `band3_not_secondWins_all`, `band3_draw_of_tables`) depend strictly on `{propext, Classical.choice, Quot.sound}` and pass both official `leanchecker -j1` and independent `slean` `leanchecker -j1`.
+
+### Certified Breakthroughs Using `BandV3`
+| Theorem | Statement | Stats & Dual Verification |
+|---|---|---|
+| **`Band5x6m0FirstCert.not_secondWins_5_6_2m`** | `∀ m ≥ 2, ¬SecondWins 5 (6 + 2m + 0)` | **`101,029` states** (`branch=67,185`, `pSure=142`, `tqa=5,890`, `ae=27,812`, `open=0`, 32 shards); solved locally in `162.14s` (`70.97M` nodes @ `437.7k n/s`, `18.87M` unique AND, `2.62 GB` RSS); **67/67 modules passed both official `leanchecker -j1` (`105–180s` per uncontended wave) and independent `slean` `leanchecker -j1` (`28–143s` per wave)** |
+| **`Band5xEvenDrawCert.draw_5_even_band` & `draw_5_even_ge_10`** | **`∀ h ≥ 10, h % 2 = 0 → Draw 5 h`** | Combines `InfiniteHeights.not_firstWins_5_even_all` (`Band` v1) + `Band5x6m0FirstCert.not_secondWins_5_6_2m` (`BandV3`) via `Band4xAllDrawCert.draw_of_not_wins`; strict axioms `{propext, Classical.choice, Quot.sound}`, dual-verified on both kernels |
+
+### Next Frontier: `BandAftereven+` (`band_aftereven_plus_plan`)
+To close odd width-5 (`∀ h ≥ 10, Draw 5 h`!), width-6 `FirstWins`/`SecondWins`, and width-7 `FirstWins`, we prototyped **`BandAftereven+`** (zero extra state bits, keeping `BandV3` intact): extended Rule A stops up to `sr < K + 4` (`Low(K-1) → K`, `Low`/`MidLoose → K+1/K+3`), full `MidUsed(has_q_k1 && is_lo)` odd-row win bits, `def_ce_mid` Rule B over `Mid` and `Top`, and Rule A/B inside `Top(T)` for `T ≥ 2`.
