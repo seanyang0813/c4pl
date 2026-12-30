@@ -5190,6 +5190,7 @@ pub fn band_top_inverse_plan(
 
 static BAND_FRAME_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BAND_FRAME_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BAND_REFUTE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -14071,6 +14072,283 @@ fn band_eps_shift() -> u32 {
     })
 }
 
+#[inline]
+fn band_refute_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| std::env::var("C4PL_BAND_REFUTE").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Exact matching of `2k` odd-column bottom bits to kill all 3 non-vertical threat masks (`H`, `D/`, `D\`).
+fn pair_m1_odds(h: u32, odds: &[u128], rem: [u128; 3]) -> bool {
+    if (rem[0] | rem[1] | rem[2]) == 0 {
+        return true;
+    }
+    let n = odds.len();
+    if n == 0 || (n & 1) != 0 {
+        return false;
+    }
+    let a = odds[0];
+    let la0 = lines_at(h + 1, a);
+    let la1 = lines_at(h + 2, a);
+    let la2 = lines_at(h, a);
+    let mut sub = [0u128; MAX_BAND_W];
+    for j in 1..n {
+        let b = odds[j];
+        let k0 = la0 & lines_at(h + 1, b);
+        let k1 = la1 & lines_at(h + 2, b);
+        let k2 = la2 & lines_at(h, b);
+        let nr = [rem[0] & !k0, rem[1] & !k1, rem[2] & !k2];
+        if n == 2 {
+            if (nr[0] | nr[1] | nr[2]) == 0 {
+                return true;
+            }
+        } else {
+            let mut sn = 0usize;
+            for i in 1..n {
+                if i != j {
+                    sub[sn] = odds[i];
+                    sn += 1;
+                }
+            }
+            if pair_m1_odds(h, &sub[..sn], nr) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Conservative `Aftereven` killed lines on concrete height `h`: if `att_full` (`att_now ∪ ClaimEven(att)`)
+/// contains a 4-in-a-row, any Defender line containing a cell STRICTLY ABOVE the highest square of that
+/// 4-in-a-row (in one of the columns of that 4-in-a-row) is killed because Attacker wins before that cell
+/// is ever playable.
+fn m1_aftereven_killed(w: u32, h: u32, att_now: u128, att_full: u128) -> [u128; 3] {
+    if !four(h, att_full) {
+        return [0; 3];
+    }
+    let mut killed = [0u128; 3];
+    let col_all_mask = (1u128 << h) - 1;
+    let shifts = [1u32, h + 1, h + 2, h];
+    for &sh in &shifts {
+        let mut starts = lines_in(sh, att_full);
+        while starts != 0 {
+            let idx = starts.trailing_zeros();
+            starts &= starts - 1;
+            let b0 = 1u128 << idx;
+            let line = b0 | (b0 << sh) | (b0 << (2 * sh)) | (b0 << (3 * sh));
+            // Must use at least one future ClaimEven square (if all 4 are in att_now, att already won).
+            if (line & !att_now) == 0 {
+                continue;
+            }
+            // All cells strictly above the line's square in each of its columns are dead ONLY if the
+            // line contains a SINGLE future column or every cell above the line's highest required square
+            // in ALL columns? Careful: in Connect Four Aftereven, if a 4-in-a-row L lies in columns C(L)
+            // at heights r_c, Attacker completes L as soon as ALL columns c in C(L) reach height r_c + 1!
+            // Therefore, ANY Defender line that contains a square strictly above r_c in EVERY column? No:
+            // ANY square strictly above r_c in ANY column c of L requires c to ALREADY be filled past r_c,
+            // wait: Defender could play above r_c in ONE column of L while ANOTHER column of L is still below r_c!
+            // So Aftereven ONLY kills a Defender line D when D contains squares strictly above r_c in ALL
+            // future columns of L — OR when L has ONLY ONE future column (single-column stop)!!
+            let fut = line & !att_now;
+            // Count distinct columns in `fut`: if `fut` lies inside a SINGLE column `c`, then EVERY cell
+            // strictly above the highest bit of `fut` in column `c` is unconditionally unreachable!
+            let hi_idx = 127 - fut.leading_zeros();
+            let c = hi_idx / (h + 1);
+            if c >= w {
+                continue;
+            }
+            let cm = col_all_mask << (c * (h + 1));
+            if (fut & !cm) != 0 {
+                continue; // spans >= 2 future columns — skip for 100% single-col soundness!
+            }
+            let hi_r = hi_idx % (h + 1);
+            if hi_r + 1 >= h {
+                continue;
+            }
+            let mut above = 0u128;
+            for rr in (hi_r + 1)..h {
+                above |= 1u128 << bit(h, c, rr);
+            }
+            let mut m = above;
+            while m != 0 {
+                let b = m & m.wrapping_neg();
+                m &= m - 1;
+                killed[0] |= lines_at(h + 1, b);
+                killed[1] |= lines_at(h + 2, b);
+                killed[2] |= lines_at(h, b);
+            }
+        }
+    }
+    killed
+}
+
+/// Exact `m = 1` (`h = k + 2 + t`) concrete static refutation oracle for `win = true` infinite `Band`
+/// searches (`∀ m ≥ 1, DefenderWins(w, k + 2m + t)`):
+/// At an AND-node `key` (`opp` to move) with `key.shifted == 0` and all columns in
+/// `Low(r) | MidEven | MidLoose | Top(tt)`, `key` has a unique concrete realization on `m = 1`.
+/// If Attacker (`opp`) has a legal move on `m = 1` that immediately wins OR yields a proven
+/// `ClaimEven + BaseInverse + Aftereven` draw (`¬DefenderWins`) on `m = 1`, then `∀ m ≥ 1, DefenderWins`
+/// is provably FALSE at `key`, so we can refute `key` immediately in ~200ns!
+fn band_m1_static_refute(w: u32, h_lo: u32, k: u32, t: u32, key: &BandKey2) -> bool {
+    if key.shifted != 0 {
+        return false;
+    }
+    let h = k + 2 + t;
+    if w * (h + 1) > 127 {
+        return false;
+    }
+    let h_top = t + 3;
+    let mut def_m = 0u128;
+    let mut att_m = 0u128;
+    let mut heights = [0u32; MAX_BAND_W];
+
+    for c in 0..w {
+        let ci = c as usize;
+        match key.cols[ci] {
+            ColBand2::Low(r) => {
+                let ru = r as u32;
+                for rr in 0..ru {
+                    let bl = bit(h_lo, c, rr);
+                    if ((key.mine_lo >> bl) & 1) != 0 {
+                        def_m |= 1u128 << bit(h, c, rr);
+                    } else if ((key.opp_lo >> bl) & 1) != 0 {
+                        att_m |= 1u128 << bit(h, c, rr);
+                    }
+                }
+                heights[ci] = ru;
+            }
+            ColBand2::MidEven | ColBand2::MidLoose => {
+                for rr in 0..k {
+                    let bl = bit(h_lo, c, rr);
+                    if ((key.mine_lo >> bl) & 1) != 0 {
+                        def_m |= 1u128 << bit(h, c, rr);
+                    } else if ((key.opp_lo >> bl) & 1) != 0 {
+                        att_m |= 1u128 << bit(h, c, rr);
+                    }
+                }
+                heights[ci] = k;
+            }
+            ColBand2::Top(tt) => {
+                let ttu = tt as u32;
+                for rr in 0..k {
+                    let bl = bit(h_lo, c, rr);
+                    if ((key.mine_lo >> bl) & 1) != 0 {
+                        def_m |= 1u128 << bit(h, c, rr);
+                    } else if ((key.opp_lo >> bl) & 1) != 0 {
+                        att_m |= 1u128 << bit(h, c, rr);
+                    }
+                }
+                let has_q_k1 = ((key.opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                let is_lo = ((key.loose >> c) & 1) != 0;
+                if has_q_k1 && !is_lo {
+                    def_m |= 1u128 << bit(h, c, k);
+                    att_m |= 1u128 << bit(h, c, k + 1);
+                } else {
+                    att_m |= 1u128 << bit(h, c, k);
+                    def_m |= 1u128 << bit(h, c, k + 1);
+                }
+                for tr in 0..ttu {
+                    let bt = bit(h_top, c, 3 + tr);
+                    if ((key.mine_top >> bt) & 1) != 0 {
+                        def_m |= 1u128 << bit(h, c, k + 2 + tr);
+                    } else if ((key.opp_top >> bt) & 1) != 0 {
+                        att_m |= 1u128 << bit(h, c, k + 2 + tr);
+                    }
+                }
+                heights[ci] = k + 2 + ttu;
+            }
+            _ => return false,
+        }
+    }
+
+    if four(h, def_m) {
+        return false;
+    }
+    if four(h, att_m) {
+        return true;
+    }
+
+    // Try every legal Attacker (`opp`) move on `m = 1`:
+    for mc in 0..w {
+        let mci = mc as usize;
+        let mr = heights[mci];
+        if mr >= h {
+            continue;
+        }
+        let att1 = att_m | (1u128 << bit(h, mc, mr));
+        if four(h, att1) {
+            return true;
+        }
+
+        // Exact 2-ply Attacker fork check (works for BOTH even and odd `n_odd`):
+        // If Defender has NO immediate 1-ply win right now and Attacker has >= 2 distinct
+        // immediately playable winning squares, Attacker forces a win on the very next turn on `m = 1`!
+        let mut play1 = 0u128;
+        for c in 0..w {
+            let r0 = heights[c as usize] + u32::from(c == mc);
+            if r0 < h {
+                play1 |= 1u128 << bit(h, c, r0);
+            }
+        }
+        if (winning_squares(h, def_m) & play1) == 0
+            && (winning_squares(h, att1) & play1).count_ones() >= 2
+        {
+            return true;
+        }
+
+        // Now Defender (`def_m`) is to move. When total remaining empty cells is EVEN (`n_odd` even),
+        // Attacker (`att1`) can enforce `ClaimEven + BaseInverse + Aftereven` without Defender ever
+        // being able to flip column parity.
+        let mut def_full = def_m;
+        let mut att_full = att1;
+        let mut odd_bits = [0u128; MAX_BAND_W];
+        let mut n_odd = 0usize;
+
+        for c in 0..w {
+            let r0 = heights[c as usize] + u32::from(c == mc);
+            if r0 >= h {
+                continue;
+            }
+            let rem = h - r0;
+            if (rem & 1) == 0 {
+                let mut rr = r0;
+                while rr < h {
+                    def_full |= 1u128 << bit(h, c, rr);
+                    att_full |= 1u128 << bit(h, c, rr + 1);
+                    rr += 2;
+                }
+            } else {
+                let b0 = 1u128 << bit(h, c, r0);
+                odd_bits[n_odd] = b0;
+                n_odd += 1;
+                def_full |= b0;
+                let mut rr = r0 + 1;
+                while rr < h {
+                    def_full |= 1u128 << bit(h, c, rr);
+                    att_full |= 1u128 << bit(h, c, rr + 1);
+                    rr += 2;
+                }
+            }
+        }
+
+        if (n_odd & 1) == 0 {
+            if lines_in(1, def_full) != 0 {
+                continue;
+            }
+            let ae = m1_aftereven_killed(w, h, att1, att_full);
+            let rem = [
+                lines_in(h + 1, def_full) & !ae[0],
+                lines_in(h + 2, def_full) & !ae[1],
+                lines_in(h, def_full) & !ae[2],
+            ];
+            if pair_m1_odds(h, &odd_bits[..n_odd], rem) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 struct SharedBandWorker<'a> {
     w: u32,
     k: u32,
@@ -14602,13 +14880,34 @@ impl<'a> SharedBandWorker<'a> {
         None
     }
 
+    /// TT-first terminal check for an AND state: if `ck` is already cached in `tt_and`,
+    /// skip re-running all 9 expensive static leaf oracles!
+    #[inline]
+    fn check_and_tt_or_terminal(&self, key: &BandKey2) -> (BandKey2, Option<(u32, u32)>) {
+        let ck = canon_key(self.w, self.h_lo, self.t, key);
+        if let Some((phi, delta)) = self.tt_and.get_opt(&ck) {
+            if phi == 0 {
+                return (ck, Some((0, INF)));
+            }
+            if delta == 0 {
+                return (ck, Some((INF, 0)));
+            }
+            return (ck, None);
+        }
+        let term = self.eval_and_terminal(&ck);
+        (ck, term)
+    }
+
     #[inline]
     fn lookup_and(&self, key: &BandKey2) -> (u32, u32) {
-        if let Some(v) = self.eval_and_terminal(key) {
+        let ck = canon_key(self.w, self.h_lo, self.t, key);
+        if let Some(v) = self.tt_and.get_opt(&ck) {
             return v;
         }
-        let ck = canon_key(self.w, self.h_lo, self.t, key);
-        self.tt_and.get(&ck)
+        if let Some(v) = self.eval_and_terminal(&ck) {
+            return v;
+        }
+        (1, 1)
     }
 
     #[inline]
@@ -14844,12 +15143,12 @@ impl<'a> SharedBandWorker<'a> {
 
         for i in 0..n_raw {
             let (ref k1, ref k2_opt) = raw_replies[i];
-            let t1 = self.eval_and_terminal(k1);
+            let (ck1, t1) = self.check_and_tt_or_terminal(k1);
             if t1 == Some((0, INF)) {
                 continue; // dead reply
             }
             if let Some(ref k2) = k2_opt {
-                let t2 = self.eval_and_terminal(k2);
+                let (ck2, t2) = self.check_and_tt_or_terminal(k2);
                 if t2 == Some((0, INF)) {
                     continue; // dead reply
                 }
@@ -14859,30 +15158,14 @@ impl<'a> SharedBandWorker<'a> {
                         return;
                     }
                     (Some((INF, 0)), None) => {
-                        let ck2 = canon_key(self.w, self.h_lo, self.t, k2);
-                        if self.tt_and.get(&ck2).1 == 0 {
-                            self.mid_or_bounded_insert(st.clone(), (0, INF));
-                            return;
-                        }
                         replies[n_rep] = ActiveRep::Single(ck2);
                         n_rep += 1;
                     }
                     (None, Some((INF, 0))) => {
-                        let ck1 = canon_key(self.w, self.h_lo, self.t, k1);
-                        if self.tt_and.get(&ck1).1 == 0 {
-                            self.mid_or_bounded_insert(st.clone(), (0, INF));
-                            return;
-                        }
                         replies[n_rep] = ActiveRep::Single(ck1);
                         n_rep += 1;
                     }
                     (None, None) => {
-                        let ck1 = canon_key(self.w, self.h_lo, self.t, k1);
-                        let ck2 = canon_key(self.w, self.h_lo, self.t, k2);
-                        if self.tt_and.get(&ck1).1 == 0 && self.tt_and.get(&ck2).1 == 0 {
-                            self.mid_or_bounded_insert(st.clone(), (0, INF));
-                            return;
-                        }
                         replies[n_rep] = ActiveRep::Pair(ck1, ck2);
                         n_rep += 1;
                     }
@@ -14890,11 +15173,6 @@ impl<'a> SharedBandWorker<'a> {
                 }
             } else {
                 if t1 == Some((INF, 0)) {
-                    self.mid_or_bounded_insert(st.clone(), (0, INF));
-                    return;
-                }
-                let ck1 = canon_key(self.w, self.h_lo, self.t, k1);
-                if self.tt_and.get(&ck1).1 == 0 {
                     self.mid_or_bounded_insert(st.clone(), (0, INF));
                     return;
                 }
@@ -15083,14 +15361,23 @@ impl<'a> SharedBandWorker<'a> {
             return;
         }
         let ck = canon_key(self.w, self.h_lo, self.t, key);
-        // First-visit-only compositional `BandFrame(BandDuel(F₁ | Q₂), BandStatic(F₂))` oracle!
-        // Only fires ONCE per unique AND state (never on revisits or child lookups), gated to
-        // non-root tactical positions (>= 6 stones below K) where a quiet zone F₂ can actually exist.
-        if self.frame_cfg.1 > 0
+        // First-visit-only static oracles (`BandRefute` m=1 exact refutation + `BandFrame`):
+        // Only fires ONCE per unique AND state (never on revisits or child lookups).
+        let is_first_visit = self.tt_and.get_opt(&ck).is_none();
+        if is_first_visit
+            && self.win
+            && band_refute_enabled()
+            && band_m1_static_refute(self.w, self.h_lo, self.k, self.t, &ck)
+        {
+            BAND_REFUTE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.tt_and.insert(ck, (0, INF));
+            return;
+        }
+        if is_first_visit
+            && self.frame_cfg.1 > 0
             && self.allow_even_free
             && (self.t & 1) == 0
             && self.h_lo >= self.k + 4
-            && self.tt_and.get_opt(&ck).is_none()
         {
             let lo_stones = (ck.mine_lo | ck.opp_lo).count_ones();
             if lo_stones >= 8 {
@@ -15208,18 +15495,21 @@ impl<'a> SharedBandWorker<'a> {
                     }
                     _ => unreachable!(),
                 },
-                OppBr::And(k2) => match self.eval_and_terminal(&k2) {
-                    Some((0, INF)) => {
-                        self.tt_and.insert(ck, (0, INF));
-                        return;
+                OppBr::And(k2) => {
+                    let (ck2, t2) = self.check_and_tt_or_terminal(&k2);
+                    match t2 {
+                        Some((0, INF)) => {
+                            self.tt_and.insert(ck, (0, INF));
+                            return;
+                        }
+                        Some((INF, 0)) => {} // already proved
+                        None => {
+                            branches[n_br] = OppBr::And(ck2);
+                            n_br += 1;
+                        }
+                        _ => unreachable!(),
                     }
-                    Some((INF, 0)) => {} // already proved
-                    None => {
-                        branches[n_br] = OppBr::And(canon_key(self.w, self.h_lo, self.t, &k2));
-                        n_br += 1;
-                    }
-                    _ => unreachable!(),
-                },
+                }
                 OppBr::None => {}
             }
         }
@@ -15629,14 +15919,16 @@ fn run_band8_attack_win_ae_impl(
     let uniq = tt_and.total_len();
     let mut sum_pn: u64 = 0;
     let mut min_dn: u32 = INF;
-    if frame_cfg.1 > 0 {
+    let rh = BAND_REFUTE_HITS.swap(0, Ordering::Relaxed);
+    if frame_cfg.1 > 0 || rh > 0 {
         let fc = BAND_FRAME_CALLS.swap(0, Ordering::Relaxed);
         let fh = BAND_FRAME_HITS.swap(0, Ordering::Relaxed);
         println!(
-            "  [BandFrame stats] hits={} / calls={} ({:.2}%)",
+            "  [BandFrame stats] hits={} / calls={} ({:.2}%) | BandRefute hits={}",
             fh,
             fc,
-            if fc > 0 { 100.0 * fh as f64 / fc as f64 } else { 0.0 }
+            if fc > 0 { 100.0 * fh as f64 / fc as f64 } else { 0.0 },
+            rh
         );
     }
     println!(
@@ -16641,14 +16933,16 @@ fn run_band_first_attack_impl(
     let unique_and = tt_and.total_len();
     let rss = read_rss_mb();
     let bytes_per_state = if unique_and > 0 { (rss * 1024.0 * 1024.0) / unique_and as f64 } else { 0.0 };
-    if frame_cfg.1 > 0 {
+    let rh = BAND_REFUTE_HITS.swap(0, Ordering::Relaxed);
+    if frame_cfg.1 > 0 || rh > 0 {
         let fc = BAND_FRAME_CALLS.swap(0, Ordering::Relaxed);
         let fh = BAND_FRAME_HITS.swap(0, Ordering::Relaxed);
         println!(
-            "  [BandFrame stats] hits={} / calls={} ({:.2}%)",
+            "  [BandFrame stats] hits={} / calls={} ({:.2}%) | BandRefute hits={}",
             fh,
             fc,
-            if fc > 0 { 100.0 * fh as f64 / fc as f64 } else { 0.0 }
+            if fc > 0 { 100.0 * fh as f64 / fc as f64 } else { 0.0 },
+            rh
         );
     }
     println!(
@@ -27307,7 +27601,225 @@ mod tests {
             f2_top_cr, f1_top_cr
         );
     }
+
+    /// Exact-minimax soundness verification for `band_m1_static_refute`:
+    /// Whenever `band_m1_static_refute` returns `true` on a `BandKey2` (`opp` to move),
+    /// an independent exact alpha-beta minimax solver on the concrete `m = 1` (`h = k + 2 + t`)
+    /// board MUST confirm that Defender CANNOT force a win (i.e., Attacker achieves at least a Draw)!
+    #[test]
+    fn band_m1_static_refute_exact_soundness() {
+        fn def_can_win(
+            w: u32,
+            h: u32,
+            def_m: u128,
+            att_m: u128,
+            heights: [u8; MAX_BAND_W],
+            def_turn: bool,
+            memo: &mut FxHashMap<(u128, u128, bool), bool>,
+        ) -> bool {
+            if four(h, att_m) {
+                return false;
+            }
+            if four(h, def_m) {
+                return true;
+            }
+            if let Some(&v) = memo.get(&(def_m, att_m, def_turn)) {
+                return v;
+            }
+            let res = if def_turn {
+                let mut win = false;
+                for c in 0..w {
+                    let ci = c as usize;
+                    let r = heights[ci] as u32;
+                    if r >= h {
+                        continue;
+                    }
+                    let nd = def_m | (1u128 << bit(h, c, r));
+                    let mut nh = heights;
+                    nh[ci] += 1;
+                    if four(h, nd) || def_can_win(w, h, nd, att_m, nh, false, memo) {
+                        win = true;
+                        break;
+                    }
+                }
+                win
+            } else {
+                let mut any_move = false;
+                let mut all_win = true;
+                for c in 0..w {
+                    let ci = c as usize;
+                    let r = heights[ci] as u32;
+                    if r >= h {
+                        continue;
+                    }
+                    any_move = true;
+                    let na = att_m | (1u128 << bit(h, c, r));
+                    let mut nh = heights;
+                    nh[ci] += 1;
+                    if four(h, na) || !def_can_win(w, h, def_m, na, nh, true, memo) {
+                        all_win = false;
+                        break;
+                    }
+                }
+                any_move && all_win
+            };
+            memo.insert((def_m, att_m, def_turn), res);
+            res
+        }
+
+        let mut rng = 0x5EED_B4AD_AEF0_1234u64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut hits_even_odd = [0usize; 2];
+        let mut hits_t2 = 0usize;
+
+        for iter in 0..50_000 {
+            if hits_even_odd[0] >= 120 && hits_even_odd[1] >= 120 && hits_t2 >= 80 {
+                break;
+            }
+            let w = 5u32;
+            let k = if (iter & 1) == 0 { 4u32 } else { 5u32 };
+            let t = if ((iter >> 1) & 1) == 0 { 0u32 } else { 2u32 };
+            let h_lo = k + 4;
+            let h_top = t + 3;
+            let h = k + 2 + t;
+
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            let mut mine_top = 0u128;
+            let mut opp_top = 0u128;
+            let mut loose = 0u16;
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            let mut def_m = 0u128;
+            let mut att_m = 0u128;
+            let mut heights = [0u8; MAX_BAND_W];
+
+            for c in 0..w {
+                let ci = c as usize;
+                let pick = next() % 5;
+                match pick {
+                    0 | 1 => {
+                        let r = (k - 2) + (next() % 2) as u32;
+                        cols[ci] = ColBand2::Low(r as u8);
+                        heights[ci] = r as u8;
+                        for rr in 0..r {
+                            if (next() & 1) == 0 {
+                                mine_lo |= 1u128 << bit(h_lo, c, rr);
+                                def_m |= 1u128 << bit(h, c, rr);
+                            } else {
+                                opp_lo |= 1u128 << bit(h_lo, c, rr);
+                                att_m |= 1u128 << bit(h, c, rr);
+                            }
+                        }
+                    }
+                    2 => {
+                        cols[ci] = ColBand2::MidEven;
+                        heights[ci] = k as u8;
+                        for rr in 0..(k - 1) {
+                            if (next() & 1) == 0 {
+                                mine_lo |= 1u128 << bit(h_lo, c, rr);
+                                def_m |= 1u128 << bit(h, c, rr);
+                            } else {
+                                opp_lo |= 1u128 << bit(h_lo, c, rr);
+                                att_m |= 1u128 << bit(h, c, rr);
+                            }
+                        }
+                        mine_lo |= 1u128 << bit(h_lo, c, k - 1);
+                        def_m |= 1u128 << bit(h, c, k - 1);
+                    }
+                    3 => {
+                        cols[ci] = ColBand2::MidLoose;
+                        loose |= 1u16 << c;
+                        heights[ci] = k as u8;
+                        for rr in 0..(k - 1) {
+                            if (next() & 1) == 0 {
+                                mine_lo |= 1u128 << bit(h_lo, c, rr);
+                                def_m |= 1u128 << bit(h, c, rr);
+                            } else {
+                                opp_lo |= 1u128 << bit(h_lo, c, rr);
+                                att_m |= 1u128 << bit(h, c, rr);
+                            }
+                        }
+                        opp_lo |= 1u128 << bit(h_lo, c, k - 1);
+                        att_m |= 1u128 << bit(h, c, k - 1);
+                    }
+                    _ => {
+                        let tt = if t == 0 { 0u32 } else { (next() % (t as u64 + 1)) as u32 };
+                        cols[ci] = ColBand2::Top(tt as u8);
+                        for rr in 0..k {
+                            if (next() & 1) == 0 {
+                                mine_lo |= 1u128 << bit(h_lo, c, rr);
+                                def_m |= 1u128 << bit(h, c, rr);
+                            } else {
+                                opp_lo |= 1u128 << bit(h_lo, c, rr);
+                                att_m |= 1u128 << bit(h, c, rr);
+                            }
+                        }
+                        let has_q_k1 = ((opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                        let is_lo = has_q_k1 && (next() & 1) == 0;
+                        if is_lo {
+                            loose |= 1u16 << c;
+                        }
+                        if has_q_k1 && !is_lo {
+                            def_m |= 1u128 << bit(h, c, k);
+                            att_m |= 1u128 << bit(h, c, k + 1);
+                        } else {
+                            att_m |= 1u128 << bit(h, c, k);
+                            def_m |= 1u128 << bit(h, c, k + 1);
+                        }
+                        for tr in 0..tt {
+                            if (next() & 1) == 0 {
+                                mine_top |= 1u128 << bit(h_top, c, 3 + tr);
+                                def_m |= 1u128 << bit(h, c, k + 2 + tr);
+                            } else {
+                                opp_top |= 1u128 << bit(h_top, c, 3 + tr);
+                                att_m |= 1u128 << bit(h, c, k + 2 + tr);
+                            }
+                        }
+                        heights[ci] = (k + 2 + tt) as u8;
+                    }
+                }
+            }
+
+            if four(h, def_m) || four(h, att_m) {
+                continue;
+            }
+            let total_empty: u32 = (0..w as usize).map(|ci| h - heights[ci] as u32).sum();
+            if total_empty == 0 || total_empty > 13 {
+                continue;
+            }
+            let key = BandKey2 { mine_lo, opp_lo, mine_top, opp_top, shifted: 0, loose, cols };
+            if band_m1_static_refute(w, h_lo, k, t, &key) {
+                let mut memo = FxHashMap::with_capacity_and_hasher(256, Default::default());
+                let def_wins = def_can_win(w, h, def_m, att_m, heights, false, &mut memo);
+                assert!(
+                    !def_wins,
+                    "SOUNDNESS BUG in band_m1_static_refute! iter={} w={} k={} t={} h={} heights={:?} key={:?}",
+                    iter, w, k, t, h, &heights[..w as usize], key
+                );
+                hits_even_odd[(total_empty & 1) as usize] += 1;
+                if t == 2 {
+                    hits_t2 += 1;
+                }
+            }
+        }
+        assert!(
+            hits_even_odd[0] >= 100 && hits_even_odd[1] >= 100 && hits_t2 >= 25,
+            "band_m1_static_refute soundness test had too few hits: even/odd={:?} t2={}",
+            hits_even_odd, hits_t2
+        );
+        eprintln!(
+            "band_m1_static_refute exact soundness OK: even_empty={} odd_empty={} t2={}",
+            hits_even_odd[0], hits_even_odd[1], hits_t2
+        );
+    }
 }
+
 
 
 
