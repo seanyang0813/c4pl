@@ -14811,6 +14811,10 @@ impl<'a> SharedBandWorker<'a> {
         if playable_top != 0 && (winning_squares(self.t + 3, key.opp_top) & playable_top) != 0 {
             return Some((0, INF));
         }
+        if self.win && band_refute_enabled() && band_m1_static_refute(self.w, self.h_lo, self.k, self.t, key) {
+            BAND_REFUTE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some((0, INF));
+        }
         let (n_odd, n_even_cross) = self.count_parity_cols(&key.cols);
         let settled = if n_odd == 0 {
             self.fast_top_claim_even_nu(key) || self.fast_top_claim_even_mu(key)
@@ -15361,23 +15365,13 @@ impl<'a> SharedBandWorker<'a> {
             return;
         }
         let ck = canon_key(self.w, self.h_lo, self.t, key);
-        // First-visit-only static oracles (`BandRefute` m=1 exact refutation + `BandFrame`):
+        // First-visit-only compositional `BandFrame(BandDuel(F₁ | Q₂), BandStatic(F₂))` oracle!
         // Only fires ONCE per unique AND state (never on revisits or child lookups).
-        let is_first_visit = self.tt_and.get_opt(&ck).is_none();
-        if is_first_visit
-            && self.win
-            && band_refute_enabled()
-            && band_m1_static_refute(self.w, self.h_lo, self.k, self.t, &ck)
-        {
-            BAND_REFUTE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.tt_and.insert(ck, (0, INF));
-            return;
-        }
-        if is_first_visit
-            && self.frame_cfg.1 > 0
+        if self.frame_cfg.1 > 0
             && self.allow_even_free
             && (self.t & 1) == 0
             && self.h_lo >= self.k + 4
+            && self.tt_and.get_opt(&ck).is_none()
         {
             let lo_stones = (ck.mine_lo | ck.opp_lo).count_ones();
             if lo_stones >= 8 {
@@ -16023,6 +16017,8 @@ pub fn run_band_v4_probe(
         "v7f4d32" => (true, false, true, false, false, false, false, (4, 32)),
         "v7d128" => (true, false, true, false, false, false, false, (3, 128)),
         "v7f4d128" => (true, false, true, false, false, false, false, (4, 128)),
+        "v7f4d32all" => (true, false, true, false, true, true, false, (4, 32)),
+        "v7f4d64all" => (true, false, true, false, true, true, false, (4, 64)),
         "v7f4d128all" => (true, false, true, false, true, true, false, (4, 128)),
         "v7f3all" => (true, false, true, false, true, true, false, (3, 16)),
         "v7all" => (true, false, true, false, true, true, false, (4, 16)),
