@@ -1317,6 +1317,7 @@ pub struct DfpnBigSolver {
     pub win_goal: bool,
     pub use_mirror: bool,
     pub use_or_tss: bool,
+    pub rg_frame_mode: u8,
     pub full: Mask,
     pub top_row: Mask,
     pub go_mask: Mask,
@@ -1402,6 +1403,10 @@ impl DfpnBigSolver {
             win_goal,
             use_mirror,
             use_or_tss: true,
+            rg_frame_mode: std::env::var("C4PL_RG_FRAME")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(2),
             full: rows(h, h, w),
             top_row: r0 << h.saturating_sub(1),
             go_mask: rows(h, h.saturating_sub(2), w),
@@ -1706,6 +1711,759 @@ impl DfpnBigSolver {
         false
     }
 
+    /// Zero-allocation Rely-Guarantee Finite `Frame(Duel(F₁ | Q₂), Static(F₂))` oracle (`H >= 4`, `W >= 5`).
+    /// Works WITHOUT a zero-crossing brick wall! Freezes `F₂` (`n_odd(F₂)` even) under
+    /// `ClaimEven + Aftereven + BaseInverse(F₂)` with worst-case opponent footprint `Q₂` and
+    /// killed cross-column trigger pairs `killed_f2`, then runs a stack-cached local `Duel`
+    /// strictly inside active columns `F₁` (`|F₁| <= max_f1`, `def_turn = false` or `true`).
+    fn fast_rg_frame_h4(
+        &self,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        def_turn: bool,
+        win_goal: bool,
+        max_f1_cfg: usize,
+        max_duel_nodes: u32,
+        max_cands: usize,
+    ) -> bool {
+        if self.w < 5 || self.h < 4 || max_duel_nodes == 0 {
+            return false;
+        }
+        let h = self.h;
+        let w = self.w;
+        let empty = self.full ^ (def_m | att_m);
+        let def_w_now = winning_fast(h, def_m) & self.full;
+        let att_w_now = winning_fast(h, att_m) & self.full;
+
+        // 1. Profile every column under `ClaimEven + Aftereven` baseline.
+        let mut active_mask = 0u32;
+        let mut odd_mask = 0u32;
+        let mut must_f1 = 0u32;
+        let mut att_all = att_m;
+
+        for c in 0..w {
+            let cm = self.col_masks[c as usize];
+            let ec = empty & cm;
+            if ec == 0 {
+                continue;
+            }
+            active_mask |= 1u32 << c;
+            let b0 = next & cm;
+            // Check Aftereven stop using `def_w_now` (already-placed stones only!)
+            let mut stopped = false;
+            if (def_w_now & ec) != 0 {
+                let mut q_sq = b0;
+                let mut p_sq = b0 << 1;
+                let mut qa = 0u128;
+                while (p_sq & cm) != 0 {
+                    qa |= q_sq;
+                    if (p_sq & def_w_now) != 0 {
+                        att_all |= qa;
+                        stopped = true;
+                        break;
+                    }
+                    q_sq <<= 2;
+                    p_sq <<= 2;
+                }
+            }
+            if stopped {
+                continue;
+            }
+            let rc = ec.count_ones();
+            if (rc & 1) == 0 {
+                let qc = if (b0 & self.odd_rows_mask) != 0 {
+                    ec & self.odd_rows_mask
+                } else {
+                    ec & self.even_rows_mask
+                };
+                att_all |= qc;
+            } else {
+                odd_mask |= 1u32 << c;
+                let ec2 = ec ^ b0;
+                let qc = if ec2 == 0 {
+                    0
+                } else if ((b0 << 1) & self.odd_rows_mask) != 0 {
+                    ec2 & self.odd_rows_mask
+                } else {
+                    ec2 & self.even_rows_mask
+                };
+                att_all |= b0 | qc;
+            }
+        }
+
+        let n_active = active_mask.count_ones() as usize;
+        if n_active <= 2 {
+            return false;
+        }
+        let max_f1 = max_f1_cfg.min(n_active - 1);
+        if max_f1 == 0 {
+            return false;
+        }
+
+        // Columns with vertical 4-in-a-row under `ClaimEven` MUST be in `F₁`!
+        let v_hit = lines_in(1, att_all);
+        if v_hit != 0 {
+            for c in 0..w {
+                if (v_hit & self.col_masks[c as usize]) != 0 {
+                    if ((active_mask >> c) & 1) == 0 {
+                        return false;
+                    }
+                    must_f1 |= 1u32 << c;
+                }
+            }
+        }
+        if must_f1.count_ones() as usize > max_f1 {
+            return false;
+        }
+
+        // Compute dirty lines across non-`must_f1` columns to find the hot active core `F₁`.
+        let mut must_cells = 0u128;
+        for c in 0..w {
+            if ((must_f1 >> c) & 1) != 0 {
+                must_cells |= self.col_masks[c as usize];
+            }
+        }
+        let att_nv = att_all & !must_cells;
+        let d_steps = [h + 1, h + 2, h];
+        let stride = h + 1;
+        let mut dirty_spans = [0u32; 32];
+        let mut n_spans = 0usize;
+        let mut col_dirty = [0u32; 32];
+        for &ds in &d_steps {
+            let mut m = lines_in(ds, att_nv);
+            while m != 0 {
+                let bi = m.trailing_zeros();
+                m &= m - 1;
+                let c0 = bi / stride;
+                if c0 + 3 < w {
+                    let sp = 0b1111u32 << c0;
+                    if !dirty_spans[..n_spans].contains(&sp) && n_spans < dirty_spans.len() {
+                        dirty_spans[n_spans] = sp;
+                        n_spans += 1;
+                    }
+                    for dc in 0..4 {
+                        col_dirty[(c0 + dc) as usize] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut col_score = [0u32; 32];
+        let center2 = w - 1;
+        for c in 0..w as usize {
+            if ((active_mask >> c) & 1) == 0 {
+                continue;
+            }
+            let cm = self.col_masks[c];
+            let mut sc = col_dirty[c] * 100;
+            if ((odd_mask >> c) & 1) != 0 {
+                sc += 45;
+            }
+            sc += (def_w_now & cm).count_ones() * 40;
+            sc += (att_w_now & cm).count_ones() * 35;
+            if def_turn {
+                sc += (def_m & cm).count_ones() * 12;
+            }
+            let dist = (2 * c as i32 - center2 as i32).unsigned_abs();
+            sc += (2 * w).saturating_sub(dist);
+            col_score[c] = sc;
+        }
+
+        // Generate up to 2 unique candidate `f1_mask`s with `n_odd(F₂)` even.
+        let mut cands = [0u32; 4];
+        let mut n_cands = 0usize;
+        let push_cand = |mask: u32, cands: &mut [u32; 4], n_cands: &mut usize| {
+            let m = mask & active_mask;
+            let sz = m.count_ones() as usize;
+            if sz == 0 || sz > max_f1 || (m & must_f1) != must_f1 {
+                return;
+            }
+            if ((odd_mask & !m).count_ones() & 1) != 0 {
+                return;
+            }
+            if !cands[..*n_cands].contains(&m) && *n_cands < cands.len() {
+                cands[*n_cands] = m;
+                *n_cands += 1;
+            }
+        };
+        let push_fixed = |base: u32, cands: &mut [u32; 4], n_cands: &mut usize| {
+            let f2_odd = odd_mask & !base;
+            if (f2_odd.count_ones() & 1) == 0 {
+                push_cand(base, cands, n_cands);
+                return;
+            }
+            if (base.count_ones() as usize) < max_f1 {
+                let mut bc = None;
+                let mut bsc = 0u32;
+                for c in 0..w as usize {
+                    if ((f2_odd >> c) & 1) != 0 && col_score[c] >= bsc {
+                        bsc = col_score[c];
+                        bc = Some(c);
+                    }
+                }
+                if let Some(c) = bc {
+                    push_cand(base | (1u32 << c), cands, n_cands);
+                }
+            }
+            let rem_o = base & odd_mask & !must_f1;
+            if rem_o != 0 {
+                let mut wc = None;
+                let mut wsc = u32::MAX;
+                for c in 0..w as usize {
+                    if ((rem_o >> c) & 1) != 0 && col_score[c] < wsc {
+                        wsc = col_score[c];
+                        wc = Some(c);
+                    }
+                }
+                if let Some(c) = wc {
+                    push_cand(base & !(1u32 << c), cands, n_cands);
+                }
+            }
+        };
+
+        // Cand 1: Greedy hitting set of dirty spans, expanded to max_f1.
+        let mut f1_a = must_f1;
+        while (f1_a.count_ones() as usize) < max_f1 {
+            let mut bc = None;
+            let mut bh = 0u32;
+            let mut bsc = 0u32;
+            for c in 0..w as usize {
+                if ((active_mask >> c) & 1) == 0 || ((f1_a >> c) & 1) != 0 {
+                    continue;
+                }
+                let bit_c = 1u32 << c;
+                let mut hits = 0u32;
+                for si in 0..n_spans {
+                    if (dirty_spans[si] & f1_a) == 0 && (dirty_spans[si] & bit_c) != 0 {
+                        hits += 1;
+                    }
+                }
+                if hits > bh || (hits == bh && col_score[c] > bsc) {
+                    bh = hits;
+                    bsc = col_score[c];
+                    bc = Some(c);
+                }
+            }
+            if let Some(c) = bc {
+                f1_a |= 1u32 << c;
+            } else {
+                break;
+            }
+        }
+        push_fixed(f1_a, &mut cands, &mut n_cands);
+
+        // Cand 2: Best contiguous window of `max_f1` columns!
+        let win_len = (max_f1 as u32).min(w - 1);
+        let mut best_wm = 0u32;
+        let mut best_wsc = 0u32;
+        for start in 0..=(w - win_len) {
+            let mut wm = 0u32;
+            let mut sc = 0u32;
+            for c in start..(start + win_len) {
+                if ((active_mask >> c) & 1) != 0 {
+                    wm |= 1u32 << c;
+                    sc += col_score[c as usize];
+                }
+            }
+            if (wm & must_f1) == must_f1 && wm != 0 && sc > best_wsc {
+                best_wsc = sc;
+                best_wm = wm;
+            }
+        }
+        if best_wm != 0 {
+            push_fixed(best_wm, &mut cands, &mut n_cands);
+        }
+
+        // Exact BaseInverse pair-cover helper on finite bitboards returning `Some(killed_lines)`.
+        let pair_finite_odds = |odds: &[Mask], dirty: [Mask; 3]| -> Option<[Mask; 3]> {
+            let n = odds.len();
+            if (n & 1) != 0 {
+                return None;
+            }
+            let is_dirty = (dirty[0] | dirty[1] | dirty[2]) != 0;
+            if n == 0 {
+                return if is_dirty { None } else { Some([0; 3]) };
+            }
+            let pair_k = |a: Mask, b: Mask| -> [Mask; 3] {
+                [
+                    lines_at(h + 1, a) & lines_at(h + 1, b),
+                    lines_at(h + 2, a) & lines_at(h + 2, b),
+                    lines_at(h, a) & lines_at(h, b),
+                ]
+            };
+            if !is_dirty {
+                let mut kl = [0u128; 3];
+                let mut i = 0;
+                while i + 1 < n {
+                    let k = pair_k(odds[i], odds[i + 1]);
+                    kl[0] |= k[0];
+                    kl[1] |= k[1];
+                    kl[2] |= k[2];
+                    i += 2;
+                }
+                return Some(kl);
+            }
+            if n == 2 {
+                let k = pair_k(odds[0], odds[1]);
+                if ((dirty[0] & !k[0]) | (dirty[1] & !k[1]) | (dirty[2] & !k[2])) != 0 {
+                    return None;
+                }
+                return Some(k);
+            }
+            // Greedy + backtracking cover for n >= 4 (up to 12 odd cols -> tiny!)
+            #[derive(Clone, Copy)]
+            struct FK { ia: u8, ib: u8, k: [Mask; 3], hk: [Mask; 3] }
+            let mut u = [FK { ia: 0, ib: 0, k: [0; 3], hk: [0; 3] }; 66];
+            let mut nu = 0usize;
+            let mut cov = [0u128; 3];
+            for ia in 0..n {
+                for ib in (ia + 1)..n {
+                    let k = pair_k(odds[ia], odds[ib]);
+                    let hk = [k[0] & dirty[0], k[1] & dirty[1], k[2] & dirty[2]];
+                    if (hk[0] | hk[1] | hk[2]) != 0 {
+                        cov[0] |= hk[0]; cov[1] |= hk[1]; cov[2] |= hk[2];
+                        u[nu] = FK { ia: ia as u8, ib: ib as u8, k, hk };
+                        nu += 1;
+                    }
+                }
+            }
+            if ((dirty[0] & !cov[0]) | (dirty[1] & !cov[1]) | (dirty[2] & !cov[2])) != 0 {
+                return None;
+            }
+            fn dfs_f(u: &[FK], used: u32, rem: [Mask; 3], kl: &mut [Mask; 3], used_out: &mut u32) -> bool {
+                let (sl, tb) = if rem[0] != 0 {
+                    (0usize, 1u128 << rem[0].trailing_zeros())
+                } else if rem[1] != 0 {
+                    (1, 1u128 << rem[1].trailing_zeros())
+                } else if rem[2] != 0 {
+                    (2, 1u128 << rem[2].trailing_zeros())
+                } else {
+                    *used_out = used;
+                    return true;
+                };
+                for p in u {
+                    let b = (1u32 << p.ia) | (1u32 << p.ib);
+                    if (used & b) != 0 || (p.hk[sl] & tb) == 0 {
+                        continue;
+                    }
+                    let nr = [rem[0] & !p.hk[0], rem[1] & !p.hk[1], rem[2] & !p.hk[2]];
+                    let old = *kl;
+                    kl[0] |= p.k[0]; kl[1] |= p.k[1]; kl[2] |= p.k[2];
+                    if dfs_f(u, used | b, nr, kl, used_out) {
+                        return true;
+                    }
+                    *kl = old;
+                }
+                false
+            }
+            let mut kl = [0u128; 3];
+            let mut used_out = 0u32;
+            if !dfs_f(&u[..nu], 0, dirty, &mut kl, &mut used_out) {
+                return None;
+            }
+            let mut prev: Option<usize> = None;
+            for i in 0..n {
+                if ((used_out >> i) & 1) == 0 {
+                    if let Some(a) = prev.take() {
+                        let k = pair_k(odds[a], odds[i]);
+                        kl[0] |= k[0]; kl[1] |= k[1]; kl[2] |= k[2];
+                    } else {
+                        prev = Some(i);
+                    }
+                }
+            }
+            Some(kl)
+        };
+
+        // Try up to `max_cands` candidate F₁ partitions!
+        for ci in 0..n_cands.min(max_cands) {
+            let f1_mask = cands[ci];
+            let mut f1_cells = 0u128;
+            let mut f1_cols = [0u32; 8];
+            let mut n_f1 = 0usize;
+            for c in 0..w {
+                if ((f1_mask >> c) & 1) != 0 {
+                    f1_cells |= self.col_masks[c as usize];
+                    f1_cols[n_f1] = c;
+                    n_f1 += 1;
+                }
+            }
+            let f2_cells = self.full ^ f1_cells;
+
+            // Build `Static(F₂)` footprint `Q₂` (`att_f2`, `def_f2_end`, `has_stop_f2`, `killed_f2`)
+            let mut att_f2 = att_m & f2_cells;
+            let mut def_f2_end = def_m & f2_cells;
+            let mut has_stop_f2 = false;
+            let mut f2_odds = [0u128; 16];
+            let mut n_f2_odd = 0usize;
+
+            for c in 0..w {
+                if ((f1_mask >> c) & 1) != 0 {
+                    continue;
+                }
+                let cm = self.col_masks[c as usize];
+                let ec = empty & cm;
+                if ec == 0 {
+                    continue;
+                }
+                let b0 = next & cm;
+                let mut stopped = false;
+                if (def_w_now & ec) != 0 {
+                    let mut q_sq = b0;
+                    let mut p_sq = b0 << 1;
+                    let mut qa = 0u128;
+                    let mut pa = 0u128;
+                    while (p_sq & cm) != 0 {
+                        qa |= q_sq;
+                        pa |= p_sq;
+                        if (p_sq & def_w_now) != 0 {
+                            att_f2 |= qa;
+                            def_f2_end |= pa;
+                            has_stop_f2 = true;
+                            stopped = true;
+                            break;
+                        }
+                        q_sq <<= 2;
+                        p_sq <<= 2;
+                    }
+                }
+                if stopped {
+                    continue;
+                }
+                let rc = ec.count_ones();
+                if (rc & 1) == 0 {
+                    let (qc, pc) = if (b0 & self.odd_rows_mask) != 0 {
+                        (ec & self.odd_rows_mask, ec & self.even_rows_mask)
+                    } else {
+                        (ec & self.even_rows_mask, ec & self.odd_rows_mask)
+                    };
+                    att_f2 |= qc;
+                    def_f2_end |= pc;
+                } else {
+                    f2_odds[n_f2_odd] = b0;
+                    n_f2_odd += 1;
+                    let ec2 = ec ^ b0;
+                    let (qc, pc) = if ec2 == 0 {
+                        (0, 0)
+                    } else if ((b0 << 1) & self.odd_rows_mask) != 0 {
+                        (ec2 & self.odd_rows_mask, ec2 & self.even_rows_mask)
+                    } else {
+                        (ec2 & self.even_rows_mask, ec2 & self.odd_rows_mask)
+                    };
+                    att_f2 |= b0 | qc;
+                    def_f2_end |= pc;
+                }
+            }
+            if (n_f2_odd & 1) != 0 || lines_in(1, att_f2) != 0 {
+                continue;
+            }
+            let dirty_f2 = [
+                lines_in(h + 1, att_f2),
+                lines_in(h + 2, att_f2),
+                lines_in(h, att_f2),
+            ];
+            let Some(killed_f2) = pair_finite_odds(&f2_odds[..n_f2_odd], dirty_f2) else {
+                continue;
+            };
+
+            // Stack-allocated tiny L1 memo table (64 entries, 0 heap allocs!) for local `Duel(F₁ | Q₂)`.
+            struct LocalDuel<'a> {
+                solver: &'a DfpnBigSolver,
+                f1_cells: Mask,
+                f1_cols: [u32; 8],
+                n_f1: usize,
+                win_goal: bool,
+                att_f2: Mask,
+                def_f2_end: Mask,
+                has_stop_f2: bool,
+                killed_f2: [Mask; 3],
+                nodes_left: u32,
+                aborted: bool,
+                memo_k: [u128; 64],
+                memo_v: [u8; 64], // 0 = empty, 1 = false, 2 = true
+            }
+
+            impl<'a> LocalDuel<'a> {
+                #[inline]
+                fn is_safe(&self, att_cur: Mask) -> bool {
+                    let h = self.solver.h;
+                    let ca = (att_cur & self.f1_cells) | self.att_f2;
+                    if lines_in(1, ca) != 0 {
+                        return false;
+                    }
+                    ((lines_in(h + 1, ca) & !self.killed_f2[0])
+                        | (lines_in(h + 2, ca) & !self.killed_f2[1])
+                        | (lines_in(h, ca) & !self.killed_f2[2]))
+                        == 0
+                }
+
+                fn try_static_f1(&self, def_cur: Mask, att_cur: Mask, nx: Mask) -> bool {
+                    let h = self.solver.h;
+                    let empty_f1 = self.f1_cells ^ ((def_cur | att_cur) & self.f1_cells);
+                    let dw_now = winning_fast(h, def_cur) & self.solver.full;
+                    let mut ca = (att_cur & self.f1_cells) | self.att_f2;
+                    let mut cd = (def_cur & self.f1_cells) | self.def_f2_end;
+                    let mut has_stop_f1 = false;
+                    let mut odds = [0u128; 8];
+                    let mut n_odd = 0usize;
+
+                    for i in 0..self.n_f1 {
+                        let c = self.f1_cols[i];
+                        let cm = self.solver.col_masks[c as usize];
+                        let ec = empty_f1 & cm;
+                        if ec == 0 {
+                            continue;
+                        }
+                        let b0 = nx & cm;
+                        let mut stopped = false;
+                        if (dw_now & ec) != 0 {
+                            let mut q_sq = b0;
+                            let mut p_sq = b0 << 1;
+                            let mut qa = 0u128;
+                            let mut pa = 0u128;
+                            while (p_sq & cm) != 0 {
+                                qa |= q_sq;
+                                pa |= p_sq;
+                                if (p_sq & dw_now) != 0 {
+                                    ca |= qa;
+                                    cd |= pa;
+                                    has_stop_f1 = true;
+                                    stopped = true;
+                                    break;
+                                }
+                                q_sq <<= 2;
+                                p_sq <<= 2;
+                            }
+                        }
+                        if stopped {
+                            continue;
+                        }
+                        let rc = ec.count_ones();
+                        if (rc & 1) == 0 {
+                            let (qc, pc) = if (b0 & self.solver.odd_rows_mask) != 0 {
+                                (ec & self.solver.odd_rows_mask, ec & self.solver.even_rows_mask)
+                            } else {
+                                (ec & self.solver.even_rows_mask, ec & self.solver.odd_rows_mask)
+                            };
+                            ca |= qc;
+                            cd |= pc;
+                        } else {
+                            odds[n_odd] = b0;
+                            n_odd += 1;
+                            let ec2 = ec ^ b0;
+                            let (qc, pc) = if ec2 == 0 {
+                                (0, 0)
+                            } else if ((b0 << 1) & self.solver.odd_rows_mask) != 0 {
+                                (ec2 & self.solver.odd_rows_mask, ec2 & self.solver.even_rows_mask)
+                            } else {
+                                (ec2 & self.solver.even_rows_mask, ec2 & self.solver.odd_rows_mask)
+                            };
+                            ca |= b0 | qc;
+                            cd |= pc;
+                        }
+                    }
+
+                    if (n_odd & 1) != 0 || lines_in(1, ca) != 0 {
+                        return false;
+                    }
+                    if self.win_goal {
+                        let base_win = self.has_stop_f2 || has_stop_f1 || four_fast(h, cd);
+                        if !base_win {
+                            if n_odd == 2 {
+                                if !(four_fast(h, cd | odds[0]) && four_fast(h, cd | odds[1])) {
+                                    return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                    }
+                    let rem = [
+                        lines_in(h + 1, ca) & !self.killed_f2[0],
+                        lines_in(h + 2, ca) & !self.killed_f2[1],
+                        lines_in(h, ca) & !self.killed_f2[2],
+                    ];
+                    if (rem[0] | rem[1] | rem[2]) == 0 {
+                        return true;
+                    }
+                    if n_odd == 0 {
+                        return false;
+                    }
+                    if n_odd == 2 {
+                        let a = odds[0];
+                        let b = odds[1];
+                        let k0 = lines_at(h + 1, a) & lines_at(h + 1, b);
+                        let k1 = lines_at(h + 2, a) & lines_at(h + 2, b);
+                        let k2 = lines_at(h, a) & lines_at(h, b);
+                        return ((rem[0] & !k0) | (rem[1] & !k1) | (rem[2] & !k2)) == 0;
+                    }
+                    // n_odd == 4: check all 3 perfect matchings!
+                    if n_odd == 4 {
+                        for &(p0, p1, q0, q1) in &[(0usize, 1usize, 2usize, 3usize), (0, 2, 1, 3), (0, 3, 1, 2)] {
+                            let k0 = (lines_at(h + 1, odds[p0]) & lines_at(h + 1, odds[p1]))
+                                | (lines_at(h + 1, odds[q0]) & lines_at(h + 1, odds[q1]));
+                            let k1 = (lines_at(h + 2, odds[p0]) & lines_at(h + 2, odds[p1]))
+                                | (lines_at(h + 2, odds[q0]) & lines_at(h + 2, odds[q1]));
+                            let k2 = (lines_at(h, odds[p0]) & lines_at(h, odds[p1]))
+                                | (lines_at(h, odds[q0]) & lines_at(h, odds[q1]));
+                            if ((rem[0] & !k0) | (rem[1] & !k1) | (rem[2] & !k2)) == 0 {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+
+                fn solve_and(&mut self, def_cur: Mask, att_cur: Mask, nx: Mask) -> bool {
+                    if self.aborted {
+                        return false;
+                    }
+                    let h = self.solver.h;
+                    let key = def_cur.wrapping_add(nx);
+                    let slot = (((key as u64) ^ ((key >> 64) as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+                    if self.memo_v[slot] != 0 && self.memo_k[slot] == key {
+                        return self.memo_v[slot] == 2;
+                    }
+                    if self.nodes_left == 0 {
+                        self.aborted = true;
+                        return false;
+                    }
+                    self.nodes_left -= 1;
+
+                    if four_fast(h, def_cur) {
+                        self.memo_k[slot] = key; self.memo_v[slot] = 2;
+                        return true;
+                    }
+                    let play_f1 = nx & self.f1_cells;
+                    if play_f1 == 0 {
+                        let ok = !self.win_goal
+                            || self.has_stop_f2
+                            || four_fast(h, (def_cur & self.f1_cells) | self.def_f2_end);
+                        self.memo_k[slot] = key; self.memo_v[slot] = if ok { 2 } else { 1 };
+                        return ok;
+                    }
+                    if self.try_static_f1(def_cur, att_cur, nx) {
+                        self.memo_k[slot] = key; self.memo_v[slot] = 2;
+                        return true;
+                    }
+                    let att_w = winning_fast(h, att_cur) & self.solver.full;
+                    if (att_w & play_f1) != 0 {
+                        self.memo_k[slot] = key; self.memo_v[slot] = 1;
+                        return false;
+                    }
+
+                    // Fail-fast pre-pass: if ANY opponent move in `F₁` breaks `is_safe` with `Q₂`, reject immediately!
+                    let mut pre = play_f1;
+                    while pre != 0 {
+                        let b = pre & pre.wrapping_neg();
+                        pre ^= b;
+                        if !self.is_safe(att_cur | b) {
+                            self.memo_k[slot] = key; self.memo_v[slot] = 1;
+                            return false;
+                        }
+                    }
+
+                    // Branch on every legal opponent move inside `F₁`!
+                    let mut m_it = play_f1;
+                    while m_it != 0 {
+                        let b = m_it & m_it.wrapping_neg();
+                        m_it ^= b;
+                        if !self.solve_or(def_cur, att_cur | b, after(nx, b), b) {
+                            if !self.aborted {
+                                self.memo_k[slot] = key; self.memo_v[slot] = 1;
+                            }
+                            return false;
+                        }
+                    }
+                    self.memo_k[slot] = key; self.memo_v[slot] = 2;
+                    true
+                }
+
+                fn solve_or(&mut self, def_cur: Mask, att_cur: Mask, nx: Mask, opp_b: Mask) -> bool {
+                    if self.aborted {
+                        return false;
+                    }
+                    let h = self.solver.h;
+                    let play_f1 = nx & self.f1_cells;
+                    if play_f1 == 0 {
+                        return false; // Cannot spill into F₂!
+                    }
+                    let def_w = winning_fast(h, def_cur) & self.solver.full;
+                    if (def_w & play_f1) != 0 {
+                        return true;
+                    }
+                    let att_w = winning_fast(h, att_cur) & self.solver.full;
+                    let att_th = att_w & play_f1;
+                    if att_th != 0 {
+                        if (att_th & (att_th - 1)) != 0 {
+                            return false; // Double threat!
+                        }
+                        if (att_th & (att_w >> 1)) != 0 {
+                            return false; // Suicidal forced block
+                        }
+                        return self.solve_and(def_cur | att_th, att_cur, after(nx, att_th));
+                    }
+
+                    let safe_play = play_f1 & !(att_w >> 1);
+                    if safe_play == 0 {
+                        return false;
+                    }
+                    // Try direct answer-on-top first (`opp_b << 1`) to preserve parity!
+                    let above = (opp_b << 1) & safe_play;
+                    if above != 0 {
+                        if self.solve_and(def_cur | above, att_cur, after(nx, above)) {
+                            return true;
+                        }
+                        if self.aborted {
+                            return false;
+                        }
+                    }
+                    let mut rest = safe_play ^ above;
+                    while rest != 0 {
+                        let d = rest & rest.wrapping_neg();
+                        rest ^= d;
+                        if self.solve_and(def_cur | d, att_cur, after(nx, d)) {
+                            return true;
+                        }
+                        if self.aborted {
+                            return false;
+                        }
+                    }
+                    false
+                }
+            }
+
+            let mut duel = LocalDuel {
+                solver: self,
+                f1_cells,
+                f1_cols,
+                n_f1,
+                win_goal,
+                att_f2,
+                def_f2_end,
+                has_stop_f2,
+                killed_f2,
+                nodes_left: max_duel_nodes,
+                aborted: false,
+                memo_k: [0; 64],
+                memo_v: [0; 64],
+            };
+            if !duel.is_safe(att_m) {
+                continue;
+            }
+            let ok = if def_turn {
+                duel.solve_or(def_m, att_m, next, 0)
+            } else {
+                duel.solve_and(def_m, att_m, next)
+            };
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mid(
         &mut self,
@@ -1801,9 +2559,58 @@ impl DfpnBigSolver {
                         self.tt.insert(key, 0, INF);
                         return;
                     }
+                    if self.rg_frame_mode >= 1
+                        && self.h >= 4
+                        && self.w >= 5
+                        && rem >= 8
+                    {
+                        let stones = (def_m | att_m).count_ones();
+                        let min_s = if self.rg_frame_mode >= 3 { 10 } else { 8 };
+                        if stones >= min_s {
+                            let def_b = if self.rg_frame_mode >= 3 { 16 } else { 24 };
+                            if self.fast_rg_frame_h4(def_m, att_m, next, true, true, 4, def_b, 2) {
+                                self.oracle_hits += 1;
+                                self.tt.insert(key, 0, INF);
+                                return;
+                            }
+                            if self.rg_frame_mode >= 2 {
+                                let ref_b = if self.rg_frame_mode >= 3 { 12 } else { 16 };
+                                if self.fast_rg_frame_h4(att_m, def_m, next, false, false, 3, ref_b, 1) {
+                                    self.refute_hits += 1;
+                                    self.tt.insert(key, INF, 0);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else if self.rg_frame_mode >= 1
+                    && self.h >= 4
+                    && self.w >= 5
+                    && rem >= 8
+                {
+                    let stones = (def_m | att_m).count_ones();
+                    let min_s = if self.rg_frame_mode >= 3 { 10 } else { 8 };
+                    if stones >= min_s {
+                        let def_b = if self.rg_frame_mode >= 3 { 16 } else { 24 };
+                        if self.fast_rg_frame_h4(def_m, att_m, next, true, false, 4, def_b, 2) {
+                            self.oracle_hits += 1;
+                            self.tt.insert(key, 0, INF);
+                            return;
+                        }
+                        if self.rg_frame_mode >= 2 {
+                            let ref_b = if self.rg_frame_mode >= 3 { 12 } else { 16 };
+                            if self.fast_rg_frame_h4(att_m, def_m, next, false, true, 3, ref_b, 1) {
+                                self.refute_hits += 1;
+                                self.tt.insert(key, INF, 0);
+                                return;
+                            }
+                        }
+                    }
                 }
             } else {
                 // Can `def` settle this subtree via PL oracles (`TooLate` + `EqualColPair` + `Victor` + `Frame`)?
+                let rg_min_s = if self.rg_frame_mode >= 3 { 10 } else { 8 };
+                let rg_def_b = if self.rg_frame_mode >= 3 { 16 } else { 24 };
                 let ok = if self.h <= 3 {
                     if self.win_goal {
                         fast_c4lang_mu_oracle(self.w, self.h, self.full, def_m, att_m, next)
@@ -1842,10 +2649,18 @@ impl DfpnBigSolver {
                             true
                         } else if rem >= 8 {
                             let (f_mu, f_nu) = self.fast_frame_leaf_h4(def_m, att_m, next, rem, !self.win_goal);
-                            f_mu || (!self.win_goal && f_nu)
+                            if f_mu || (!self.win_goal && f_nu) {
+                                true
+                            } else if self.rg_frame_mode >= 1 && self.w >= 5 && (def_m | att_m).count_ones() >= rg_min_s {
+                                self.fast_rg_frame_h4(def_m, att_m, next, false, self.win_goal, 4, rg_def_b, 2)
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
+                    } else if self.rg_frame_mode >= 1 && self.w >= 5 && rem >= 8 && (def_m | att_m).count_ones() >= rg_min_s {
+                        self.fast_rg_frame_h4(def_m, att_m, next, false, self.win_goal, 4, rg_def_b, 2)
                     } else {
                         false
                     }
@@ -1861,6 +2676,19 @@ impl DfpnBigSolver {
                     self.refute_hits += 1;
                     self.tt.insert(key, 0, INF);
                     return;
+                }
+                if self.rg_frame_mode >= 2
+                    && self.h >= 4
+                    && self.w >= 5
+                    && rem >= 8
+                    && (def_m | att_m).count_ones() >= rg_min_s
+                {
+                    let ref_b = if self.rg_frame_mode >= 3 { 12 } else { 16 };
+                    if self.fast_rg_frame_h4(att_m, def_m, next, true, !self.win_goal, 3, ref_b, 1) {
+                        self.refute_hits += 1;
+                        self.tt.insert(key, 0, INF);
+                        return;
+                    }
                 }
             }
         }
@@ -3195,5 +4023,103 @@ mod tests {
             }
         }
         assert!(tss_hits > 0 && dfpn_checked > 50, "expected tss_hits={} dfpn_checked={}", tss_hits, dfpn_checked);
+    }
+
+    #[test]
+    fn rg_frame_sound_against_exact() {
+        let mut seed: u64 = 0xFA3E_0001_CAFE_5555u64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut and_mu_hits = 0u32;
+        let mut and_nu_hits = 0u32;
+        let mut or_mu_hits = 0u32;
+        let mut or_nu_hits = 0u32;
+
+        for &(w, h, n_pos) in &[(5u32, 4u32, 350usize), (6, 4, 350), (7, 4, 250), (5, 5, 250), (6, 5, 180)] {
+            let full = rows(h, h, w);
+            let mut col_masks = [0u128; 32];
+            for c in 0..w {
+                col_masks[c as usize] = column(h, h, c);
+            }
+            let solver = DfpnBigSolver::new_with_opts(w, h, true, true, 12, 1000);
+            let mut exact = ExactSolver::new(w, h, 3_000_000);
+            for _ in 0..n_pos {
+                let mut cur = 0u128;
+                let mut opp = 0u128;
+                let mut nx = bottom(h, w);
+                let plies = (4 + (next_u64() % (w * h - 7) as u64)) as u32;
+                let mut ok = true;
+                for _ in 0..plies {
+                    let mut legal = [0u128; 16];
+                    let mut nl = 0usize;
+                    for c in 0..w {
+                        let b = nx & col_masks[c as usize];
+                        if b != 0 && !four(h, cur | b) {
+                            legal[nl] = b;
+                            nl += 1;
+                        }
+                    }
+                    if nl == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let mv = legal[(next_u64() as usize) % nl];
+                    nx = after(nx, mv);
+                    let nc = cur | mv;
+                    cur = opp;
+                    opp = nc;
+                }
+                if !ok || (nx & full) == 0 {
+                    continue;
+                }
+                let Some(truth) = exact.solve(cur, opp, nx) else {
+                    continue;
+                };
+                // Case 1: AND-node (`def = opp`, `att = cur` to move; `truth` is `att`'s value!)
+                if solver.fast_rg_frame_h4(opp, cur, nx, false, true, 3, 32, 2) {
+                    and_mu_hits += 1;
+                    assert_eq!(
+                        truth, -1,
+                        "UNSOUND RG-Frame AND Mu on {}x{} def={:#x} att={:#x} nx={:#x} truth={}",
+                        w, h, opp, cur, nx, truth
+                    );
+                }
+                if solver.fast_rg_frame_h4(opp, cur, nx, false, false, 3, 32, 2) {
+                    and_nu_hits += 1;
+                    assert!(
+                        truth <= 0,
+                        "UNSOUND RG-Frame AND Nu on {}x{} def={:#x} att={:#x} nx={:#x} truth={}",
+                        w, h, opp, cur, nx, truth
+                    );
+                }
+                // Case 2: OR-node (`def = cur` to move, `att = opp`; `truth` is `def`'s value!)
+                if solver.fast_rg_frame_h4(cur, opp, nx, true, true, 3, 32, 2) {
+                    or_mu_hits += 1;
+                    assert_eq!(
+                        truth, 1,
+                        "UNSOUND RG-Frame OR Mu on {}x{} def={:#x} att={:#x} nx={:#x} truth={}",
+                        w, h, cur, opp, nx, truth
+                    );
+                }
+                if solver.fast_rg_frame_h4(cur, opp, nx, true, false, 3, 32, 2) {
+                    or_nu_hits += 1;
+                    assert!(
+                        truth >= 0,
+                        "UNSOUND RG-Frame OR Nu on {}x{} def={:#x} att={:#x} nx={:#x} truth={}",
+                        w, h, cur, opp, nx, truth
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "RG-Frame exact soundness OK: and_mu={} and_nu={} or_mu={} or_nu={}",
+            and_mu_hits, and_nu_hits, or_mu_hits, or_nu_hits
+        );
+        assert!(and_mu_hits > 10 && and_nu_hits > 20 && or_mu_hits > 20 && or_nu_hits > 20);
     }
 }
