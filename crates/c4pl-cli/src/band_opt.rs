@@ -494,13 +494,15 @@ fn band_base_inverse_mate(
     }
 
     // For `win = true` (`SecondWins`), verify Defender is guaranteed to win BEFORE checking matchings!
+    let mut need_n4_win = false;
     if win {
         let base_win = four(h_lo, plo)
             || four(t + 3, ptop)
             || hit(1, even_cols as u128)
             || hit(1, odd_cols as u128);
         if !base_win {
-            // Double-threat fork on the 2 paired odd cells `{u, v}` when `n_odd == 2`!
+            // Double-threat fork on the 2 paired odd cells `{u, v}` when `n_odd == 2`,
+            // or 4-way trigger-order win across 2 pairs `(p0,p1),(q0,q1)` when `n_odd == 4`!
             if n_odd == 2 {
                 let win_with = |o: OddBandCol| -> bool {
                     if o.lo_bit < 128 {
@@ -514,6 +516,8 @@ fn band_base_inverse_mate(
                 if !(win_with(odds[0]) && win_with(odds[1])) {
                     return None;
                 }
+            } else if n_odd == 4 {
+                need_n4_win = true;
             } else {
                 return None;
             }
@@ -573,6 +577,71 @@ fn band_base_inverse_mate(
 
     let lo_dirty = (lo_lines[0] | lo_lines[1] | lo_lines[2]) != 0;
     let top_dirty = (top_lines[0] | top_lines[1] | top_lines[2]) != 0;
+
+    if need_n4_win {
+        let add_o = |o: OddBandCol, lo: &mut u128, top: &mut u128| {
+            if o.lo_bit < 128 {
+                *lo |= 1u128 << (o.lo_bit as u32);
+            } else if o.top_bit < 128 && matches!(key.cols[o.col as usize], ColBand2::Top(_)) {
+                *top |= 1u128 << (o.top_bit as u32);
+            }
+        };
+        let win_pair = |a: OddBandCol, b: OddBandCol| -> bool {
+            let mut lo = plo;
+            let mut top = ptop;
+            add_o(a, &mut lo, &mut top);
+            add_o(b, &mut lo, &mut top);
+            four(h_lo, lo) || four(h_top, top)
+        };
+        let add_pk = |a: OddBandCol, b: OddBandCol, kl: &mut [u128; 3], kt: &mut [u128; 3]| {
+            if lo_dirty && a.lo_bit < 128 && b.lo_bit < 128 {
+                let ma = 1u128 << (a.lo_bit as u32);
+                let mb = 1u128 << (b.lo_bit as u32);
+                if lo_lines[0] != 0 { kl[0] |= lines_at(h_lo + 1, ma) & lines_at(h_lo + 1, mb); }
+                if lo_lines[1] != 0 { kl[1] |= lines_at(h_lo + 2, ma) & lines_at(h_lo + 2, mb); }
+                if lo_lines[2] != 0 { kl[2] |= lines_at(h_lo, ma) & lines_at(h_lo, mb); }
+            }
+            if top_dirty && a.top_bit < 128 && b.top_bit < 128 {
+                let ma = 1u128 << (a.top_bit as u32);
+                let mb = 1u128 << (b.top_bit as u32);
+                if top_lines[0] != 0 { kt[0] |= lines_at(h_top + 1, ma) & lines_at(h_top + 1, mb); }
+                if top_lines[1] != 0 { kt[1] |= lines_at(h_top + 2, ma) & lines_at(h_top + 2, mb); }
+                if top_lines[2] != 0 { kt[2] |= lines_at(h_top, ma) & lines_at(h_top, mb); }
+            }
+        };
+        for &(p0, p1, q0, q1) in &[(0usize, 1usize, 2usize, 3usize), (0, 2, 1, 3), (0, 3, 1, 2)] {
+            if !(win_pair(odds[p0], odds[q0])
+                && win_pair(odds[p0], odds[q1])
+                && win_pair(odds[p1], odds[q0])
+                && win_pair(odds[p1], odds[q1]))
+            {
+                continue;
+            }
+            let mut kl = [0u128; 3];
+            let mut kt = [0u128; 3];
+            if lo_dirty || top_dirty {
+                add_pk(odds[p0], odds[p1], &mut kl, &mut kt);
+                add_pk(odds[q0], odds[q1], &mut kl, &mut kt);
+                if ((lo_lines[0] & !kl[0])
+                    | (lo_lines[1] & !kl[1])
+                    | (lo_lines[2] & !kl[2])
+                    | (top_lines[0] & !kt[0])
+                    | (top_lines[1] & !kt[1])
+                    | (top_lines[2] & !kt[2]))
+                    != 0
+                {
+                    continue;
+                }
+            }
+            let mut mate = [255u8; MAX_BAND_W];
+            mate[odds[p0].col as usize] = odds[p1].col;
+            mate[odds[p1].col as usize] = odds[p0].col;
+            mate[odds[q0].col as usize] = odds[q1].col;
+            mate[odds[q1].col as usize] = odds[q0].col;
+            return Some(mate);
+        }
+        return None;
+    }
 
     // Fast path: zero surviving threat lines -> any pairing succeeds immediately!
     if !lo_dirty && !top_dirty {
@@ -4013,7 +4082,7 @@ pub fn band_shift_bi_plan(
         }
 
         // Win gate for `win = true`.
-        let mut need_pair_win = false;
+        let mut need_n4_win = false;
         if win {
             let base_win = four(h_lo, plo)
                 || four(h_top, ptop)
@@ -4042,13 +4111,13 @@ pub fn band_shift_bi_plan(
                     {
                         return Err(None);
                     }
-                    need_pair_win = true;
+                } else if n_odd == 4 {
+                    need_n4_win = true;
                 } else {
                     return Err(None);
                 }
             }
         }
-        let _ = need_pair_win;
 
         let rm = row_mask_lo(w, h_lo, k);
         let mp = mine_lo_all & rm;
@@ -4104,18 +4173,6 @@ pub fn band_shift_bi_plan(
 
         let lo_dirty = (lo_lines[0] | lo_lines[1] | lo_lines[2]) != 0;
         let top_dirty = (top_lines[0] | top_lines[1] | top_lines[2]) != 0;
-        if !lo_dirty && !top_dirty {
-            let mut mate = [255u8; MAX_BAND_W];
-            let mut i = 0;
-            while i + 1 < n_odd {
-                let ca = odds[i].col;
-                let cb = odds[i + 1].col;
-                mate[ca as usize] = cb;
-                mate[cb as usize] = ca;
-                i += 2;
-            }
-            return Ok(mate);
-        }
 
         // Compute killed lines for each pair `(ia, ib)`:
         // - Always kills `{trig_a, trig_b}` (in Lo or Top)
@@ -4146,6 +4203,66 @@ pub fn band_shift_bi_plan(
             }
             (kl, kt)
         };
+
+        if need_n4_win {
+            let pair_gain = |first: ShOdd, mate: ShOdd| -> (u128, u128) {
+                let mut gl = 0u128;
+                let mut gt = 0u128;
+                if first.shifted { gl |= 1u128 << (first.mid_lo as u32); }
+                if mate.trig_lo < 128 { gl |= 1u128 << (mate.trig_lo as u32); }
+                else if mate.top_bit < 128 && matches!(key.cols[mate.col as usize], ColBand2::Top(_)) {
+                    gt |= 1u128 << (mate.top_bit as u32);
+                }
+                (gl, gt)
+            };
+            for &(p0, p1, q0, q1) in &[(0usize, 1usize, 2usize, 3usize), (0, 2, 1, 3), (0, 3, 1, 2)] {
+                let (pal, pat) = pair_gain(odds[p0], odds[p1]);
+                let (pbl, pbt) = pair_gain(odds[p1], odds[p0]);
+                let (qal, qat) = pair_gain(odds[q0], odds[q1]);
+                let (qbl, qbt) = pair_gain(odds[q1], odds[q0]);
+                if !((four(h_lo, plo | pal | qal) || four(h_top, ptop | pat | qat))
+                    && (four(h_lo, plo | pal | qbl) || four(h_top, ptop | pat | qbt))
+                    && (four(h_lo, plo | pbl | qal) || four(h_top, ptop | pbt | qat))
+                    && (four(h_lo, plo | pbl | qbl) || four(h_top, ptop | pbt | qbt)))
+                {
+                    continue;
+                }
+                if lo_dirty || top_dirty {
+                    let (kla, kta) = pair_kills(odds[p0], odds[p1]);
+                    let (klb, ktb) = pair_kills(odds[q0], odds[q1]);
+                    if ((lo_lines[0] & !(kla[0] | klb[0]))
+                        | (lo_lines[1] & !(kla[1] | klb[1]))
+                        | (lo_lines[2] & !(kla[2] | klb[2]))
+                        | (top_lines[0] & !(kta[0] | ktb[0]))
+                        | (top_lines[1] & !(kta[1] | ktb[1]))
+                        | (top_lines[2] & !(kta[2] | ktb[2])))
+                        != 0
+                    {
+                        continue;
+                    }
+                }
+                let mut mate = [255u8; MAX_BAND_W];
+                mate[odds[p0].col as usize] = odds[p1].col;
+                mate[odds[p1].col as usize] = odds[p0].col;
+                mate[odds[q0].col as usize] = odds[q1].col;
+                mate[odds[q1].col as usize] = odds[q0].col;
+                return Ok(mate);
+            }
+            return Err(Some(lo_lines));
+        }
+
+        if !lo_dirty && !top_dirty {
+            let mut mate = [255u8; MAX_BAND_W];
+            let mut i = 0;
+            while i + 1 < n_odd {
+                let ca = odds[i].col;
+                let cb = odds[i + 1].col;
+                mate[ca as usize] = cb;
+                mate[cb as usize] = ca;
+                i += 2;
+            }
+            return Ok(mate);
+        }
 
         if n_odd == 2 {
             let (kl, kt) = pair_kills(odds[0], odds[1]);
@@ -5424,6 +5541,87 @@ fn pair_odds_high_cover_killed(
     None
 }
 
+/// Multi-Column `Aftereven` for infinite bands (`H = K + 2m + T`, valid for ALL `m >= 0`):
+/// For any horizontal/diagonal 4-in-a-row `L ⊆ mine_lo_safe` (every bit strictly `< K` and guaranteed
+/// Defender-owned under `ClaimEven` / unshifted `BaseInverse` / `Aftereven`), let `E(L) = L \ p_now_lo`.
+/// Any Attacker line in `Lo` (rows `0..H_lo-1`, covering `0..K-1` + band rows `K..K+3`) or `Top`
+/// (`rt >= (r + 4).saturating_sub(K)`, strictly above `r` for all `m >= 0`) touching at least one square
+/// strictly above EVERY `p ∈ E(L)` cannot be completed before Defender completes `L` and wins.
+#[inline]
+fn band_aftereven_killed_lines(
+    h_lo: u32,
+    k: u32,
+    h_top: u32,
+    p_now_lo: u128,
+    mine_lo_safe: u128,
+) -> ([u128; 3], [u128; 3]) {
+    let mut kl = [0u128; 3];
+    let mut kt = [0u128; 3];
+    let stride_lo = h_lo + 1;
+    let stride_top = h_top + 1;
+    let dirs = [stride_lo, stride_lo + 1, h_lo];
+    for &d in &dirs {
+        let mut l = lines_in(d, mine_lo_safe);
+        while l != 0 {
+            let bi = l.trailing_zeros();
+            l &= l - 1;
+            let mut k_lo = [!0u128; 3];
+            let mut k_top = [!0u128; 3];
+            let mut n_emp = 0u32;
+            for step in 0..4u32 {
+                let sq_i = bi + step * d;
+                let sq = 1u128 << sq_i;
+                if (p_now_lo & sq) == 0 {
+                    n_emp += 1;
+                    let c = sq_i / stride_lo;
+                    let r = sq_i % stride_lo;
+                    if r >= k {
+                        k_lo = [0; 3];
+                        k_top = [0; 3];
+                        break;
+                    }
+                    let col_lo = ((1u128 << h_lo) - 1) << (c * stride_lo);
+                    let ab_lo = col_lo & !(sq | (sq - 1));
+                    if ab_lo != 0 {
+                        k_lo[0] &= lines_at(stride_lo, ab_lo);
+                        k_lo[1] &= lines_at(stride_lo + 1, ab_lo);
+                        k_lo[2] &= lines_at(h_lo, ab_lo);
+                    } else {
+                        k_lo = [0; 3];
+                    }
+                    let rt_min = (r + 4).saturating_sub(k);
+                    if rt_min < h_top {
+                        let col_top = ((1u128 << h_top) - 1) << (c * stride_top);
+                        let ab_top = if rt_min == 0 {
+                            col_top
+                        } else {
+                            let low_top = (1u128 << bit(h_top, c, rt_min)) - 1;
+                            col_top & !low_top
+                        };
+                        k_top[0] &= lines_at(stride_top, ab_top);
+                        k_top[1] &= lines_at(stride_top + 1, ab_top);
+                        k_top[2] &= lines_at(h_top, ab_top);
+                    } else {
+                        k_top = [0; 3];
+                    }
+                    if (k_lo[0] | k_lo[1] | k_lo[2] | k_top[0] | k_top[1] | k_top[2]) == 0 {
+                        break;
+                    }
+                }
+            }
+            if n_emp > 0 {
+                kl[0] |= k_lo[0];
+                kl[1] |= k_lo[1];
+                kl[2] |= k_lo[2];
+                kt[0] |= k_top[0];
+                kt[1] |= k_top[1];
+                kt[2] |= k_top[2];
+            }
+        }
+    }
+    (kl, kt)
+}
+
 struct F2Static {
     f1_mask: u16,
     f1_lo_mask: u128,
@@ -5692,15 +5890,33 @@ fn build_f2_static(
     }
 
     // Verify `F₂` alone is quiet (no unkilled `q` 4-in-a-row purely inside `F₂`) and get `killed_*_f2`!
+    let p_safe_f2 = p_now_base.0 | mine_lo_f2;
+    let (ae_lo_f2, ae_top_f2) = if four(h_lo, p_safe_f2) {
+        band_aftereven_killed_lines(h_lo, k, h_top, p_now_base.0, p_safe_f2)
+    } else {
+        ([0; 3], [0; 3])
+    };
     if let (Some(lo_lines_f2), Some(top_lines_f2)) = (
         compute_lo_lines_stopped(w, h_lo, k, mine_lo_f2, opp_lo_f2, shifted_f2, loose_f2, stopped_f2),
         compute_top_lines_stopped(
             w, h_lo, k, t, mine_lo_f2, opp_lo_f2, opp_top_f2, shifted_f2, loose_f2, stopped_f2,
         ),
     ) {
-        if let Some((mate_f2, killed_lo_f2, killed_top_f2)) =
-            pair_odds_cover_killed(h_lo, h_top, &odds[..n_odd], lo_lines_f2, top_lines_f2)
+        let dl_f2 = [
+            lo_lines_f2[0] & !ae_lo_f2[0],
+            lo_lines_f2[1] & !ae_lo_f2[1],
+            lo_lines_f2[2] & !ae_lo_f2[2],
+        ];
+        let dt_f2 = [
+            top_lines_f2[0] & !ae_top_f2[0],
+            top_lines_f2[1] & !ae_top_f2[1],
+            top_lines_f2[2] & !ae_top_f2[2],
+        ];
+        if let Some((mate_f2, kl_f2, kt_f2)) =
+            pair_odds_cover_killed(h_lo, h_top, &odds[..n_odd], dl_f2, dt_f2)
         {
+            let killed_lo_f2 = [kl_f2[0] | ae_lo_f2[0], kl_f2[1] | ae_lo_f2[1], kl_f2[2] | ae_lo_f2[2]];
+            let killed_top_f2 = [kt_f2[0] | ae_top_f2[0], kt_f2[1] | ae_top_f2[1], kt_f2[2] | ae_top_f2[2]];
             return Some(F2Static {
                 f1_mask,
                 f1_lo_mask,
@@ -5807,9 +6023,19 @@ fn build_f2_static(
                 let Some(tl) = compute_top_lines_stopped(w, h_lo, k, t, m_lo, o_lo, opp_top_f2, shifted_f2, lo_fl, stopped_f2) else {
                     continue;
                 };
-                if let Some((mate_f2, killed_lo_f2, killed_top_f2)) =
-                    pair_odds_high_cover_killed(h_lo, h_top, &sh_odds[..n_odd], ll, tl)
+                let ps_sh = p_now_base.0 | m_lo;
+                let (ae_l, ae_t) = if four(h_lo, ps_sh) {
+                    band_aftereven_killed_lines(h_lo, k, h_top, p_now_base.0, ps_sh)
+                } else {
+                    ([0; 3], [0; 3])
+                };
+                let dll = [ll[0] & !ae_l[0], ll[1] & !ae_l[1], ll[2] & !ae_l[2]];
+                let dtl = [tl[0] & !ae_t[0], tl[1] & !ae_t[1], tl[2] & !ae_t[2]];
+                if let Some((mate_f2, kl_f2, kt_f2)) =
+                    pair_odds_high_cover_killed(h_lo, h_top, &sh_odds[..n_odd], dll, dtl)
                 {
+                    let killed_lo_f2 = [kl_f2[0] | ae_l[0], kl_f2[1] | ae_l[1], kl_f2[2] | ae_l[2]];
+                    let killed_top_f2 = [kt_f2[0] | ae_t[0], kt_f2[1] | ae_t[1], kt_f2[2] | ae_t[2]];
                     return Some(F2Static {
                         f1_mask,
                         f1_lo_mask,
@@ -6159,18 +6385,15 @@ impl<'a> BandDuelSolver<'a> {
 
         if !bad_static && (n_odd & 1) == 0 {
             let stopped_all = self.f2.stopped_f2 | stopped_f1;
-            let win_ok = if !self.win {
-                true
-            } else {
-                let base_win = self.f2.has_stop_f2
-                    || has_stop_f1
-                    || four(self.h_lo, plo_end)
-                    || four(h_top, ptop_end)
-                    || hit(1, peven_end as u128)
-                    || hit(1, podd_end as u128);
-                if base_win {
-                    true
-                } else if n_odd == 2 {
+            let base_win = !self.win
+                || self.f2.has_stop_f2
+                || has_stop_f1
+                || four(self.h_lo, plo_end)
+                || four(h_top, ptop_end)
+                || hit(1, peven_end as u128)
+                || hit(1, podd_end as u128);
+            let win_ok_2 = base_win
+                || (n_odd == 2 && {
                     let ww = |o: OddBandCol| -> bool {
                         if o.lo_bit < 128 {
                             four(self.h_lo, plo_end | (1u128 << (o.lo_bit as u32)))
@@ -6181,11 +6404,8 @@ impl<'a> BandDuelSolver<'a> {
                         }
                     };
                     ww(odds[0]) && ww(odds[1])
-                } else {
-                    false
-                }
-            };
-            if win_ok {
+                });
+            if win_ok_2 || n_odd == 4 {
                 if let (Some(ll), Some(tl)) = (
                     compute_lo_lines_stopped_v(
                         self.w,
@@ -6211,20 +6431,98 @@ impl<'a> BandDuelSolver<'a> {
                         stopped_all,
                     ),
                 ) {
-                    let rem_lo = [
+                    let mut rem_lo = [
                         ll[0] & !self.f2.killed_lo_f2[0],
                         ll[1] & !self.f2.killed_lo_f2[1],
                         ll[2] & !self.f2.killed_lo_f2[2],
                     ];
-                    let rem_top = [
+                    let mut rem_top = [
                         tl[0] & !self.f2.killed_top_f2[0],
                         tl[1] & !self.f2.killed_top_f2[1],
                         tl[2] & !self.f2.killed_top_f2[2],
                     ];
-                    if let Some((mate_f1, _, _)) =
-                        pair_odds_cover_killed(self.h_lo, h_top, &odds[..n_odd], rem_lo, rem_top)
+                    if (rem_lo[0] | rem_lo[1] | rem_lo[2] | rem_top[0] | rem_top[1] | rem_top[2]) != 0
+                        && four(self.h_lo, mine_lo_all)
                     {
-                        return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1: 0 });
+                        let (ae_l, ae_t) = band_aftereven_killed_lines(
+                            self.h_lo,
+                            self.k,
+                            h_top,
+                            p_now.0,
+                            mine_lo_all,
+                        );
+                        rem_lo[0] &= !ae_l[0];
+                        rem_lo[1] &= !ae_l[1];
+                        rem_lo[2] &= !ae_l[2];
+                        rem_top[0] &= !ae_t[0];
+                        rem_top[1] &= !ae_t[1];
+                        rem_top[2] &= !ae_t[2];
+                    }
+                    if win_ok_2 {
+                        if let Some((mate_f1, _, _)) =
+                            pair_odds_cover_killed(self.h_lo, h_top, &odds[..n_odd], rem_lo, rem_top)
+                        {
+                            return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1: 0 });
+                        }
+                    } else if n_odd == 4 {
+                        let add_o = |o: OddBandCol, lo: &mut u128, top: &mut u128| {
+                            if o.lo_bit < 128 {
+                                *lo |= 1u128 << (o.lo_bit as u32);
+                            } else if o.top_bit < 128 && matches!(key.cols[o.col as usize], ColBand2::Top(_)) {
+                                *top |= 1u128 << (o.top_bit as u32);
+                            }
+                        };
+                        let win_pair = |a: OddBandCol, b: OddBandCol| -> bool {
+                            let mut lo = plo_end;
+                            let mut top = ptop_end;
+                            add_o(a, &mut lo, &mut top);
+                            add_o(b, &mut lo, &mut top);
+                            four(self.h_lo, lo) || four(h_top, top)
+                        };
+                        let add_pk = |a: OddBandCol, b: OddBandCol, kl: &mut [u128; 3], kt: &mut [u128; 3]| {
+                            if a.lo_bit < 128 && b.lo_bit < 128 {
+                                let ma = 1u128 << (a.lo_bit as u32);
+                                let mb = 1u128 << (b.lo_bit as u32);
+                                kl[0] |= lines_at(self.h_lo + 1, ma) & lines_at(self.h_lo + 1, mb);
+                                kl[1] |= lines_at(self.h_lo + 2, ma) & lines_at(self.h_lo + 2, mb);
+                                kl[2] |= lines_at(self.h_lo, ma) & lines_at(self.h_lo, mb);
+                            }
+                            if a.top_bit < 128 && b.top_bit < 128 {
+                                let ma = 1u128 << (a.top_bit as u32);
+                                let mb = 1u128 << (b.top_bit as u32);
+                                kt[0] |= lines_at(h_top + 1, ma) & lines_at(h_top + 1, mb);
+                                kt[1] |= lines_at(h_top + 2, ma) & lines_at(h_top + 2, mb);
+                                kt[2] |= lines_at(h_top, ma) & lines_at(h_top, mb);
+                            }
+                        };
+                        for &(p0, p1, q0, q1) in &[(0usize, 1usize, 2usize, 3usize), (0, 2, 1, 3), (0, 3, 1, 2)] {
+                            if !(win_pair(odds[p0], odds[q0])
+                                && win_pair(odds[p0], odds[q1])
+                                && win_pair(odds[p1], odds[q0])
+                                && win_pair(odds[p1], odds[q1]))
+                            {
+                                continue;
+                            }
+                            let mut kl = [0u128; 3];
+                            let mut kt = [0u128; 3];
+                            add_pk(odds[p0], odds[p1], &mut kl, &mut kt);
+                            add_pk(odds[q0], odds[q1], &mut kl, &mut kt);
+                            if ((rem_lo[0] & !kl[0])
+                                | (rem_lo[1] & !kl[1])
+                                | (rem_lo[2] & !kl[2])
+                                | (rem_top[0] & !kt[0])
+                                | (rem_top[1] & !kt[1])
+                                | (rem_top[2] & !kt[2]))
+                                == 0
+                            {
+                                let mut mate_f1 = [255u8; MAX_BAND_W];
+                                mate_f1[odds[p0].col as usize] = odds[p1].col;
+                                mate_f1[odds[p1].col as usize] = odds[p0].col;
+                                mate_f1[odds[q0].col as usize] = odds[q1].col;
+                                mate_f1[odds[q1].col as usize] = odds[q0].col;
+                                return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1: 0 });
+                            }
+                        }
                     }
                 }
             }
@@ -6304,41 +6602,34 @@ impl<'a> BandDuelSolver<'a> {
                             sh_odds[oi].mid_bit = b1 as u8;
                             sh_odds[oi].shifted = true;
                         }
-                        let sh_win_ok = if !self.win {
-                            true
-                        } else {
-                            let bw = self.f2.has_stop_f2
-                                || has_stop_f1
-                                || four(self.h_lo, pe_lo)
-                                || four(h_top, ptop_end)
-                                || hit(1, peven_end as u128)
-                                || hit(1, podd_end as u128);
-                            if bw {
-                                true
-                            } else if n_odd == 2 {
-                                let (a, b) = (sh_odds[0], sh_odds[1]);
-                                let mut ba_lo = pe_lo;
-                                let mut ba_top = ptop_end;
-                                if a.shifted { ba_lo |= 1u128 << (a.mid_bit as u32); }
-                                if b.lo_bit < 128 { ba_lo |= 1u128 << (b.lo_bit as u32); }
-                                else if b.top_bit < 128 && matches!(key.cols[b.col as usize], ColBand2::Top(_)) {
-                                    ba_top |= 1u128 << (b.top_bit as u32);
-                                }
-                                let mut bb_lo = pe_lo;
-                                let mut bb_top = ptop_end;
-                                if b.shifted { bb_lo |= 1u128 << (b.mid_bit as u32); }
-                                if a.lo_bit < 128 { bb_lo |= 1u128 << (a.lo_bit as u32); }
-                                else if a.top_bit < 128 && matches!(key.cols[a.col as usize], ColBand2::Top(_)) {
-                                    bb_top |= 1u128 << (a.top_bit as u32);
-                                }
-                                (four(self.h_lo, ba_lo) || four(h_top, ba_top))
-                                    && (four(self.h_lo, bb_lo) || four(h_top, bb_top))
-                            } else {
-                                false
+                        let bw = !self.win
+                            || self.f2.has_stop_f2
+                            || has_stop_f1
+                            || four(self.h_lo, pe_lo)
+                            || four(h_top, ptop_end)
+                            || hit(1, peven_end as u128)
+                            || hit(1, podd_end as u128);
+                        let pair_gain = |first: ShiftOddCol, mate: ShiftOddCol| -> (u128, u128) {
+                            let mut gl = 0u128;
+                            let mut gt = 0u128;
+                            if first.shifted {
+                                gl |= 1u128 << (first.mid_bit as u32);
                             }
+                            if mate.lo_bit < 128 {
+                                gl |= 1u128 << (mate.lo_bit as u32);
+                            } else if mate.top_bit < 128 && matches!(key.cols[mate.col as usize], ColBand2::Top(_)) {
+                                gt |= 1u128 << (mate.top_bit as u32);
+                            }
+                            (gl, gt)
                         };
-                        if !sh_win_ok {
-                            continue;
+                        if !bw && n_odd == 2 {
+                            let (al, at) = pair_gain(sh_odds[0], sh_odds[1]);
+                            let (bl, bt) = pair_gain(sh_odds[1], sh_odds[0]);
+                            if !((four(self.h_lo, pe_lo | al) || four(h_top, ptop_end | at))
+                                && (four(self.h_lo, pe_lo | bl) || four(h_top, ptop_end | bt)))
+                            {
+                                continue;
+                            }
                         }
                         let Some(ll) = compute_lo_lines_stopped_v(
                             self.w, self.h_lo, self.k, m_lo, o_lo, shifted_all, lo_fl, stopped_all, v_skip,
@@ -6350,20 +6641,95 @@ impl<'a> BandDuelSolver<'a> {
                         ) else {
                             continue;
                         };
-                        let rem_lo = [
+                        let mut rem_lo = [
                             ll[0] & !self.f2.killed_lo_f2[0],
                             ll[1] & !self.f2.killed_lo_f2[1],
                             ll[2] & !self.f2.killed_lo_f2[2],
                         ];
-                        let rem_top = [
+                        let mut rem_top = [
                             tl[0] & !self.f2.killed_top_f2[0],
                             tl[1] & !self.f2.killed_top_f2[1],
                             tl[2] & !self.f2.killed_top_f2[2],
                         ];
-                        if let Some((mate_f1, _, _)) =
-                            pair_odds_high_cover_killed(self.h_lo, h_top, &sh_odds[..n_odd], rem_lo, rem_top)
+                        if (rem_lo[0] | rem_lo[1] | rem_lo[2] | rem_top[0] | rem_top[1] | rem_top[2]) != 0
+                            && four(self.h_lo, m_lo)
                         {
-                            return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1 });
+                            let (ae_l, ae_t) = band_aftereven_killed_lines(
+                                self.h_lo,
+                                self.k,
+                                h_top,
+                                p_now.0,
+                                m_lo,
+                            );
+                            rem_lo[0] &= !ae_l[0];
+                            rem_lo[1] &= !ae_l[1];
+                            rem_lo[2] &= !ae_l[2];
+                            rem_top[0] &= !ae_t[0];
+                            rem_top[1] &= !ae_t[1];
+                            rem_top[2] &= !ae_t[2];
+                        }
+                        if bw || n_odd == 2 {
+                            if let Some((mate_f1, _, _)) =
+                                pair_odds_high_cover_killed(self.h_lo, h_top, &sh_odds[..n_odd], rem_lo, rem_top)
+                            {
+                                return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1 });
+                            }
+                        } else {
+                            let add_sh_pk = |a: ShiftOddCol, b: ShiftOddCol, kl: &mut [u128; 3], kt: &mut [u128; 3]| {
+                                if a.lo_bit < 128 && b.lo_bit < 128 {
+                                    let ma = 1u128 << (a.lo_bit as u32);
+                                    let mb = 1u128 << (b.lo_bit as u32);
+                                    kl[0] |= lines_at(self.h_lo + 1, ma) & lines_at(self.h_lo + 1, mb);
+                                    kl[1] |= lines_at(self.h_lo + 2, ma) & lines_at(self.h_lo + 2, mb);
+                                    kl[2] |= lines_at(self.h_lo, ma) & lines_at(self.h_lo, mb);
+                                }
+                                if a.shifted && b.shifted && a.mid_bit < 128 && b.mid_bit < 128 {
+                                    let ma = 1u128 << (a.mid_bit as u32);
+                                    let mb = 1u128 << (b.mid_bit as u32);
+                                    kl[0] |= lines_at(self.h_lo + 1, ma) & lines_at(self.h_lo + 1, mb);
+                                    kl[1] |= lines_at(self.h_lo + 2, ma) & lines_at(self.h_lo + 2, mb);
+                                    kl[2] |= lines_at(self.h_lo, ma) & lines_at(self.h_lo, mb);
+                                }
+                                if a.top_bit < 128 && b.top_bit < 128 {
+                                    let ma = 1u128 << (a.top_bit as u32);
+                                    let mb = 1u128 << (b.top_bit as u32);
+                                    kt[0] |= lines_at(h_top + 1, ma) & lines_at(h_top + 1, mb);
+                                    kt[1] |= lines_at(h_top + 2, ma) & lines_at(h_top + 2, mb);
+                                    kt[2] |= lines_at(h_top, ma) & lines_at(h_top, mb);
+                                }
+                            };
+                            for &(p0, p1, q0, q1) in &[(0usize, 1usize, 2usize, 3usize), (0, 2, 1, 3), (0, 3, 1, 2)] {
+                                let (pal, pat) = pair_gain(sh_odds[p0], sh_odds[p1]);
+                                let (pbl, pbt) = pair_gain(sh_odds[p1], sh_odds[p0]);
+                                let (qal, qat) = pair_gain(sh_odds[q0], sh_odds[q1]);
+                                let (qbl, qbt) = pair_gain(sh_odds[q1], sh_odds[q0]);
+                                if !((four(self.h_lo, pe_lo | pal | qal) || four(h_top, ptop_end | pat | qat))
+                                    && (four(self.h_lo, pe_lo | pal | qbl) || four(h_top, ptop_end | pat | qbt))
+                                    && (four(self.h_lo, pe_lo | pbl | qal) || four(h_top, ptop_end | pbt | qat))
+                                    && (four(self.h_lo, pe_lo | pbl | qbl) || four(h_top, ptop_end | pbt | qbt)))
+                                {
+                                    continue;
+                                }
+                                let mut kl = [0u128; 3];
+                                let mut kt = [0u128; 3];
+                                add_sh_pk(sh_odds[p0], sh_odds[p1], &mut kl, &mut kt);
+                                add_sh_pk(sh_odds[q0], sh_odds[q1], &mut kl, &mut kt);
+                                if ((rem_lo[0] & !kl[0])
+                                    | (rem_lo[1] & !kl[1])
+                                    | (rem_lo[2] & !kl[2])
+                                    | (rem_top[0] & !kt[0])
+                                    | (rem_top[1] & !kt[1])
+                                    | (rem_top[2] & !kt[2]))
+                                    == 0
+                                {
+                                    let mut mate_f1 = [255u8; MAX_BAND_W];
+                                    mate_f1[sh_odds[p0].col as usize] = sh_odds[p1].col;
+                                    mate_f1[sh_odds[p1].col as usize] = sh_odds[p0].col;
+                                    mate_f1[sh_odds[q0].col as usize] = sh_odds[q1].col;
+                                    mate_f1[sh_odds[q1].col as usize] = sh_odds[q0].col;
+                                    return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1 });
+                                }
+                            }
                         }
                     }
                 }
