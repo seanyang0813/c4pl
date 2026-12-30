@@ -5054,7 +5054,15 @@ impl DfpnBigSolver {
 
             let c_th_phi = (th_delta as u64 + best_phi as u64 - sum_phi).min(INF as u64) as u32;
             let base_cd = min2_delta.max(best_cd);
-            let c_th_delta = th_phi.min(base_cd.saturating_add((base_cd / 2).max(1)));
+            static EPS_SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            let eps_shift = *EPS_SHIFT.get_or_init(|| {
+                std::env::var("C4PL_DFPN_EPS_SHIFT")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(3)
+            });
+            let bump = if eps_shift >= 31 { 1 } else { (base_cd >> eps_shift).max(1) };
+            let c_th_delta = th_phi.min(base_cd.saturating_add(bump));
 
             let bit = child_bits[best_i];
             let mbit = child_mbits[best_i];
