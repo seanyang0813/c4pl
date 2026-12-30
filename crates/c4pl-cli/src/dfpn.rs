@@ -2147,7 +2147,7 @@ impl DfpnBigSolver {
             let mut def_f2_end = def_m & f2_cells;
             let mut has_stop_f2 = false;
             let mut f2_odds = [0u128; 16];
-            let mut f2_shiftable = [false; 16];
+            let mut f2_shiftable = [0u8; 16];
             let mut n_f2_odd = 0usize;
             let mut f2_evens = [0u128; 16];
             let mut n_f2_even = 0usize;
@@ -2227,7 +2227,13 @@ impl DfpnBigSolver {
                             p_sq <<= 2;
                         }
                     }
-                    f2_shiftable[n_f2_odd] = !post_stop && ((b0 << 2) & cm) != 0;
+                    f2_shiftable[n_f2_odd] = if post_stop || ((b0 << 2) & cm) == 0 {
+                        0
+                    } else if ((b0 << 4) & cm) != 0 {
+                        2
+                    } else {
+                        1
+                    };
                     n_f2_odd += 1;
                     if !post_stop {
                         let (qc, pc) = if ec2 == 0 {
@@ -2269,7 +2275,7 @@ impl DfpnBigSolver {
                 let mut sh_idx = [0usize; 4];
                 let mut n_sh = 0usize;
                 for i in 0..n_f2_odd {
-                    if f2_shiftable[i] && n_sh < 4 {
+                    if f2_shiftable[i] > 0 && n_sh < 4 {
                         sh_idx[n_sh] = i;
                         n_sh += 1;
                     }
@@ -2368,6 +2374,157 @@ impl DfpnBigSolver {
                             }
                             if killed_f2_opt.is_some() {
                                 break;
+                            }
+                        }
+                    }
+                }
+            } else if killed_f2_opt.is_none() && n_f2_odd >= 6 {
+                // Failure-path-only `HighInverse` (`shift = 1` pair) for `n_f2_odd >= 6` (e.g. 10x5 `F₂` = 6 odd cols!)
+                let dirty_sh6 = [
+                    lines_in(h + 1, att_f2) & !ae_f2[0],
+                    lines_in(h + 2, att_f2) & !ae_f2[1],
+                    lines_in(h, att_f2) & !ae_f2[2],
+                ];
+                'hi6_f2: for ia in 0..n_f2_odd {
+                    if f2_shiftable[ia] == 0 {
+                        continue;
+                    }
+                    let a0 = f2_odds[ia];
+                    let a1 = a0 << 1;
+                    let a2 = a0 << 2;
+                    for ib in (ia + 1)..n_f2_odd {
+                        if f2_shiftable[ib] == 0 {
+                            continue;
+                        }
+                        let b0 = f2_odds[ib];
+                        let b1 = b0 << 1;
+                        let k1 = [
+                            lines_at(h + 1, a1) & lines_at(h + 1, b1),
+                            lines_at(h + 2, a1) & lines_at(h + 2, b1),
+                            lines_at(h, a1) & lines_at(h, b1),
+                        ];
+                        if ((k1[0] & dirty_sh6[0]) | (k1[1] & dirty_sh6[1]) | (k1[2] & dirty_sh6[2])) == 0 {
+                            continue;
+                        }
+                        let b2 = b0 << 2;
+                        let af = att_f2 | a2 | b2;
+                        let vs = a1 | a2 | b1 | b2;
+                        if lines_in(1, af & !vs) != 0 {
+                            continue;
+                        }
+                        let df = def_f2_end & !(a2 | b2);
+                        let cd_s = def_m | df;
+                        let ae_s = if four_fast(h, cd_s) {
+                            aftereven_killed_lines(h, &self.col_masks, def_m, cd_s)
+                        } else {
+                            [0; 3]
+                        };
+                        let kc = [
+                            k1[0] | (lines_at(h + 1, a2) & lines_at(h + 1, b2)) | ae_s[0],
+                            k1[1] | (lines_at(h + 2, a2) & lines_at(h + 2, b2)) | ae_s[1],
+                            k1[2] | (lines_at(h, a2) & lines_at(h, b2)) | ae_s[2],
+                        ];
+                        let d_rem = [
+                            lines_in(h + 1, af) & !kc[0],
+                            lines_in(h + 2, af) & !kc[1],
+                            lines_in(h, af) & !kc[2],
+                        ];
+                        let mut rem_odds = [0u128; 16];
+                        let mut rn = 0usize;
+                        for j in 0..n_f2_odd {
+                            if j != ia && j != ib {
+                                rem_odds[rn] = f2_odds[j];
+                                rn += 1;
+                            }
+                        }
+                        if let Some(ko) = pair_finite_odds(&rem_odds[..rn], d_rem) {
+                            att_f2 = af;
+                            def_f2_end = df;
+                            vert_skip_f2 = vs;
+                            killed_f2_opt = Some([ko[0] | kc[0], ko[1] | kc[1], ko[2] | kc[2]]);
+                            break 'hi6_f2;
+                        }
+                    }
+                }
+            }
+            if killed_f2_opt.is_none() && n_f2_odd >= 2 {
+                // Failure-path-only `DoubleHighInverse` (`shift = 2` pair on `rem >= 5` odd cols):
+                // `Vertical(0,1) + Vertical(2,3) + BaseInverse(4)` kills `{a1,b1}`, `{a3,b3}`, AND `{a4,b4}`!
+                let mut sh2_idx = [0usize; 16];
+                let mut n_sh2 = 0usize;
+                for i in 0..n_f2_odd {
+                    if f2_shiftable[i] >= 2 {
+                        sh2_idx[n_sh2] = i;
+                        n_sh2 += 1;
+                    }
+                }
+                if n_sh2 >= 2 {
+                    let dirty_sh2 = [
+                        lines_in(h + 1, att_f2) & !ae_f2[0],
+                        lines_in(h + 2, att_f2) & !ae_f2[1],
+                        lines_in(h, att_f2) & !ae_f2[2],
+                    ];
+                    'dhi_f2: for p in 0..n_sh2 {
+                        let ia = sh2_idx[p];
+                        let a0 = f2_odds[ia];
+                        let a1 = a0 << 1;
+                        let a2 = a0 << 2;
+                        let a3 = a0 << 3;
+                        let a4 = a0 << 4;
+                        for q in (p + 1)..n_sh2 {
+                            let ib = sh2_idx[q];
+                            let b0 = f2_odds[ib];
+                            let b1 = b0 << 1;
+                            let b3 = b0 << 3;
+                            let k13 = [
+                                (lines_at(h + 1, a1) & lines_at(h + 1, b1))
+                                    | (lines_at(h + 1, a3) & lines_at(h + 1, b3)),
+                                (lines_at(h + 2, a1) & lines_at(h + 2, b1))
+                                    | (lines_at(h + 2, a3) & lines_at(h + 2, b3)),
+                                (lines_at(h, a1) & lines_at(h, b1))
+                                    | (lines_at(h, a3) & lines_at(h, b3)),
+                            ];
+                            if ((k13[0] & dirty_sh2[0]) | (k13[1] & dirty_sh2[1]) | (k13[2] & dirty_sh2[2])) == 0 {
+                                continue;
+                            }
+                            let b2 = b0 << 2;
+                            let b4 = b0 << 4;
+                            let af = att_f2 | a2 | a4 | b2 | b4;
+                            let vs = a1 | a2 | a3 | a4 | b1 | b2 | b3 | b4;
+                            if lines_in(1, af & !vs) != 0 {
+                                continue;
+                            }
+                            let df = def_f2_end & !(a2 | a4 | b2 | b4);
+                            let cd_s = def_m | df;
+                            let ae_s = if four_fast(h, cd_s) {
+                                aftereven_killed_lines(h, &self.col_masks, def_m, cd_s)
+                            } else {
+                                [0; 3]
+                            };
+                            let kc = [
+                                k13[0] | (lines_at(h + 1, a4) & lines_at(h + 1, b4)) | ae_s[0],
+                                k13[1] | (lines_at(h + 2, a4) & lines_at(h + 2, b4)) | ae_s[1],
+                                k13[2] | (lines_at(h, a4) & lines_at(h, b4)) | ae_s[2],
+                            ];
+                            let d_rem = [
+                                lines_in(h + 1, af) & !kc[0],
+                                lines_in(h + 2, af) & !kc[1],
+                                lines_in(h, af) & !kc[2],
+                            ];
+                            let mut rem_odds = [0u128; 16];
+                            let mut rn = 0usize;
+                            for j in 0..n_f2_odd {
+                                if j != ia && j != ib {
+                                    rem_odds[rn] = f2_odds[j];
+                                    rn += 1;
+                                }
+                            }
+                            if let Some(ko) = pair_finite_odds(&rem_odds[..rn], d_rem) {
+                                att_f2 = af;
+                                def_f2_end = df;
+                                vert_skip_f2 = vs;
+                                killed_f2_opt = Some([ko[0] | kc[0], ko[1] | kc[1], ko[2] | kc[2]]);
+                                break 'dhi_f2;
                             }
                         }
                     }
@@ -2559,7 +2716,7 @@ impl DfpnBigSolver {
                     let mut cd = (def_cur & self.f1_cells) | self.def_f2_end;
                     let mut has_stop_f1 = false;
                     let mut odds = [0u128; 8];
-                    let mut odds_shiftable = [false; 8];
+                    let mut odds_shiftable = [0u8; 8];
                     let mut n_odd = 0usize;
                     let mut evens = [0u128; 8];
                     let mut n_even = 0usize;
@@ -2641,7 +2798,13 @@ impl DfpnBigSolver {
                                     p_sq <<= 2;
                                 }
                             }
-                            odds_shiftable[n_odd] = !post_stop && ((b0 << 2) & cm) != 0;
+                            odds_shiftable[n_odd] = if post_stop || ((b0 << 2) & cm) == 0 {
+                                0
+                            } else if ((b0 << 4) & cm) != 0 {
+                                2
+                            } else {
+                                1
+                            };
                             n_odd += 1;
                             if !post_stop {
                                 let (qc, pc) = if ec2 == 0 {
@@ -2725,7 +2888,7 @@ impl DfpnBigSolver {
                         let mut sh_idx = [0usize; 4];
                         let mut n_sh = 0usize;
                         for i in 0..n_odd {
-                            if odds_shiftable[i] && n_sh < 4 {
+                            if odds_shiftable[i] > 0 && n_sh < 4 {
                                 sh_idx[n_sh] = i;
                                 n_sh += 1;
                             }
@@ -2841,6 +3004,102 @@ impl DfpnBigSolver {
                                                 return true;
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Failure-path-only `DoubleHighInverse` (`shift = 2` pair on `rem >= 5` odd cols) inside `StaticF1`!
+                    if n_odd == 2 || n_odd == 4 {
+                        let mut sh2_idx = [0usize; 4];
+                        let mut n_sh2 = 0usize;
+                        for i in 0..n_odd {
+                            if odds_shiftable[i] >= 2 {
+                                sh2_idx[n_sh2] = i;
+                                n_sh2 += 1;
+                            }
+                        }
+                        if n_sh2 >= 2 {
+                            let dirty_sh2 = [
+                                lines_in(h + 1, ca) & !self.killed_f2[0],
+                                lines_in(h + 2, ca) & !self.killed_f2[1],
+                                lines_in(h, ca) & !self.killed_f2[2],
+                            ];
+                            for p in 0..n_sh2 {
+                                let ia = sh2_idx[p];
+                                let a0 = odds[ia];
+                                let a1 = a0 << 1;
+                                let a2 = a0 << 2;
+                                let a3 = a0 << 3;
+                                let a4 = a0 << 4;
+                                for q in (p + 1)..n_sh2 {
+                                    let ib = sh2_idx[q];
+                                    let b0 = odds[ib];
+                                    let b1 = b0 << 1;
+                                    let b3 = b0 << 3;
+                                    let k13 = [
+                                        (lines_at(h + 1, a1) & lines_at(h + 1, b1))
+                                            | (lines_at(h + 1, a3) & lines_at(h + 1, b3)),
+                                        (lines_at(h + 2, a1) & lines_at(h + 2, b1))
+                                            | (lines_at(h + 2, a3) & lines_at(h + 2, b3)),
+                                        (lines_at(h, a1) & lines_at(h, b1))
+                                            | (lines_at(h, a3) & lines_at(h, b3)),
+                                    ];
+                                    if ((k13[0] & dirty_sh2[0]) | (k13[1] & dirty_sh2[1]) | (k13[2] & dirty_sh2[2])) == 0 {
+                                        continue;
+                                    }
+                                    let b2 = b0 << 2;
+                                    let b4 = b0 << 4;
+                                    let ca2 = ca | a2 | a4 | b2 | b4;
+                                    let vs = self.vert_skip_f2 | a1 | a2 | a3 | a4 | b1 | b2 | b3 | b4;
+                                    if lines_in(1, ca2 & !vs) != 0 {
+                                        continue;
+                                    }
+                                    let cd2 = cd & !(a2 | a4 | b2 | b4);
+                                    let cd2_four = four_fast(h, cd2);
+                                    let win_ok = !self.win_goal
+                                        || self.has_stop_f2
+                                        || has_stop_f1
+                                        || cd2_four
+                                        || (four_fast(h, cd2 | a1 | a3 | b1 | b3 | b4)
+                                            && four_fast(h, cd2 | a1 | a3 | b1 | b2 | b4)
+                                            && four_fast(h, cd2 | a1 | a3 | b0 | b2 | b4)
+                                            && four_fast(h, cd2 | b1 | b3 | a1 | a3 | a4)
+                                            && four_fast(h, cd2 | b1 | b3 | a1 | a2 | a4)
+                                            && four_fast(h, cd2 | b1 | b3 | a0 | a2 | a4));
+                                    if !win_ok {
+                                        continue;
+                                    }
+                                    let ae_s = if cd2_four {
+                                        aftereven_killed_lines(h, &self.solver.col_masks, def_cur, cd2)
+                                    } else {
+                                        [0; 3]
+                                    };
+                                    let mut kc = [
+                                        self.killed_f2[0] | k13[0] | (lines_at(h + 1, a4) & lines_at(h + 1, b4)) | ae_s[0],
+                                        self.killed_f2[1] | k13[1] | (lines_at(h + 2, a4) & lines_at(h + 2, b4)) | ae_s[1],
+                                        self.killed_f2[2] | k13[2] | (lines_at(h, a4) & lines_at(h, b4)) | ae_s[2],
+                                    ];
+                                    if n_odd == 4 {
+                                        let mut ro = [0u128; 2];
+                                        let mut rn = 0usize;
+                                        for j in 0..4 {
+                                            if j != ia && j != ib {
+                                                ro[rn] = odds[j];
+                                                rn += 1;
+                                            }
+                                        }
+                                        kc[0] |= lines_at(h + 1, ro[0]) & lines_at(h + 1, ro[1]);
+                                        kc[1] |= lines_at(h + 2, ro[0]) & lines_at(h + 2, ro[1]);
+                                        kc[2] |= lines_at(h, ro[0]) & lines_at(h, ro[1]);
+                                    }
+                                    let rem = [
+                                        lines_in(h + 1, ca2) & !kc[0],
+                                        lines_in(h + 2, ca2) & !kc[1],
+                                        lines_in(h, ca2) & !kc[2],
+                                    ];
+                                    if (rem[0] | rem[1] | rem[2]) == 0 {
+                                        return true;
                                     }
                                 }
                             }
