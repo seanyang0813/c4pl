@@ -2144,15 +2144,37 @@ impl DfpnBigSolver {
                     f2_odds[n_f2_odd] = b0;
                     n_f2_odd += 1;
                     let ec2 = ec ^ b0;
-                    let (qc, pc) = if ec2 == 0 {
-                        (0, 0)
-                    } else if ((b0 << 1) & self.odd_rows_mask) != 0 {
-                        (ec2 & self.odd_rows_mask, ec2 & self.even_rows_mask)
-                    } else {
-                        (ec2 & self.even_rows_mask, ec2 & self.odd_rows_mask)
-                    };
-                    att_f2 |= b0 | qc;
-                    def_f2_end |= pc;
+                    let mut post_stop = false;
+                    if ec2 != 0 && (def_w_now & ec2) != 0 {
+                        let mut q_sq = b0 << 1;
+                        let mut p_sq = b0 << 2;
+                        let mut qa = 0u128;
+                        let mut pa = 0u128;
+                        while (p_sq & cm) != 0 {
+                            qa |= q_sq;
+                            pa |= p_sq;
+                            if (p_sq & def_w_now) != 0 {
+                                att_f2 |= b0 | qa;
+                                def_f2_end |= pa;
+                                has_stop_f2 = true;
+                                post_stop = true;
+                                break;
+                            }
+                            q_sq <<= 2;
+                            p_sq <<= 2;
+                        }
+                    }
+                    if !post_stop {
+                        let (qc, pc) = if ec2 == 0 {
+                            (0, 0)
+                        } else if ((b0 << 1) & self.odd_rows_mask) != 0 {
+                            (ec2 & self.odd_rows_mask, ec2 & self.even_rows_mask)
+                        } else {
+                            (ec2 & self.even_rows_mask, ec2 & self.odd_rows_mask)
+                        };
+                        att_f2 |= b0 | qc;
+                        def_f2_end |= pc;
+                    }
                 }
             }
             if (n_f2_odd & 1) != 0 || lines_in(1, att_f2) != 0 {
@@ -2252,15 +2274,37 @@ impl DfpnBigSolver {
                             odds[n_odd] = b0;
                             n_odd += 1;
                             let ec2 = ec ^ b0;
-                            let (qc, pc) = if ec2 == 0 {
-                                (0, 0)
-                            } else if ((b0 << 1) & self.solver.odd_rows_mask) != 0 {
-                                (ec2 & self.solver.odd_rows_mask, ec2 & self.solver.even_rows_mask)
-                            } else {
-                                (ec2 & self.solver.even_rows_mask, ec2 & self.solver.odd_rows_mask)
-                            };
-                            ca |= b0 | qc;
-                            cd |= pc;
+                            let mut post_stop = false;
+                            if ec2 != 0 && (dw_now & ec2) != 0 {
+                                let mut q_sq = b0 << 1;
+                                let mut p_sq = b0 << 2;
+                                let mut qa = 0u128;
+                                let mut pa = 0u128;
+                                while (p_sq & cm) != 0 {
+                                    qa |= q_sq;
+                                    pa |= p_sq;
+                                    if (p_sq & dw_now) != 0 {
+                                        ca |= b0 | qa;
+                                        cd |= pa;
+                                        has_stop_f1 = true;
+                                        post_stop = true;
+                                        break;
+                                    }
+                                    q_sq <<= 2;
+                                    p_sq <<= 2;
+                                }
+                            }
+                            if !post_stop {
+                                let (qc, pc) = if ec2 == 0 {
+                                    (0, 0)
+                                } else if ((b0 << 1) & self.solver.odd_rows_mask) != 0 {
+                                    (ec2 & self.solver.odd_rows_mask, ec2 & self.solver.even_rows_mask)
+                                } else {
+                                    (ec2 & self.solver.even_rows_mask, ec2 & self.solver.odd_rows_mask)
+                                };
+                                ca |= b0 | qc;
+                                cd |= pc;
+                            }
                         }
                     }
 
