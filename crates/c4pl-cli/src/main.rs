@@ -3,6 +3,7 @@ mod band_opt;
 mod dfpn;
 mod difftest;
 mod fast_ab;
+mod nn_explore;
 mod victor;
 
 use c4pl_core::bits::*;
@@ -235,6 +236,35 @@ fn main() {
             let samples = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(500);
             let budget = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(500_000);
             fast_ab::run_ab_gap_mine(w, h, samples, budget);
+        }
+        "nn-train" => {
+            let iters = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
+            let games = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(36);
+            let sims = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(64);
+            let threads = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let out = args.get(6).map(|s| s.as_str()).unwrap_or("models/generic_c4_net.bin");
+            nn_explore::run_nn_train(iters, games, sims, threads, out);
+        }
+        "nn-patterns" => {
+            let weights = args.get(2).map(|s| s.as_str()).unwrap_or("models/generic_c4_net.bin");
+            let sims = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200);
+            let mut targets: Vec<(usize, usize)> = Vec::new();
+            for tok in args.iter().skip(4) {
+                if let Some((ws, hs)) = tok.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (ws.parse::<usize>(), hs.parse::<usize>()) {
+                        targets.push((w, h));
+                    }
+                }
+            }
+            if targets.is_empty() {
+                targets = vec![
+                    (6, 9), (6, 10), (6, 11), (6, 12),
+                    (7, 9), (7, 10),
+                    (8, 8), (9, 7), (9, 9),
+                    (12, 5), (12, 12),
+                ];
+            }
+            nn_explore::run_nn_patterns(weights, sims, &targets);
         }
         other => {
             eprintln!("Unknown command: {}", other);
