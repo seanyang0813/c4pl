@@ -8744,6 +8744,9 @@ fn band_frame_duel_impl(
         if win {
             let cm = cols_bitmask(w, h_lo, 1u16 << c);
             sc += (entry_key.mine_lo & cm).count_ones() * 12;
+            if (win_sq_pnow_lo & cm) != 0 {
+                sc += 80;
+            }
         }
         let dist = (2 * c as i32 - center2 as i32).unsigned_abs();
         sc += (2 * w).saturating_sub(dist);
@@ -14127,8 +14130,9 @@ fn m1_aftereven_killed(w: u32, h: u32, att_now: u128, att_full: u128) -> [u128; 
         return [0; 3];
     }
     let mut killed = [0u128; 3];
+    let stride = h + 1;
     let col_all_mask = (1u128 << h) - 1;
-    let shifts = [1u32, h + 1, h + 2, h];
+    let shifts = [1u32, stride, stride + 1, h];
     for &sh in &shifts {
         let mut starts = lines_in(sh, att_full);
         while starts != 0 {
@@ -14136,47 +14140,41 @@ fn m1_aftereven_killed(w: u32, h: u32, att_now: u128, att_full: u128) -> [u128; 
             starts &= starts - 1;
             let b0 = 1u128 << idx;
             let line = b0 | (b0 << sh) | (b0 << (2 * sh)) | (b0 << (3 * sh));
-            // Must use at least one future ClaimEven square (if all 4 are in att_now, att already won).
-            if (line & !att_now) == 0 {
+            let mut fut = line & !att_now;
+            if fut == 0 {
                 continue;
             }
-            // All cells strictly above the line's square in each of its columns are dead ONLY if the
-            // line contains a SINGLE future column or every cell above the line's highest required square
-            // in ALL columns? Careful: in Connect Four Aftereven, if a 4-in-a-row L lies in columns C(L)
-            // at heights r_c, Attacker completes L as soon as ALL columns c in C(L) reach height r_c + 1!
-            // Therefore, ANY Defender line that contains a square strictly above r_c in EVERY column? No:
-            // ANY square strictly above r_c in ANY column c of L requires c to ALREADY be filled past r_c,
-            // wait: Defender could play above r_c in ONE column of L while ANOTHER column of L is still below r_c!
-            // So Aftereven ONLY kills a Defender line D when D contains squares strictly above r_c in ALL
-            // future columns of L — OR when L has ONLY ONE future column (single-column stop)!!
-            let fut = line & !att_now;
-            // Count distinct columns in `fut`: if `fut` lies inside a SINGLE column `c`, then EVERY cell
-            // strictly above the highest bit of `fut` in column `c` is unconditionally unreachable!
-            let hi_idx = 127 - fut.leading_zeros();
-            let c = hi_idx / (h + 1);
-            if c >= w {
-                continue;
+            // Exact multi-column Allis Aftereven: for every column `c` touched by `fut`,
+            // find its highest future row `hi_r`. Any Defender line containing at least one
+            // cell strictly above `hi_r` in EVERY such column `c` cannot complete before
+            // Attacker completes `line`!
+            let mut kl = [!0u128; 3];
+            while fut != 0 {
+                let sq_i = 127 - fut.leading_zeros();
+                let c = sq_i / stride;
+                if c >= w {
+                    kl = [0; 3];
+                    break;
+                }
+                let cm = col_all_mask << (c * stride);
+                fut &= !cm; // clears all bits of `fut` in column `c` (sq_i was the highest!)
+                let hi_r = sq_i % stride;
+                if hi_r + 1 >= h {
+                    kl = [0; 3];
+                    break;
+                }
+                let low_mask = (1u128 << (sq_i + 1)) - 1;
+                let above = cm & !low_mask;
+                kl[0] &= lines_at(stride, above);
+                kl[1] &= lines_at(stride + 1, above);
+                kl[2] &= lines_at(h, above);
+                if (kl[0] | kl[1] | kl[2]) == 0 {
+                    break;
+                }
             }
-            let cm = col_all_mask << (c * (h + 1));
-            if (fut & !cm) != 0 {
-                continue; // spans >= 2 future columns — skip for 100% single-col soundness!
-            }
-            let hi_r = hi_idx % (h + 1);
-            if hi_r + 1 >= h {
-                continue;
-            }
-            let mut above = 0u128;
-            for rr in (hi_r + 1)..h {
-                above |= 1u128 << bit(h, c, rr);
-            }
-            let mut m = above;
-            while m != 0 {
-                let b = m & m.wrapping_neg();
-                m &= m - 1;
-                killed[0] |= lines_at(h + 1, b);
-                killed[1] |= lines_at(h + 2, b);
-                killed[2] |= lines_at(h, b);
-            }
+            killed[0] |= kl[0];
+            killed[1] |= kl[1];
+            killed[2] |= kl[2];
         }
     }
     killed
@@ -14185,10 +14183,10 @@ fn m1_aftereven_killed(w: u32, h: u32, att_now: u128, att_full: u128) -> [u128; 
 /// Exact `m = 1` (`h = k + 2 + t`) concrete static refutation oracle for `win = true` infinite `Band`
 /// searches (`∀ m ≥ 1, DefenderWins(w, k + 2m + t)`):
 /// At an AND-node `key` (`opp` to move) with `key.shifted == 0` and all columns in
-/// `Low(r) | MidEven | MidLoose | Top(tt)`, `key` has a unique concrete realization on `m = 1`.
-/// If Attacker (`opp`) has a legal move on `m = 1` that immediately wins OR yields a proven
-/// `ClaimEven + BaseInverse + Aftereven` draw (`¬DefenderWins`) on `m = 1`, then `∀ m ≥ 1, DefenderWins`
-/// is provably FALSE at `key`, so we can refute `key` immediately in ~200ns!
+/// `Low(r) | MidEven | MidLoose | MidUsed | Top(tt)`, `key` has a unique concrete realization on `m = 1`.
+/// If Attacker (`opp`) has a legal move on `m = 1` that immediately wins, creates a 2-ply fork or
+/// stacked vertical double threat, OR yields a proven `ClaimEven + BaseInverse + Aftereven` draw
+/// (`¬DefenderWins`) on `m = 1`, then `∀ m ≥ 1, DefenderWins` is provably FALSE at `key`!
 fn band_m1_static_refute(w: u32, h_lo: u32, k: u32, t: u32, key: &BandKey2) -> bool {
     if key.shifted != 0 {
         return false;
@@ -14227,6 +14225,21 @@ fn band_m1_static_refute(w: u32, h_lo: u32, k: u32, t: u32, key: &BandKey2) -> b
                     }
                 }
                 heights[ci] = k;
+            }
+            ColBand2::MidUsed => {
+                // When `key.shifted == 0`, `MidUsed` only arises from `MidLoose` after `(opp k, mine k+1)`.
+                // On `m = 1` (`2m = 2`), `Mid` is now full at height `k + 2` (same concrete state as `Top(0)`).
+                for rr in 0..k {
+                    let bl = bit(h_lo, c, rr);
+                    if ((key.mine_lo >> bl) & 1) != 0 {
+                        def_m |= 1u128 << bit(h, c, rr);
+                    } else if ((key.opp_lo >> bl) & 1) != 0 {
+                        att_m |= 1u128 << bit(h, c, rr);
+                    }
+                }
+                att_m |= 1u128 << bit(h, c, k);
+                def_m |= 1u128 << bit(h, c, k + 1);
+                heights[ci] = k + 2;
             }
             ColBand2::Top(tt) => {
                 let ttu = tt as u32;
@@ -14268,6 +14281,13 @@ fn band_m1_static_refute(w: u32, h_lo: u32, k: u32, t: u32, key: &BandKey2) -> b
         return true;
     }
 
+    let col_all = (1u128 << h) - 1;
+    let mut full_m1 = 0u128;
+    for c in 0..w {
+        full_m1 |= col_all << (c * (h + 1));
+    }
+    let def_w = winning_squares(h, def_m);
+
     // Try every legal Attacker (`opp`) move on `m = 1`:
     for mc in 0..w {
         let mci = mc as usize;
@@ -14280,9 +14300,12 @@ fn band_m1_static_refute(w: u32, h_lo: u32, k: u32, t: u32, key: &BandKey2) -> b
             return true;
         }
 
-        // Exact 2-ply Attacker fork check (works for BOTH even and odd `n_odd`):
-        // If Defender has NO immediate 1-ply win right now and Attacker has >= 2 distinct
-        // immediately playable winning squares, Attacker forces a win on the very next turn on `m = 1`!
+        // Exact 2-ply Attacker fork & stacked vertical double-threat check (works for BOTH parities!):
+        // If Defender has NO immediate 1-ply win right now and Attacker has:
+        //   (a) >= 2 distinct immediately playable winning squares (fork), OR
+        //   (b) exactly 1 immediately playable winning square `w1` (forcing Defender to block `w1`)
+        //       AND `w1 << 1` (directly above `w1`) is also a winning square for Attacker (stacked threat),
+        // then Attacker forces a win on `m = 1`!
         let mut play1 = 0u128;
         for c in 0..w {
             let r0 = heights[c as usize] + u32::from(c == mc);
@@ -14290,10 +14313,19 @@ fn band_m1_static_refute(w: u32, h_lo: u32, k: u32, t: u32, key: &BandKey2) -> b
                 play1 |= 1u128 << bit(h, c, r0);
             }
         }
-        if (winning_squares(h, def_m) & play1) == 0
-            && (winning_squares(h, att1) & play1).count_ones() >= 2
-        {
-            return true;
+        if (def_w & play1) == 0 {
+            let att_w = winning_squares(h, att1);
+            let att_th = att_w & play1;
+            let cnt = att_th.count_ones();
+            if cnt >= 2 {
+                return true;
+            }
+            if cnt == 1 {
+                let above = att_th << 1;
+                if (above & full_m1) != 0 && (att_w & above) != 0 {
+                    return true;
+                }
+            }
         }
 
         // Now Defender (`def_m`) is to move. When total remaining empty cells is EVEN (`n_odd` even),
@@ -14331,10 +14363,7 @@ fn band_m1_static_refute(w: u32, h_lo: u32, k: u32, t: u32, key: &BandKey2) -> b
             }
         }
 
-        if (n_odd & 1) == 0 {
-            if lines_in(1, def_full) != 0 {
-                continue;
-            }
+        if (n_odd & 1) == 0 && lines_in(1, def_full) == 0 {
             let ae = m1_aftereven_killed(w, h, att1, att_full);
             let rem = [
                 lines_in(h + 1, def_full) & !ae[0],
@@ -16881,6 +16910,9 @@ fn run_band_first_attack_impl(
                     let only_col: Option<usize> = std::env::var("C4PL_BAND_ONLY_COL")
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok());
+                    let only_ply2: Option<u32> = std::env::var("C4PL_BAND_PLY2")
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok());
                     for pass in 0..n_resp {
                         let c_idx = resp_order_ref[(tid + pass) % n_resp];
                         if let Some(oc) = only_col {
@@ -16892,6 +16924,51 @@ fn run_band_first_attack_impl(
                             continue;
                         }
                         let st0 = make_resp_or(c_idx as u32);
+                        if let Some(p2c) = only_ply2 {
+                            if p2c < w {
+                                if let ColBand2::Low(r) = st0.cols[p2c as usize] {
+                                    if (r as u32) < k {
+                                        let mut cols2 = st0.cols;
+                                        cols2[p2c as usize] = if (r as u32) + 1 < k {
+                                            ColBand2::Low(r + 1)
+                                        } else {
+                                            ColBand2::MidEven
+                                        };
+                                        let k2 = BandKey2 {
+                                            mine_lo: st0.mine_lo | (1u128 << bit(h_lo, p2c, r as u32)),
+                                            opp_lo: st0.opp_lo,
+                                            mine_top: st0.mine_top,
+                                            opp_top: st0.opp_top,
+                                            shifted: st0.shifted,
+                                            loose: st0.loose,
+                                            cols: cols2,
+                                        };
+                                        worker.mid_and(&k2, INF, INF);
+                                        let (dn2, pn2) = worker.lookup_and(&k2);
+                                        if pn2 == 0 {
+                                            let mut g = res_ref[c_idx].lock().unwrap();
+                                            *g = (0, INF);
+                                            if !done_ref[c_idx].swap(true, Ordering::Relaxed) {
+                                                println!(
+                                                    "  [t={:6.2}s | tid={}] opp reply col {} via ply2 col {}: PROVED!! (pn=0, dn=INF, total_nodes={}, shared_and={}, RSS={:.0}MB)",
+                                                    t0.elapsed().as_secs_f64(), tid, c_idx, p2c,
+                                                    nodes_ref.load(Ordering::Relaxed), tt_ref.total_len(), read_rss_mb()
+                                                );
+                                            }
+                                        } else if dn2 == 0 {
+                                            if !done_ref[c_idx].swap(true, Ordering::Relaxed) {
+                                                println!(
+                                                    "  [t={:6.2}s | tid={}] opp reply col {} via ply2 col {}: PLY2 DISPROVED! (total_nodes={}, shared_and={}, RSS={:.0}MB)",
+                                                    t0.elapsed().as_secs_f64(), tid, c_idx, p2c,
+                                                    nodes_ref.load(Ordering::Relaxed), tt_ref.total_len(), read_rss_mb()
+                                                );
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         worker.mid_or(&st0, INF, INF);
                         let (pn, dn) = worker.eval_or_from_tt(&st0);
                         {
@@ -16955,6 +17032,58 @@ fn run_band_first_attack_impl(
         println!("  opp reply col {}: {:9} | pn={:<8} dn={:<8}", c_idx, st, pn, dn);
         sum_pn = (sum_pn + pn as u64).min(INF as u64);
         min_dn = min_dn.min(dn);
+    }
+    if let Some(oc) = std::env::var("C4PL_BAND_ONLY_COL").ok().and_then(|s| s.parse::<u32>().ok()) {
+        if oc < n_resp as u32 {
+            let probe = SharedBandWorker {
+                w, k, h_lo, t, win,
+                allow_even_free: true,
+                allow_loose_fr,
+                allow_tqa_low,
+                use_cross,
+                use_aftereven,
+                use_aftereven_ext,
+                use_claim_odd,
+                use_claim_odd_win,
+                use_shift_bi,
+                use_top_inverse,
+                frame_cfg,
+                tid: 0,
+                center_order,
+                tt_and: &tt_and,
+                tt_or: FxHashMap::default(),
+                total_nodes: &total_nodes,
+                abort: None,
+                max_total_nodes,
+                local_nodes: 0,
+            };
+            let st0 = make_resp_or(oc);
+            let mut s = format!("  [ply2 children of r{}]", oc);
+            for p2c in 0..w {
+                if let ColBand2::Low(r) = st0.cols[p2c as usize] {
+                    if (r as u32) < k {
+                        let mut cols2 = st0.cols;
+                        cols2[p2c as usize] = if (r as u32) + 1 < k {
+                            ColBand2::Low(r + 1)
+                        } else {
+                            ColBand2::MidEven
+                        };
+                        let k2 = BandKey2 {
+                            mine_lo: st0.mine_lo | (1u128 << bit(h_lo, p2c, r as u32)),
+                            opp_lo: st0.opp_lo,
+                            mine_top: st0.mine_top,
+                            opp_top: st0.opp_top,
+                            shifted: st0.shifted,
+                            loose: st0.loose,
+                            cols: cols2,
+                        };
+                        let (dn2, pn2) = probe.lookup_and(&k2);
+                        s.push_str(&format!(" m{}:{}/{}", p2c, pn2, dn2));
+                    }
+                }
+            }
+            println!("{}", s);
+        }
     }
     let overall = if sum_pn == 0 { "ALL PROVED!!" } else if min_dn == 0 { "DISPROVED" } else { "BUDGET" };
     println!("OVERALL {}x({}+2m+{}) open={}: {} (root pn={}, dn={})", w, k, t, open_col, overall, sum_pn, min_dn);
@@ -27697,10 +27826,10 @@ mod tests {
 
             for c in 0..w {
                 let ci = c as usize;
-                let pick = next() % 5;
+                let pick = next() % 6;
                 match pick {
                     0 | 1 => {
-                        let r = (k - 2) + (next() % 2) as u32;
+                        let r = (k - 3).max(0) + (next() % 3) as u32;
                         cols[ci] = ColBand2::Low(r as u8);
                         heights[ci] = r as u8;
                         for rr in 0..r {
@@ -27743,6 +27872,24 @@ mod tests {
                         }
                         opp_lo |= 1u128 << bit(h_lo, c, k - 1);
                         att_m |= 1u128 << bit(h, c, k - 1);
+                    }
+                    4 => {
+                        cols[ci] = ColBand2::MidUsed;
+                        loose |= 1u16 << c;
+                        heights[ci] = (k + 2) as u8;
+                        for rr in 0..(k - 1) {
+                            if (next() & 1) == 0 {
+                                mine_lo |= 1u128 << bit(h_lo, c, rr);
+                                def_m |= 1u128 << bit(h, c, rr);
+                            } else {
+                                opp_lo |= 1u128 << bit(h_lo, c, rr);
+                                att_m |= 1u128 << bit(h, c, rr);
+                            }
+                        }
+                        opp_lo |= 1u128 << bit(h_lo, c, k - 1);
+                        att_m |= 1u128 << bit(h, c, k - 1);
+                        att_m |= 1u128 << bit(h, c, k);
+                        def_m |= 1u128 << bit(h, c, k + 1);
                     }
                     _ => {
                         let tt = if t == 0 { 0u32 } else { (next() % (t as u64 + 1)) as u32 };
