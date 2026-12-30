@@ -6215,6 +6215,136 @@ fn build_f2_static_pass(
                 }
             }
         }
+        // Failure-path-only `BandDoubleHighInverse` (`shift = 2` pair on `r + 5 <= K` odd cols in `F₂`):
+        // `Vertical(r,r+1) + Vertical(r+2,r+3) + BaseInverse(r+4)` kills `{a1,b1}`, `{a3,b3}`, AND `{a4,b4}`!
+        // Encoded as `shift_f2 & cross_f2` on odd `Low` columns (disjoint from even `EvenHighInverse`).
+        let mut sh2_idx = [0usize; 6];
+        let mut n_sh2 = 0usize;
+        for i in 0..n_odd {
+            let c = odds[i].col as u32;
+            if ((stopped_f2 >> c) & 1) == 0 {
+                if let ColBand2::Low(r) = key.cols[c as usize] {
+                    if (r as u32) + 5 <= k && n_sh2 < sh2_idx.len() {
+                        sh2_idx[n_sh2] = i;
+                        n_sh2 += 1;
+                    }
+                }
+            }
+        }
+        if n_sh2 >= 2 {
+            for p in 0..n_sh2 {
+                let ia = sh2_idx[p];
+                let c1 = odds[ia].col as u32;
+                let r1 = match key.cols[c1 as usize] {
+                    ColBand2::Low(r) => r as u32,
+                    _ => unreachable!(),
+                };
+                let a0 = 1u128 << bit(h_lo, c1, r1);
+                let a1 = a0 << 1;
+                let a2 = a0 << 2;
+                let a3 = a0 << 3;
+                let a4 = a0 << 4;
+                for q in (p + 1)..n_sh2 {
+                    let ib = sh2_idx[q];
+                    let c2 = odds[ib].col as u32;
+                    let r2 = match key.cols[c2 as usize] {
+                        ColBand2::Low(r) => r as u32,
+                        _ => unreachable!(),
+                    };
+                    let b0 = 1u128 << bit(h_lo, c2, r2);
+                    let b1 = b0 << 1;
+                    let b3 = b0 << 3;
+                    let b4 = b0 << 4;
+                    let k134 = [
+                        (lines_at(h_lo + 1, a1) & lines_at(h_lo + 1, b1))
+                            | (lines_at(h_lo + 1, a3) & lines_at(h_lo + 1, b3))
+                            | (lines_at(h_lo + 1, a4) & lines_at(h_lo + 1, b4)),
+                        (lines_at(h_lo + 2, a1) & lines_at(h_lo + 2, b1))
+                            | (lines_at(h_lo + 2, a3) & lines_at(h_lo + 2, b3))
+                            | (lines_at(h_lo + 2, a4) & lines_at(h_lo + 2, b4)),
+                        (lines_at(h_lo, a1) & lines_at(h_lo, b1))
+                            | (lines_at(h_lo, a3) & lines_at(h_lo, b3))
+                            | (lines_at(h_lo, a4) & lines_at(h_lo, b4)),
+                    ];
+                    if let Some(bl) = base_lo_f2 {
+                        let d0 = bl[0] & !ae_lo_f2[0];
+                        let d1 = bl[1] & !ae_lo_f2[1];
+                        let d2 = bl[2] & !ae_lo_f2[2];
+                        if ((k134[0] & d0) | (k134[1] & d1) | (k134[2] & d2)) == 0 {
+                            continue;
+                        }
+                    }
+                    let b2 = b0 << 2;
+                    let o_lo = opp_lo_f2 | a2 | a4 | b2 | b4;
+                    let m_lo = mine_lo_f2 & !(a2 | a4 | b2 | b4);
+                    let pe_lo = p_end_lo_f2 & !(a2 | a4 | b2 | b4);
+                    let mut lo_fl = loose_f2;
+                    let mut v_skip = a1 | a2 | a3 | a4 | b1 | b2 | b3 | b4;
+                    if r1 + 5 == k {
+                        lo_fl |= 1u16 << c1;
+                        v_skip |= 1u128 << bit(h_lo, c1, k);
+                    }
+                    if r2 + 5 == k {
+                        lo_fl |= 1u16 << c2;
+                        v_skip |= 1u128 << bit(h_lo, c2, k);
+                    }
+                    let Some(ll) = compute_lo_lines_stopped_v(w, h_lo, k, m_lo, o_lo, shifted_f2, lo_fl, stopped_f2, v_skip) else {
+                        continue;
+                    };
+                    let Some(tl) = compute_top_lines_stopped(w, h_lo, k, t, m_lo, o_lo, opp_top_f2, shifted_f2, lo_fl, stopped_f2) else {
+                        continue;
+                    };
+                    let ps_dhi = p_now_base.0 | m_lo;
+                    let (ae_l, ae_t) = if four(h_lo, ps_dhi) {
+                        band_aftereven_killed_lines(h_lo, k, h_top, p_now_base.0, ps_dhi)
+                    } else {
+                        ([0; 3], [0; 3])
+                    };
+                    let kc_lo = [k134[0] | ae_l[0], k134[1] | ae_l[1], k134[2] | ae_l[2]];
+                    let dll = [ll[0] & !kc_lo[0], ll[1] & !kc_lo[1], ll[2] & !kc_lo[2]];
+                    let dtl = [tl[0] & !ae_t[0], tl[1] & !ae_t[1], tl[2] & !ae_t[2]];
+                    let mut rem_odds = [OddBandCol { col: 0, lo_bit: 255, top_bit: 255 }; MAX_BAND_W];
+                    let mut rn = 0usize;
+                    for j in 0..n_odd {
+                        if j != ia && j != ib {
+                            rem_odds[rn] = odds[j];
+                            rn += 1;
+                        }
+                    }
+                    if let Some((mut mate_f2, kl_f2, kt_f2)) =
+                        pair_odds_cover_killed(h_lo, h_top, &rem_odds[..rn], dll, dtl)
+                    {
+                        mate_f2[c1 as usize] = c2 as u8;
+                        mate_f2[c2 as usize] = c1 as u8;
+                        let dhi_mask = (1u16 << c1) | (1u16 << c2);
+                        let killed_lo_f2 = [kl_f2[0] | kc_lo[0], kl_f2[1] | kc_lo[1], kl_f2[2] | kc_lo[2]];
+                        let killed_top_f2 = [kt_f2[0] | ae_t[0], kt_f2[1] | ae_t[1], kt_f2[2] | ae_t[2]];
+                        return Some(F2Static {
+                            f1_mask,
+                            f1_lo_mask,
+                            f1_top_mask,
+                            mine_lo_f2: m_lo,
+                            opp_lo_f2: o_lo,
+                            opp_top_f2,
+                            shifted_f2,
+                            loose_f2: lo_fl,
+                            stopped_f2,
+                            shift_f2: dhi_mask,
+                            cross_f2: dhi_mask,
+                            vert_skip_f2: v_skip,
+                            mate_f2,
+                            killed_lo_f2,
+                            killed_top_f2,
+                            p_end_lo_f2: pe_lo,
+                            p_end_top_f2,
+                            p_end_even_f2,
+                            p_end_odd_f2,
+                            has_stop_f2,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // Failure-path-only `EvenPairInverse` (`Cross2x2`) on two even-remaining `Low` columns in `F₂`!
@@ -7110,6 +7240,149 @@ impl<'a> BandDuelSolver<'a> {
                                     mate_f1[sh_odds[q1].col as usize] = sh_odds[q0].col;
                                     return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1, cross_f1: 0 });
                                 }
+                            }
+                        }
+                    }
+                }
+                // Failure-path-only `BandDoubleHighInverse` (`shift = 2` pair on `r + 5 <= K` odd cols in `StaticF1`)!
+                let mut sh2_idx = [0usize; 4];
+                let mut n_sh2 = 0usize;
+                for i in 0..n_odd {
+                    let c = odds[i].col as u32;
+                    if ((stopped_f1 >> c) & 1) == 0 {
+                        if let ColBand2::Low(r) = key.cols[c as usize] {
+                            if (r as u32) + 5 <= self.k && n_sh2 < 4 {
+                                sh2_idx[n_sh2] = i;
+                                n_sh2 += 1;
+                            }
+                        }
+                    }
+                }
+                if n_sh2 >= 2 {
+                    let base_ll_opt = compute_lo_lines_stopped_v(
+                        self.w,
+                        self.h_lo,
+                        self.k,
+                        mine_lo_all,
+                        opp_lo_all,
+                        shifted_all,
+                        loose_all,
+                        stopped_all,
+                        self.f2.vert_skip_f2,
+                    );
+                    for p in 0..n_sh2 {
+                        let ia = sh2_idx[p];
+                        let c1 = odds[ia].col as u32;
+                        let r1 = match key.cols[c1 as usize] {
+                            ColBand2::Low(r) => r as u32,
+                            _ => unreachable!(),
+                        };
+                        let a0 = 1u128 << bit(self.h_lo, c1, r1);
+                        let a1 = a0 << 1;
+                        let a2 = a0 << 2;
+                        let a3 = a0 << 3;
+                        let a4 = a0 << 4;
+                        for q in (p + 1)..n_sh2 {
+                            let ib = sh2_idx[q];
+                            let c2 = odds[ib].col as u32;
+                            let r2 = match key.cols[c2 as usize] {
+                                ColBand2::Low(r) => r as u32,
+                                _ => unreachable!(),
+                            };
+                            let b0 = 1u128 << bit(self.h_lo, c2, r2);
+                            let b1 = b0 << 1;
+                            let b3 = b0 << 3;
+                            let b4 = b0 << 4;
+                            let k134 = [
+                                (lines_at(self.h_lo + 1, a1) & lines_at(self.h_lo + 1, b1))
+                                    | (lines_at(self.h_lo + 1, a3) & lines_at(self.h_lo + 1, b3))
+                                    | (lines_at(self.h_lo + 1, a4) & lines_at(self.h_lo + 1, b4)),
+                                (lines_at(self.h_lo + 2, a1) & lines_at(self.h_lo + 2, b1))
+                                    | (lines_at(self.h_lo + 2, a3) & lines_at(self.h_lo + 2, b3))
+                                    | (lines_at(self.h_lo + 2, a4) & lines_at(self.h_lo + 2, b4)),
+                                (lines_at(self.h_lo, a1) & lines_at(self.h_lo, b1))
+                                    | (lines_at(self.h_lo, a3) & lines_at(self.h_lo, b3))
+                                    | (lines_at(self.h_lo, a4) & lines_at(self.h_lo, b4)),
+                            ];
+                            if let Some(bl) = base_ll_opt {
+                                let d0 = bl[0] & !self.f2.killed_lo_f2[0];
+                                let d1 = bl[1] & !self.f2.killed_lo_f2[1];
+                                let d2 = bl[2] & !self.f2.killed_lo_f2[2];
+                                if ((k134[0] & d0) | (k134[1] & d1) | (k134[2] & d2)) == 0 {
+                                    continue;
+                                }
+                            }
+                            let b2 = b0 << 2;
+                            let o_lo = opp_lo_all | a2 | a4 | b2 | b4;
+                            let m_lo = mine_lo_all & !(a2 | a4 | b2 | b4);
+                            let pe_lo = plo_end & !(a2 | a4 | b2 | b4);
+                            let mut lo_fl = loose_all;
+                            let mut v_skip = self.f2.vert_skip_f2 | a1 | a2 | a3 | a4 | b1 | b2 | b3 | b4;
+                            if r1 + 5 == self.k {
+                                lo_fl |= 1u16 << c1;
+                                v_skip |= 1u128 << bit(self.h_lo, c1, self.k);
+                            }
+                            if r2 + 5 == self.k {
+                                lo_fl |= 1u16 << c2;
+                                v_skip |= 1u128 << bit(self.h_lo, c2, self.k);
+                            }
+                            let win_ok = !self.win
+                                || self.f2.has_stop_f2
+                                || has_stop_f1
+                                || four(self.h_lo, pe_lo)
+                                || four(h_top, ptop_end)
+                                || hit(1, peven_end as u128)
+                                || hit(1, podd_end as u128)
+                                || (four(self.h_lo, pe_lo | a1 | a3 | b1 | b3 | b4)
+                                    && four(self.h_lo, pe_lo | a1 | a3 | b1 | b2 | b4)
+                                    && four(self.h_lo, pe_lo | a1 | a3 | b0 | b2 | b4)
+                                    && four(self.h_lo, pe_lo | b1 | b3 | a1 | a3 | a4)
+                                    && four(self.h_lo, pe_lo | b1 | b3 | a1 | a2 | a4)
+                                    && four(self.h_lo, pe_lo | b1 | b3 | a0 | a2 | a4));
+                            if !win_ok {
+                                continue;
+                            }
+                            let Some(ll) = compute_lo_lines_stopped_v(
+                                self.w, self.h_lo, self.k, m_lo, o_lo, shifted_all, lo_fl, stopped_all, v_skip,
+                            ) else {
+                                continue;
+                            };
+                            let Some(tl) = compute_top_lines_stopped(
+                                self.w, self.h_lo, self.k, self.t, m_lo, o_lo, opp_top_all, shifted_all, lo_fl, stopped_all,
+                            ) else {
+                                continue;
+                            };
+                            let (ae_l, ae_t) = if four(self.h_lo, m_lo) {
+                                band_aftereven_killed_lines(self.h_lo, self.k, h_top, p_now.0, m_lo)
+                            } else {
+                                ([0; 3], [0; 3])
+                            };
+                            let kc_lo = [
+                                self.f2.killed_lo_f2[0] | k134[0] | ae_l[0],
+                                self.f2.killed_lo_f2[1] | k134[1] | ae_l[1],
+                                self.f2.killed_lo_f2[2] | k134[2] | ae_l[2],
+                            ];
+                            let rem_lo = [ll[0] & !kc_lo[0], ll[1] & !kc_lo[1], ll[2] & !kc_lo[2]];
+                            let rem_top = [
+                                tl[0] & !(self.f2.killed_top_f2[0] | ae_t[0]),
+                                tl[1] & !(self.f2.killed_top_f2[1] | ae_t[1]),
+                                tl[2] & !(self.f2.killed_top_f2[2] | ae_t[2]),
+                            ];
+                            let mut rem_odds = [OddBandCol { col: 0, lo_bit: 255, top_bit: 255 }; 4];
+                            let mut rn = 0usize;
+                            for j in 0..n_odd {
+                                if j != ia && j != ib {
+                                    rem_odds[rn] = odds[j];
+                                    rn += 1;
+                                }
+                            }
+                            if let Some((mut mate_f1, _, _)) =
+                                pair_odds_cover_killed(self.h_lo, h_top, &rem_odds[..rn], rem_lo, rem_top)
+                            {
+                                mate_f1[c1 as usize] = c2 as u8;
+                                mate_f1[c2 as usize] = c1 as u8;
+                                let dhi_mask = (1u16 << c1) | (1u16 << c2);
+                                return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1: dhi_mask, cross_f1: dhi_mask });
                             }
                         }
                     }
@@ -13616,6 +13889,18 @@ impl SharedBandTT {
     }
 }
 
+#[inline]
+fn band_eps_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        std::env::var("C4PL_BAND_EPS_SHIFT")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|v| v.min(6))
+            .unwrap_or(3)
+    })
+}
+
 struct SharedBandWorker<'a> {
     w: u32,
     k: u32,
@@ -14582,7 +14867,12 @@ impl<'a> SharedBandWorker<'a> {
 
             let c_th_dn = (th_delta as u64 + best_dn as u64 - sum_dn).min(INF as u64) as u32;
             let base_pn = min2_pn.max(best_pn);
-            let step_pn = if (self.tid & 1) == 1 { (base_pn / 2).max(1) } else { (base_pn / 4).max(1) };
+            let es = band_eps_shift();
+            let step_pn = if es == 0 {
+                if (self.tid & 1) == 1 { (base_pn / 2).max(1) } else { (base_pn / 4).max(1) }
+            } else {
+                (base_pn >> es).max(1)
+            };
             let c_th_pn = th_phi.min(base_pn.saturating_add(step_pn)).max(best_pn.saturating_add(1)).min(th_phi);
 
             match &replies[best_i] {
@@ -14837,7 +15127,12 @@ impl<'a> SharedBandWorker<'a> {
 
             let c_th_pn = (th_delta as u64 + best_pn as u64 - sum_pn).min(INF as u64) as u32;
             let base_dn = min2_dn.max(best_dn);
-            let step_dn = if (self.tid & 1) == 1 { (base_dn / 2).max(1) } else { (base_dn / 4).max(1) };
+            let es = band_eps_shift();
+            let step_dn = if es == 0 {
+                if (self.tid & 1) == 1 { (base_dn / 2).max(1) } else { (base_dn / 4).max(1) }
+            } else {
+                (base_dn >> es).max(1)
+            };
             let c_th_dn = th_phi.min(base_dn.saturating_add(step_dn)).max(best_dn.saturating_add(1)).min(th_phi);
 
             match &branches[best_i] {
@@ -24725,7 +25020,14 @@ mod tests {
                     let is_eh = ((plan.f2_shift >> c) & 1) != 0 && ((plan.f2_cross >> c) & 1) != 0;
                     let (d, next_f2_pact) = if is_eh {
                         let r0 = f2_trig[ci] as u32;
-                        if hc == r0 {
+                        if ((k - r0) & 1) == 1 {
+                            if hc == r0 + 4 && ((f2_pair_act >> c) & 1) != 0 {
+                                let m = plan.f2_mate[ci] as u32;
+                                (m, f2_pair_act & !((1u16 << c) | (1u16 << m)))
+                            } else {
+                                (c, f2_pair_act)
+                            }
+                        } else if hc == r0 {
                             (plan.f2_mate[ci] as u32, f2_pair_act)
                         } else if hc == r0 + 3 && ((f2_pair_act >> c) & 1) != 0 {
                             let m = plan.f2_mate[ci] as u32;
@@ -24768,7 +25070,14 @@ mod tests {
                             let is_eh = ((shift_f1 >> c) & 1) != 0 && ((cross_f1 >> c) & 1) != 0;
                             if is_eh {
                                 let r0 = cur_f1_trig[ci] as u32;
-                                if hc == r0 {
+                                if ((k - r0) & 1) == 1 {
+                                    if hc == r0 + 4 && ((cur_f1_pair_act >> c) & 1) != 0 {
+                                        let m = mate_f1[ci] as u32;
+                                        (m, cur_f1_pair_act & !((1u16 << c) | (1u16 << m)))
+                                    } else {
+                                        (c, cur_f1_pair_act)
+                                    }
+                                } else if hc == r0 {
                                     (mate_f1[ci] as u32, cur_f1_pair_act)
                                 } else if hc == r0 + 3 && ((cur_f1_pair_act >> c) & 1) != 0 {
                                     let m = mate_f1[ci] as u32;
@@ -26359,5 +26668,248 @@ mod tests {
             f2_eh_tested, f1_eh_tested, seam_tested
         );
     }
+
+    /// Exhaustive concrete replay fuzzer for `BandDoubleHighInverse` (`shift=2` pair on `r + 5 <= K`
+    /// odd cols, encoded as `shift & cross`) inside BOTH `F₂` (`build_f2_static`) and `StaticF1`
+    /// (`BandDuelSolver::try_leaf`), including band-seam `r + 5 == K` and `win ∈ {false, true}`.
+    #[test]
+    fn band_frame_double_high_inverse_concrete_replay() {
+        let mut rng = 0xD0B1_E416_9A31_5C7Fu64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let w = 6u32;
+        let t = 0u32;
+        let mut f2_dhi_tested = 0usize;
+        let mut f1_dhi_tested = 0usize;
+        let mut seam_tested = 0usize;
+
+        for iter in 0..2_500_000 {
+            if f2_dhi_tested >= 15 && f1_dhi_tested >= 15 && seam_tested >= 15 {
+                break;
+            }
+            let k = if (iter & 1) == 0 { 5u32 } else { 7u32 };
+            let h_lo = k + 4;
+            let win = ((iter >> 1) & 1) == 1;
+
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            let mut col_lo_h = [0u32; MAX_BAND_W];
+            let pair_a = (next() % 4) as usize;
+            let pair_b = (pair_a + 1 + (next() % 3) as usize) % 4;
+            for c in 0..w {
+                let ci = c as usize;
+                let (col_st, lo_h) = if ci == pair_a || ci == pair_b {
+                    // Odd column with `r + 5 <= k`: seam `r = k - 5` (`r=0` for `k=5`, `r=2` for `k=7`) or interior `r = 0` (`k=7`).
+                    let r = if k == 7 && (next() % 4) == 0 { 0u32 } else { k - 5 };
+                    (ColBand2::Low(r as u8), r)
+                } else {
+                    (ColBand2::Top(0), k)
+                };
+                cols[ci] = col_st;
+                col_lo_h[ci] = lo_h;
+                for r in 0..lo_h {
+                    let b = 1u128 << bit(h_lo, c, r);
+                    if (next() & 1) == 0 {
+                        mine_lo |= b;
+                    } else {
+                        opp_lo |= b;
+                    }
+                }
+            }
+            if four(h_lo, mine_lo) || four(h_lo, opp_lo) {
+                continue;
+            }
+            let key = BandKey2 { mine_lo, opp_lo, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols };
+            if !quiet_lo2_exact(w, h_lo, k, mine_lo, opp_lo, 0, 0) {
+                continue;
+            }
+            let ps = p_sure_basic_raw(w, h_lo, k, t, &key);
+            if four(h_lo, ps.0) {
+                continue;
+            }
+            let win_sq_pnow_lo = winning_squares(h_lo, ps.0);
+            let mut plans_to_check: Vec<BandFramePlan> = Vec::new();
+
+            // Path A: Place cols 0..4 in `F₂` (`f1_mask = 0b110000`) to stress `F₂` `BandDoubleHighInverse`!
+            if f2_dhi_tested < 15 {
+                let f1_mask = 0b110000u16;
+                if let Some(f2) = build_f2_static(w, h_lo, k, t, win, &key, f1_mask, ps, win_sq_pnow_lo) {
+                    let dhi = f2.shift_f2 & f2.cross_f2;
+                    let is_odd_dhi = dhi != 0
+                        && (0..w).any(|c| ((dhi >> c) & 1) != 0 && matches!(cols[c as usize], ColBand2::Low(r) if ((k - r as u32) & 1) == 1));
+                    if is_odd_dhi {
+                        let mut f1_cols = [0u32; MAX_BAND_W];
+                        f1_cols[0] = 4;
+                        f1_cols[1] = 5;
+                        let mut memo = FxHashMap::with_capacity_and_hasher(32, Default::default());
+                        let mut solver = BandDuelSolver {
+                            w, h_lo, k, t, win, f2: &f2, f1_cols, n_f1: 2,
+                            max_nodes: 24, nodes_used: 0, aborted: false, record_plan: true,
+                            memo: &mut memo, out_nodes: Vec::with_capacity(32),
+                        };
+                        if let Some(root) = solver.solve_and(&key) {
+                            plans_to_check.push(BandFramePlan {
+                                f1_mask,
+                                f2_mate: f2.mate_f2,
+                                f2_shift: f2.shift_f2,
+                                f2_cross: f2.cross_f2,
+                                f2_stopped: f2.stopped_f2,
+                                nodes: solver.out_nodes,
+                                root,
+                                or_reply: None,
+                            });
+                        }
+                    }
+                }
+            }
+            // Path B: Place cols 0..4 in `F₁` (`f1_mask = 0b001111`) to stress `StaticF1` `BandDoubleHighInverse`!
+            if f1_dhi_tested < 15 {
+                let f1_mask = 0b001111u16;
+                if let Some(f2) = build_f2_static(w, h_lo, k, t, win, &key, f1_mask, ps, win_sq_pnow_lo) {
+                    let mut f1_cols = [0u32; MAX_BAND_W];
+                    f1_cols[0] = 0;
+                    f1_cols[1] = 1;
+                    f1_cols[2] = 2;
+                    f1_cols[3] = 3;
+                    let mut memo = FxHashMap::with_capacity_and_hasher(64, Default::default());
+                    let mut solver = BandDuelSolver {
+                        w, h_lo, k, t, win, f2: &f2, f1_cols, n_f1: 4,
+                        max_nodes: 24, nodes_used: 0, aborted: false, record_plan: true,
+                        memo: &mut memo, out_nodes: Vec::with_capacity(32),
+                    };
+                    if let Some(root) = solver.solve_and(&key) {
+                        let has_f1_odd_dhi = solver.out_nodes.iter().any(|n| {
+                            if let Some(BandDuelLeaf::StaticF1 { shift_f1, cross_f1, .. }) = n.leaf {
+                                let dhi = shift_f1 & cross_f1;
+                                dhi != 0
+                                    && (0..w).any(|c| {
+                                        ((dhi >> c) & 1) != 0
+                                            && matches!(cols[c as usize], ColBand2::Low(r) if ((k - r as u32) & 1) == 1)
+                                    })
+                            } else {
+                                false
+                            }
+                        });
+                        if has_f1_odd_dhi {
+                            plans_to_check.push(BandFramePlan {
+                                f1_mask,
+                                f2_mate: f2.mate_f2,
+                                f2_shift: f2.shift_f2,
+                                f2_cross: f2.cross_f2,
+                                f2_stopped: f2.stopped_f2,
+                                nodes: solver.out_nodes,
+                                root,
+                                or_reply: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            for plan in plans_to_check {
+                let has_f2_dhi = (plan.f2_shift & plan.f2_cross) != 0;
+                let has_f1_dhi = plan.nodes.iter().any(|n| {
+                    matches!(n.leaf, Some(BandDuelLeaf::StaticF1 { shift_f1, cross_f1, .. }) if (shift_f1 & cross_f1) != 0)
+                });
+                let has_seam = (0..w).any(|c| {
+                    let dhi = (((plan.f2_shift & plan.f2_cross) >> c) & 1) != 0
+                        || plan.nodes.iter().any(|n| {
+                            matches!(n.leaf, Some(BandDuelLeaf::StaticF1 { shift_f1, cross_f1, .. }) if (((shift_f1 & cross_f1) >> c) & 1) != 0)
+                        });
+                    dhi && matches!(cols[c as usize], ColBand2::Low(r) if r as u32 + 5 == k)
+                });
+                let mut verified_any_m = false;
+                for m in 1u32..=2u32 {
+                    let h = k + 2 * m;
+                    let base = k + 2 * m;
+                    let mut cm = 0u128;
+                    let mut co = 0u128;
+                    let mut heights = [0u8; MAX_BAND_W];
+                    let mut f2_trig = [255u8; MAX_BAND_W];
+                    let mut f2_pair_act = 0u16;
+                    for c in 0..w {
+                        let ci = c as usize;
+                        let lo_h = col_lo_h[ci];
+                        for r in 0..lo_h {
+                            let b_lo = bit(h_lo, c, r);
+                            if ((mine_lo >> b_lo) & 1) != 0 {
+                                cm |= 1u128 << bit(h, c, r);
+                            } else if ((opp_lo >> b_lo) & 1) != 0 {
+                                co |= 1u128 << bit(h, c, r);
+                            }
+                        }
+                        let has_q_k1 = ((opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                        match cols[ci] {
+                            ColBand2::Low(r) => {
+                                heights[ci] = r;
+                                if ((plan.f1_mask >> c) & 1) == 0 && plan.f2_mate[ci] != 255 {
+                                    let is_eh = ((plan.f2_shift >> c) & 1) != 0 && ((plan.f2_cross >> c) & 1) != 0;
+                                    f2_trig[ci] = if ((plan.f2_shift >> c) & 1) != 0 && !is_eh { r + 2 } else { r };
+                                    if ((plan.f2_cross >> c) & 1) == 0 || is_eh {
+                                        f2_pair_act |= 1u16 << c;
+                                    }
+                                }
+                            }
+                            ColBand2::Top(_) => {
+                                fill_alt_top(h, base, c, k, has_q_k1, &mut cm, &mut co);
+                                heights[ci] = base as u8;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    if four(h, cm) || four(h, co) {
+                        continue;
+                    }
+                    let total_empty: u32 = (0..w as usize).map(|ci| h - heights[ci] as u32).sum();
+                    if total_empty > 18 {
+                        continue;
+                    }
+                    let mut seen = Default::default();
+                    let mut stats = ReplayStats::default();
+                    verify_band_frame_concrete(
+                        w, h, k, base, win, &plan, &f2_trig, cm, co, heights, cols,
+                        Some(plan.root), None, [255u8; MAX_BAND_W], 0, f2_pair_act, &mut seen, &mut stats,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "BandFrame DoubleHighInverse fuzzer FAILED (iter={}, m={}, win={}, f1={:#x}, f2_sh={:#x}, f2_cr={:#x}, f2_mate={:?}, key={:?}): {}",
+                            iter, m, win, plan.f1_mask, plan.f2_shift, plan.f2_cross, plan.f2_mate, key, e
+                        )
+                    });
+                    if win {
+                        assert!(stats.def_wins > 0, "BandFrame DoubleHighInverse win=true had 0 def_wins!");
+                    }
+                    verified_any_m = true;
+                }
+                if verified_any_m {
+                    if has_f2_dhi {
+                        f2_dhi_tested += 1;
+                    }
+                    if has_f1_dhi {
+                        f1_dhi_tested += 1;
+                    }
+                    if has_seam {
+                        seam_tested += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            f2_dhi_tested >= 10 && f1_dhi_tested >= 10 && seam_tested >= 10,
+            "BandFrame DoubleHighInverse fuzzer tested too few plans: f2_dhi={} f1_dhi={} seam={}",
+            f2_dhi_tested, f1_dhi_tested, seam_tested
+        );
+        eprintln!(
+            "BandFrame DoubleHighInverse fuzzer OK: f2_dhi={} f1_dhi={} seam={}",
+            f2_dhi_tested, f1_dhi_tested, seam_tested
+        );
+    }
 }
+
 
