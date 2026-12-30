@@ -2578,6 +2578,63 @@ impl DfpnBigSolver {
                             killed_f2_opt = Some([ko[0] | kc[0], ko[1] | kc[1], ko[2] | kc[2]]);
                             break 'ev_f2;
                         }
+                        if n_f2_even >= 4 {
+                            for ic in (ia + 1)..n_f2_even {
+                                if ic == ib {
+                                    continue;
+                                }
+                                let c0 = f2_evens[ic];
+                                let c1 = c0 << 1;
+                                for id in (ic + 1)..n_f2_even {
+                                    if id == ib {
+                                        continue;
+                                    }
+                                    let d0 = f2_evens[id];
+                                    let k20 = [
+                                        lines_at(h + 1, c0) & lines_at(h + 1, d0),
+                                        lines_at(h + 2, c0) & lines_at(h + 2, d0),
+                                        lines_at(h, c0) & lines_at(h, d0),
+                                    ];
+                                    if ((k20[0] & d_rem[0]) | (k20[1] & d_rem[1]) | (k20[2] & d_rem[2])) == 0 {
+                                        continue;
+                                    }
+                                    let d1 = d0 << 1;
+                                    let af2 = af | c1 | d1;
+                                    if lines_in(1, af2) != 0 {
+                                        continue;
+                                    }
+                                    let df2 = df & !(c1 | d1);
+                                    let cd_e2 = def_m | df2;
+                                    let ae_e2 = if four_fast(h, cd_e2) {
+                                        aftereven_killed_lines(h, &self.col_masks, def_m, cd_e2)
+                                    } else {
+                                        [0; 3]
+                                    };
+                                    let kc2 = [
+                                        k0[0] | (lines_at(h + 1, a1) & lines_at(h + 1, b1))
+                                            | k20[0] | (lines_at(h + 1, c1) & lines_at(h + 1, d1))
+                                            | ae_e2[0],
+                                        k0[1] | (lines_at(h + 2, a1) & lines_at(h + 2, b1))
+                                            | k20[1] | (lines_at(h + 2, c1) & lines_at(h + 2, d1))
+                                            | ae_e2[1],
+                                        k0[2] | (lines_at(h, a1) & lines_at(h, b1))
+                                            | k20[2] | (lines_at(h, c1) & lines_at(h, d1))
+                                            | ae_e2[2],
+                                    ];
+                                    let d_rem2 = [
+                                        lines_in(h + 1, af2) & !kc2[0],
+                                        lines_in(h + 2, af2) & !kc2[1],
+                                        lines_in(h, af2) & !kc2[2],
+                                    ];
+                                    if let Some(ko) = pair_finite_odds(&f2_odds[..n_f2_odd], d_rem2) {
+                                        att_f2 = af2;
+                                        def_f2_end = df2;
+                                        killed_f2_opt = Some([ko[0] | kc2[0], ko[1] | kc2[1], ko[2] | kc2[2]]);
+                                        break 'ev_f2;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -5548,35 +5605,77 @@ pub fn run_finite_frontier_clean(
     } else {
         threads
     };
-    let (win_goal, def_turn, fixed_open, goal_label): (bool, bool, Option<u32>, String) =
-        if let Some(rest) = mode.strip_prefix("first@") {
-            let c: u32 = rest.parse().unwrap_or_else(|_| {
+    let parse_pair = |rest: &str| -> (u32, Option<u32>) {
+        if let Some((a, b)) = rest.split_once(':') {
+            let c: u32 = a.parse().unwrap_or_else(|_| {
                 eprintln!("Invalid opening column in '{}'", mode);
                 std::process::exit(1);
             });
-            (true, false, Some(c), format!("FirstWins (open col {})", c))
-        } else if let Some(rest) = mode.strip_prefix("draw1@") {
-            let c: u32 = rest.parse().unwrap_or_else(|_| {
-                eprintln!("Invalid opening column in '{}'", mode);
+            let r: u32 = b.parse().unwrap_or_else(|_| {
+                eprintln!("Invalid reply column in '{}'", mode);
                 std::process::exit(1);
             });
-            (false, false, Some(c), format!("FirstDraws (not SecondWins, open col {})", c))
+            (c, Some(r))
         } else {
-            match mode {
-                "first" => (true, true, None, "FirstWins".to_string()),
-                "second" => (true, false, None, "SecondWins".to_string()),
-                "draw1" => (false, true, None, "FirstDraws (not SecondWins)".to_string()),
-                "draw2" => (false, false, None, "SecondDraws (not FirstWins)".to_string()),
-                other => {
-                    eprintln!("Unknown finite-frontier mode '{}'; use first|first@<c>|second|draw1|draw1@<c>|draw2", other);
-                    std::process::exit(1);
-                }
+            let c: u32 = rest.parse().unwrap_or_else(|_| {
+                eprintln!("Invalid opening column in '{}'", mode);
+                std::process::exit(1);
+            });
+            (c, None)
+        }
+    };
+    let (win_goal, def_turn, fixed_open, fixed_reply, second_open, goal_label): (
+        bool,
+        bool,
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+        String,
+    ) = if let Some(rest) = mode.strip_prefix("first@") {
+        let (c, r_opt) = parse_pair(rest);
+        if let Some(r) = r_opt {
+            (true, true, Some(c), Some(r), None, format!("FirstWins (open col {}, opp reply {})", c, r))
+        } else {
+            (true, false, Some(c), None, None, format!("FirstWins (open col {})", c))
+        }
+    } else if let Some(rest) = mode.strip_prefix("draw1@") {
+        let (c, r_opt) = parse_pair(rest);
+        if let Some(r) = r_opt {
+            (false, true, Some(c), Some(r), None, format!("FirstDraws (open col {}, opp reply {})", c, r))
+        } else {
+            (false, false, Some(c), None, None, format!("FirstDraws (not SecondWins, open col {})", c))
+        }
+    } else if let Some(rest) = mode.strip_prefix("second@") {
+        let (c, _) = parse_pair(rest);
+        (true, true, None, None, Some(c), format!("SecondWins (opp open col {})", c))
+    } else if let Some(rest) = mode.strip_prefix("draw2@") {
+        let (c, _) = parse_pair(rest);
+        (false, true, None, None, Some(c), format!("SecondDraws (opp open col {})", c))
+    } else {
+        match mode {
+            "first" => (true, true, None, None, None, "FirstWins".to_string()),
+            "second" => (true, false, None, None, None, "SecondWins".to_string()),
+            "draw1" => (false, true, None, None, None, "FirstDraws (not SecondWins)".to_string()),
+            "draw2" => (false, false, None, None, None, "SecondDraws (not FirstWins)".to_string()),
+            other => {
+                eprintln!("Unknown finite-frontier mode '{}'; use first|first@<c>[:<r>]|second|second@<c>|draw1|draw1@<c>[:<r>]|draw2|draw2@<c>", other);
+                std::process::exit(1);
             }
-        };
+        }
+    };
     let next0 = bottom(h, w);
     let (root_def, root_att, root_nx) = if let Some(c0) = fixed_open {
         let b0 = landing(h, next0, c0);
-        (b0, 0u128, after(next0, b0))
+        let nx1 = after(next0, b0);
+        if let Some(r0) = fixed_reply {
+            let b1 = landing(h, nx1, r0);
+            (b0, b1, after(nx1, b1))
+        } else {
+            (b0, 0u128, nx1)
+        }
+    } else if let Some(c0) = second_open {
+        let b0 = landing(h, next0, c0);
+        (0u128, b0, after(next0, b0))
     } else {
         (0u128, 0u128, next0)
     };
