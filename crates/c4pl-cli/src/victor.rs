@@ -258,7 +258,7 @@ pub fn fast_victor_set_cover_h4(
         n_cols += 1;
     }
 
-    if n_odd > 9 {
+    if n_odd > 12 {
         return (false, false);
     }
 

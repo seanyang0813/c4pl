@@ -289,12 +289,12 @@ fn threats_safe_late_fast(h: u32, mine: Mask, low: Mask, rem_h: Mask, rem_u: Mas
         && all_lines_late(h, mine, low, h, rem_d)
 }
 
-/// Strip lines blocked by greedily pairing `k` (even, `2 <= k <= 6`) odd-column landing cells.
+/// Strip lines blocked by greedily pairing `k` (even, `2 <= k <= 12`) odd-column landing cells.
 /// Sound because Defender replies `m_b` to `m_a` and vice versa, so Attacker can never hold both.
 #[inline]
 fn strip_odd_pairs_h4(
     h: u32,
-    odd_lands: &[Mask; 8],
+    odd_lands: &[Mask; 16],
     k: usize,
     rem_h: &mut Mask,
     rem_u: &mut Mask,
@@ -404,8 +404,8 @@ pub(crate) fn fast_c4lang_nu_oracle_h4(
         }
     } else {
         let k = odd_top.count_ones() as usize;
-        if (k & 1) == 0 && k <= 6 {
-            let mut odd_lands = [0u128; 8];
+        if (k & 1) == 0 && k <= 12 {
+            let mut odd_lands = [0u128; 16];
             let mut pcells = 0u128;
             let mut idx = 0usize;
             let mut m = odd_top;
@@ -577,10 +577,10 @@ pub(crate) fn fast_c4lang_mu_oracle_h4(
         return false;
     }
     let k = odd_top.count_ones() as usize;
-    if (k & 1) != 0 || k > 6 {
+    if (k & 1) != 0 || k > 12 {
         return false;
     }
-    let mut odd_lands = [0u128; 8];
+    let mut odd_lands = [0u128; 16];
     let mut pcells = 0u128;
     let mut idx = 0usize;
     let mut m = odd_top;
@@ -684,12 +684,12 @@ pub(crate) fn fast_c4lang_mu_nu_oracle_h4(
     if (k & 1) != 0 {
         return (false, false);
     }
-    if k > 6 {
+    if k > 12 {
         return fast_equal_col_pair_oracle_h4(
             h, full, top_row, go_mask, col_masks, def_m, att_m, next, def_win, check_nu,
         );
     }
-    let mut odd_lands = [0u128; 8];
+    let mut odd_lands = [0u128; 16];
     let mut pcells = 0u128;
     let mut idx = 0usize;
     let mut m = odd_top;
@@ -1317,7 +1317,16 @@ fn tss_can_win(
 /// horizontal or diagonal 4-in-a-row touching at least one square strictly above EVERY `p ∈ E(L)`
 /// can never be completed before Defender completes `L` and wins the game.
 #[inline]
-fn aftereven_killed_lines(h: u32, col_masks: &[Mask; 32], def_cur: Mask, cd_safe: Mask) -> [Mask; 3] {
+fn aftereven_killed_lines_masked(
+    h: u32,
+    col_masks: &[Mask; 32],
+    def_cur: Mask,
+    cd_safe: Mask,
+    target: [Mask; 3],
+) -> [Mask; 3] {
+    if (target[0] | target[1] | target[2]) == 0 {
+        return [0; 3];
+    }
     let mut killed = [0u128; 3];
     let stride = h + 1;
     let dirs = [stride, stride + 1, h];
@@ -1326,15 +1335,15 @@ fn aftereven_killed_lines(h: u32, col_masks: &[Mask; 32], def_cur: Mask, cd_safe
         while l != 0 {
             let bi = l.trailing_zeros();
             l &= l - 1;
-            let mut k = [!0u128; 3];
+            let c0 = (bi / stride) as usize;
+            let mut k = target;
             let mut n_emp = 0u32;
             for step in 0..4u32 {
                 let sq_i = bi + step * d;
                 let sq = 1u128 << sq_i;
                 if (def_cur & sq) == 0 {
                     n_emp += 1;
-                    let c = (sq_i / stride) as usize;
-                    let ab = col_masks[c] & !(sq | (sq - 1));
+                    let ab = col_masks[c0 + step as usize] & !(sq | (sq - 1));
                     if ab == 0 {
                         k = [0; 3];
                         break;
@@ -1351,10 +1360,19 @@ fn aftereven_killed_lines(h: u32, col_masks: &[Mask; 32], def_cur: Mask, cd_safe
                 killed[0] |= k[0];
                 killed[1] |= k[1];
                 killed[2] |= k[2];
+                // Gravity monotonicity: for all 3 non-vertical directions starting in column `c0`,
+                // any higher row `r2 > r1` in `c0` has strictly fewer `above` cells and a superset of
+                // empty columns, so its killed set is always a subset of `r1`'s — skip all higher rows!
+                l &= !col_masks[c0];
             }
         }
     }
     killed
+}
+
+#[inline]
+fn aftereven_killed_lines(h: u32, col_masks: &[Mask; 32], def_cur: Mask, cd_safe: Mask) -> [Mask; 3] {
+    aftereven_killed_lines_masked(h, col_masks, def_cur, cd_safe, [!0u128; 3])
 }
 
 pub struct DfpnBigSolver {
@@ -1364,7 +1382,9 @@ pub struct DfpnBigSolver {
     pub use_mirror: bool,
     pub use_or_tss: bool,
     pub rg_frame_mode: u8,
+    pub rg_max_f1: usize,
     pub use_rg_chain: bool,
+    pub use_split_frame: bool,
     pub full: Mask,
     pub top_row: Mask,
     pub go_mask: Mask,
@@ -1454,7 +1474,16 @@ impl DfpnBigSolver {
                 .ok()
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(2),
+            rg_max_f1: std::env::var("C4PL_RG_F1")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|v| v.clamp(2, 6))
+                .unwrap_or(4),
             use_rg_chain: std::env::var("C4PL_RG_CHAIN")
+                .ok()
+                .map(|v| v != "0")
+                .unwrap_or(false),
+            use_split_frame: std::env::var("C4PL_SPLIT_FRAME")
                 .ok()
                 .map(|v| v != "0")
                 .unwrap_or(false),
@@ -2026,6 +2055,70 @@ impl DfpnBigSolver {
             push_fixed(best_wm, &mut cands, &mut n_cands);
         }
 
+        // Try up to `max_cands` candidate F₁ partitions!
+        let all_cols_mask = (1u32 << w) - 1;
+        for ci in 0..n_cands.min(max_cands) {
+            let f1_mask = cands[ci];
+            let f2_mask = all_cols_mask ^ f1_mask;
+            let Some(z2) = self.build_static_zone(def_m, att_m, next, empty, def_w_now, f2_mask) else {
+                continue;
+            };
+            if self.run_local_duel(def_m, att_m, next, def_turn, win_goal, f1_mask, &z2, max_duel_nodes) {
+                return true;
+            }
+        }
+        if self.use_split_frame && max_cands >= 2 && w >= 5 && n_active >= 5 {
+            if self.fast_split_frame_from_scan(
+                def_m,
+                att_m,
+                next,
+                def_turn,
+                win_goal,
+                max_duel_nodes.min(12),
+                empty,
+                active_mask,
+                odd_mask,
+                must_f1,
+                &dirty_spans[..n_spans],
+                &col_score,
+                def_w_now,
+                att_w_now,
+            ) {
+                return true;
+            }
+        }
+        if self.use_rg_chain && w >= 6 && n_active >= 5 && (def_m | att_m).count_ones() >= 10 {
+            return self.fast_rg_chain_from_scan(
+                def_m,
+                att_m,
+                next,
+                def_turn,
+                win_goal,
+                max_duel_nodes.min(12),
+                empty,
+                active_mask,
+                odd_mask,
+                must_f1,
+                &dirty_spans[..n_spans],
+                &col_score,
+                def_w_now,
+                att_w_now,
+            );
+        }
+        false
+    }
+
+    fn build_static_zone(
+        &self,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        empty: Mask,
+        def_w_now: Mask,
+        zone_mask: u32,
+    ) -> Option<(Mask, Mask, Mask, bool, [Mask; 3])> {
+        let w = self.w;
+        let h = self.h;
         // Exact BaseInverse pair-cover helper on finite bitboards returning `Some(killed_lines)`.
         let pair_finite_odds = |odds: &[Mask], dirty: [Mask; 3]| -> Option<[Mask; 3]> {
             let n = odds.len();
@@ -2127,37 +2220,27 @@ impl DfpnBigSolver {
             Some(kl)
         };
 
-        // Try up to `max_cands` candidate F₁ partitions!
-        for ci in 0..n_cands.min(max_cands) {
-            let f1_mask = cands[ci];
-            let mut f1_cells = 0u128;
-            let mut f1_cols = [0u32; 8];
-            let mut n_f1 = 0usize;
-            for c in 0..w {
-                if ((f1_mask >> c) & 1) != 0 {
-                    f1_cells |= self.col_masks[c as usize];
-                    f1_cols[n_f1] = c;
-                    n_f1 += 1;
-                }
+        let mut f2_cells = 0u128;
+        for c in 0..w {
+            if ((zone_mask >> c) & 1) != 0 {
+                f2_cells |= self.col_masks[c as usize];
             }
-            let f2_cells = self.full ^ f1_cells;
+        }
+        let mut att_f2 = att_m & f2_cells;
+        let mut def_f2_end = def_m & f2_cells;
+        let mut has_stop_f2 = false;
+        let mut f2_odds = [0u128; 16];
+        let mut f2_shiftable = [0u8; 16];
+        let mut n_f2_odd = 0usize;
+        let mut f2_evens = [0u128; 16];
+        let mut n_f2_even = 0usize;
+        let mut f2_evens4 = [0u128; 16];
+        let mut n_f2_even4 = 0usize;
 
-            // Build `Static(F₂)` footprint `Q₂` (`att_f2`, `def_f2_end`, `has_stop_f2`, `killed_f2`)
-            let mut att_f2 = att_m & f2_cells;
-            let mut def_f2_end = def_m & f2_cells;
-            let mut has_stop_f2 = false;
-            let mut f2_odds = [0u128; 16];
-            let mut f2_shiftable = [0u8; 16];
-            let mut n_f2_odd = 0usize;
-            let mut f2_evens = [0u128; 16];
-            let mut n_f2_even = 0usize;
-            let mut f2_evens4 = [0u128; 16];
-            let mut n_f2_even4 = 0usize;
-
-            for c in 0..w {
-                if ((f1_mask >> c) & 1) != 0 {
-                    continue;
-                }
+        for c in 0..w {
+            if ((zone_mask >> c) & 1) == 0 {
+                continue;
+            }
                 let cm = self.col_masks[c as usize];
                 let ec = empty & cm;
                 if ec == 0 {
@@ -2249,7 +2332,7 @@ impl DfpnBigSolver {
                 }
             }
             if (n_f2_odd & 1) != 0 {
-                continue;
+                return None;
             }
             let mut vert_skip_f2 = 0u128;
             let cd_f2_full = def_m | def_f2_end;
@@ -2697,8 +2780,34 @@ impl DfpnBigSolver {
                 }
             }
             let Some(killed_f2) = killed_f2_opt else {
-                continue;
+                return None;
             };
+            Some((att_f2, def_f2_end, vert_skip_f2, has_stop_f2, killed_f2))
+    }
+
+    fn run_local_duel(
+        &self,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        def_turn: bool,
+        win_goal: bool,
+        f1_mask: u32,
+        z2: &(Mask, Mask, Mask, bool, [Mask; 3]),
+        max_duel_nodes: u32,
+    ) -> bool {
+        let w = self.w;
+        let &(att_f2, def_f2_end, vert_skip_f2, has_stop_f2, killed_f2) = z2;
+        let mut f1_cells = 0u128;
+        let mut f1_cols = [0u32; 8];
+        let mut n_f1 = 0usize;
+        for c in 0..w {
+            if ((f1_mask >> c) & 1) != 0 {
+                f1_cells |= self.col_masks[c as usize];
+                f1_cols[n_f1] = c;
+                n_f1 += 1;
+            }
+        }
 
             // Stack-allocated tiny L1 memo table (64 entries, 0 heap allocs!) for local `Duel(F₁ | Q₂)`.
             struct LocalDuel<'a> {
@@ -2900,7 +3009,7 @@ impl DfpnBigSolver {
                                 return true;
                             }
                             if (rem[0] | rem[1] | rem[2]) != 0 && four_fast(h, cd) {
-                                let ae = aftereven_killed_lines(h, &self.solver.col_masks, def_cur, cd);
+                                let ae = aftereven_killed_lines_masked(h, &self.solver.col_masks, def_cur, cd, rem);
                                 rem[0] &= !ae[0];
                                 rem[1] &= !ae[1];
                                 rem[2] &= !ae[2];
@@ -3447,36 +3556,392 @@ impl DfpnBigSolver {
                 memo_v: [0; 64],
             };
             if !duel.is_safe(att_m) {
-                continue;
+                return false;
             }
-            let ok = if def_turn {
+            if def_turn {
                 duel.solve_or(def_m, att_m, next, 0)
             } else {
                 duel.solve_and(def_m, att_m, next)
+            }
+    }
+
+    /// 3-Column Barrier Horizontal Zone Decomposition (`SplitFrame`):
+    /// `Duel(F_L | Q_M) ‖ Static(F_M, |F_M| ≥ 3) ‖ Duel(F_R | Q_M)`.
+    ///
+    /// Because `|F_M| ≥ 3`, no 4-in-a-row can touch both `F_L` and `F_R`, so the two wings
+    /// solve completely independently in `O(|S_L| + |S_R|)` with zero cross-wing pessimism!
+    #[allow(clippy::too_many_arguments)]
+    fn fast_split_frame_from_scan(
+        &self,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        def_turn: bool,
+        win_goal: bool,
+        max_duel_nodes: u32,
+        empty: Mask,
+        active_mask: u32,
+        odd_mask: u32,
+        must_f1: u32,
+        dirty_spans: &[u32],
+        col_score: &[u32; 32],
+        def_w_now: Mask,
+        att_w_now: Mask,
+    ) -> bool {
+        let w = self.w;
+        let h = self.h;
+        if w < 5 || max_duel_nodes == 0 {
+            return false;
+        }
+        let play = next & self.full;
+        let mut forced_col: Option<u32> = None;
+        if def_turn {
+            let att_th = att_w_now & play;
+            if att_th != 0 {
+                if (att_th & (att_th - 1)) != 0 || (att_th & (att_w_now >> 1)) != 0 {
+                    return false;
+                }
+                forced_col = Some(att_th.trailing_zeros() / (h + 1));
+            }
+        }
+
+        // Exact crossing-line bitmask: set bits are leftmost starting cells `(c0, r0)` of any
+        // potential Attacker 4-in-a-row (`full ^ def_m`). Because `def_m` stones are permanent,
+        // `(cross & gap_mask) == 0` guarantees ZERO future Attacker 4-in-a-row can touch both `F_L` and `F_R`!
+        let att_pot = self.full ^ def_m;
+        let cross = lines_in(h + 1, att_pot) | lines_in(h + 2, att_pot) | lines_in(h, att_pot);
+
+        #[derive(Clone, Copy)]
+        struct SplitCand {
+            f_l_mask: u32,
+            f_m_mask: u32,
+            act_l: u32,
+            act_r: u32,
+            left_or: bool,
+            right_or: bool,
+            score: u32,
+        }
+        let mut best: Option<SplitCand> = None;
+        let all_cols = (1u32 << w) - 1;
+
+        for m in 1..w {
+            let f_l_mask = (1u32 << m) - 1;
+            let act_l = active_mask & f_l_mask;
+            let nl = act_l.count_ones();
+            if nl == 0 || nl > 4 {
+                continue;
+            }
+            let max_b = w - 1 - m;
+            for b in 0..=max_b {
+                let f_m_mask = if b == 0 { 0u32 } else { ((1u32 << b) - 1) << m };
+                if b == 0 {
+                    if (cross & self.bridge_masks[m as usize]) != 0 {
+                        continue;
+                    }
+                } else if b == 1 {
+                    let gm = self.col_masks[(m - 1) as usize]
+                        | if m >= 2 { self.col_masks[(m - 2) as usize] } else { 0 };
+                    if (cross & gm) != 0 {
+                        continue;
+                    }
+                } else if b == 2 {
+                    if (cross & self.col_masks[(m - 1) as usize]) != 0 {
+                        continue;
+                    }
+                } else {
+                    // For `b >= 3`, geometric separation always holds; require a mostly-closed wall
+                    // (`<= 1` active col in `F_M`) so we never burn duel nodes on open contested centers!
+                    if (active_mask & f_m_mask).count_ones() > 1 {
+                        continue;
+                    }
+                }
+                if (f_m_mask & must_f1) != 0 {
+                    continue;
+                }
+                if ((odd_mask & f_m_mask).count_ones() & 1) != 0 {
+                    continue;
+                }
+                let f_r_mask = all_cols ^ f_l_mask ^ f_m_mask;
+                let act_r = active_mask & f_r_mask;
+                let nr = act_r.count_ones();
+                if nr == 0 || nr > 4 {
+                    continue;
+                }
+                let odd_l = (odd_mask & f_l_mask).count_ones() & 1;
+                let odd_r = (odd_mask & f_r_mask).count_ones() & 1;
+                let (left_or, right_or) = if !def_turn {
+                    if odd_l != 0 || odd_r != 0 {
+                        continue;
+                    }
+                    (false, false)
+                } else {
+                    if (odd_l ^ odd_r) != 1 {
+                        continue;
+                    }
+                    (odd_l == 1, odd_r == 1)
+                };
+                if let Some(fc) = forced_col {
+                    let ok_fc = (left_or && ((act_l >> fc) & 1) != 0)
+                        || (right_or && ((act_r >> fc) & 1) != 0);
+                    if !ok_fc {
+                        continue;
+                    }
+                }
+                let mut sc = 50 * nl.max(nr) + 25 * (active_mask & f_m_mask).count_ones();
+                for c in m..(m + b) {
+                    sc += col_score[c as usize];
+                }
+                if b > 0 {
+                    for &sp in dirty_spans {
+                        if (sp & !f_m_mask) == 0 {
+                            sc += 1000;
+                        }
+                    }
+                }
+                let cand = SplitCand {
+                    f_l_mask,
+                    f_m_mask,
+                    act_l,
+                    act_r,
+                    left_or,
+                    right_or,
+                    score: sc,
+                };
+                if best.map_or(true, |b0| sc < b0.score) {
+                    best = Some(cand);
+                }
+            }
+        }
+
+        let Some(cnd) = best else {
+            return false;
+        };
+        let zm = if cnd.f_m_mask == 0 {
+            (0u128, 0u128, 0u128, false, [0u128; 3])
+        } else {
+            let Some(z) = self.build_static_zone(def_m, att_m, next, empty, def_w_now, cnd.f_m_mask) else {
+                return false;
             };
-            if ok {
+            z
+        };
+        let mut f_l_cells = 0u128;
+        let mut f_m_cells = 0u128;
+        let mut f_r_cells = 0u128;
+        let mut act_l_cells = 0u128;
+        let mut act_r_cells = 0u128;
+        for c in 0..w {
+            let cm = self.col_masks[c as usize];
+            if ((cnd.f_l_mask >> c) & 1) != 0 {
+                f_l_cells |= cm;
+                if ((cnd.act_l >> c) & 1) != 0 {
+                    act_l_cells |= cm;
+                }
+            } else if ((cnd.f_m_mask >> c) & 1) != 0 {
+                f_m_cells |= cm;
+            } else {
+                f_r_cells |= cm;
+                if ((cnd.act_r >> c) & 1) != 0 {
+                    act_r_cells |= cm;
+                }
+            }
+        }
+        let full_l_cells = f_l_cells ^ act_l_cells;
+        let full_r_cells = f_r_cells ^ act_r_cells;
+        let zm_l = (
+            zm.0 | (att_m & full_l_cells),
+            zm.1 | (def_m & full_l_cells),
+            zm.2,
+            zm.3,
+            zm.4,
+        );
+        let zm_r = (
+            zm.0 | (att_m & full_r_cells),
+            zm.1 | (def_m & full_r_cells),
+            zm.2,
+            zm.3,
+            zm.4,
+        );
+        let def_l = def_m & (f_l_cells | f_m_cells);
+        let att_l = att_m & (f_l_cells | f_m_cells);
+        let def_r = def_m & (f_r_cells | f_m_cells);
+        let att_r = att_m & (f_r_cells | f_m_cells);
+
+        let m_wins = cnd.f_m_mask != 0 && (zm.3 || four_fast(h, (def_m & f_m_cells) | zm.1));
+        if !win_goal || m_wins {
+            if self.run_local_duel(def_l, att_l, next, cnd.left_or, false, cnd.act_l, &zm_l, max_duel_nodes)
+                && self.run_local_duel(def_r, att_r, next, cnd.right_or, false, cnd.act_r, &zm_r, max_duel_nodes)
+            {
+                return true;
+            }
+        } else {
+            let lw = (def_w_now & f_l_cells).count_ones();
+            let rw = (def_w_now & f_r_cells).count_ones();
+            let l_first = lw > rw || (lw == rw && (def_m & f_l_cells).count_ones() >= (def_m & f_r_cells).count_ones());
+            let (w1, w2) = if l_first {
+                ((def_l, att_l, cnd.left_or, cnd.act_l, &zm_l), (def_r, att_r, cnd.right_or, cnd.act_r, &zm_r))
+            } else {
+                ((def_r, att_r, cnd.right_or, cnd.act_r, &zm_r), (def_l, att_l, cnd.left_or, cnd.act_l, &zm_l))
+            };
+            if self.run_local_duel(w1.0, w1.1, next, w1.2, true, w1.3, w1.4, max_duel_nodes) {
+                if self.run_local_duel(w2.0, w2.1, next, w2.2, false, w2.3, w2.4, max_duel_nodes) {
+                    return true;
+                }
+            } else if self.run_local_duel(w1.0, w1.1, next, w1.2, false, w1.3, w1.4, max_duel_nodes)
+                && self.run_local_duel(w2.0, w2.1, next, w2.2, true, w2.3, w2.4, max_duel_nodes)
+            {
                 return true;
             }
         }
-        if self.use_rg_chain && w >= 6 && n_active >= 5 && (def_m | att_m).count_ones() >= 10 {
-            return self.fast_rg_chain_from_scan(
-                def_m,
-                att_m,
-                next,
-                def_turn,
-                win_goal,
-                max_duel_nodes.min(12),
-                empty,
-                active_mask,
-                odd_mask,
-                must_f1,
-                &dirty_spans[..n_spans],
-                &col_score,
-                def_w_now,
-                att_w_now,
-            );
-        }
         false
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn fast_split_frame_h4(
+        &self,
+        def_m: Mask,
+        att_m: Mask,
+        next: Mask,
+        def_turn: bool,
+        win_goal: bool,
+        max_duel_nodes: u32,
+    ) -> bool {
+        if self.w < 5 || self.h < 4 || max_duel_nodes == 0 {
+            return false;
+        }
+        let h = self.h;
+        let w = self.w;
+        let empty = self.full ^ (def_m | att_m);
+        let def_w_now = winning_fast(h, def_m) & self.full;
+        let att_w_now = winning_fast(h, att_m) & self.full;
+        let mut active_mask = 0u32;
+        let mut odd_mask = 0u32;
+        let mut must_f1 = 0u32;
+        let mut att_all = att_m;
+        for c in 0..w {
+            let cm = self.col_masks[c as usize];
+            let ec = empty & cm;
+            if ec == 0 {
+                continue;
+            }
+            active_mask |= 1u32 << c;
+            let b0 = next & cm;
+            let mut stopped = false;
+            if (def_w_now & ec) != 0 {
+                let mut q_sq = b0;
+                let mut p_sq = b0 << 1;
+                let mut qa = 0u128;
+                while (p_sq & cm) != 0 {
+                    qa |= q_sq;
+                    if (p_sq & def_w_now) != 0 {
+                        att_all |= qa;
+                        stopped = true;
+                        break;
+                    }
+                    q_sq <<= 2;
+                    p_sq <<= 2;
+                }
+            }
+            if stopped {
+                continue;
+            }
+            let rc = ec.count_ones();
+            if (rc & 1) == 0 {
+                let qc = if (b0 & self.odd_rows_mask) != 0 {
+                    ec & self.odd_rows_mask
+                } else {
+                    ec & self.even_rows_mask
+                };
+                att_all |= qc;
+            } else {
+                odd_mask |= 1u32 << c;
+                let ec2 = ec ^ b0;
+                let qc = if ec2 == 0 {
+                    0
+                } else if ((b0 << 1) & self.odd_rows_mask) != 0 {
+                    ec2 & self.odd_rows_mask
+                } else {
+                    ec2 & self.even_rows_mask
+                };
+                att_all |= b0 | qc;
+            }
+        }
+        let v_hit = lines_in(1, att_all);
+        if v_hit != 0 {
+            for c in 0..w {
+                if (v_hit & self.col_masks[c as usize]) != 0 {
+                    if ((active_mask >> c) & 1) == 0 {
+                        return false;
+                    }
+                    must_f1 |= 1u32 << c;
+                }
+            }
+        }
+        let mut must_cells = 0u128;
+        for c in 0..w {
+            if ((must_f1 >> c) & 1) != 0 {
+                must_cells |= self.col_masks[c as usize];
+            }
+        }
+        let att_nv = att_all & !must_cells;
+        let stride = h + 1;
+        let mut dirty_spans = [0u32; 32];
+        let mut n_spans = 0usize;
+        let mut col_dirty = [0u32; 32];
+        for &ds in &[h + 1, h + 2, h] {
+            let mut m = lines_in(ds, att_nv);
+            while m != 0 {
+                let bi = m.trailing_zeros();
+                m &= m - 1;
+                let c0 = bi / stride;
+                if c0 + 3 < w {
+                    let sp = 0b1111u32 << c0;
+                    if !dirty_spans[..n_spans].contains(&sp) && n_spans < dirty_spans.len() {
+                        dirty_spans[n_spans] = sp;
+                        n_spans += 1;
+                    }
+                    for dc in 0..4 {
+                        col_dirty[(c0 + dc) as usize] += 1;
+                    }
+                }
+            }
+        }
+        let mut col_score = [0u32; 32];
+        let center2 = w - 1;
+        for c in 0..w as usize {
+            if ((active_mask >> c) & 1) == 0 {
+                continue;
+            }
+            let cm = self.col_masks[c];
+            let mut sc = col_dirty[c] * 100;
+            if ((odd_mask >> c) & 1) != 0 {
+                sc += 45;
+            }
+            sc += (def_w_now & cm).count_ones() * 40;
+            sc += (att_w_now & cm).count_ones() * 35;
+            if def_turn {
+                sc += (def_m & cm).count_ones() * 12;
+            }
+            let dist = (2 * c as i32 - center2 as i32).unsigned_abs();
+            sc += (2 * w).saturating_sub(dist);
+            col_score[c] = sc;
+        }
+        self.fast_split_frame_from_scan(
+            def_m,
+            att_m,
+            next,
+            def_turn,
+            win_goal,
+            max_duel_nodes,
+            empty,
+            active_mask,
+            odd_mask,
+            must_f1,
+            &dirty_spans[..n_spans],
+            &col_score,
+            def_w_now,
+            att_w_now,
+        )
     }
 
     /// Two-Pocket Rely-Guarantee Chain: `Static(C) ⊗ Duel(A | Q_C) ⊗ Duel(B | Q_C ∪ Q_A)`.
@@ -4596,7 +5061,7 @@ impl DfpnBigSolver {
                         let min_s = if self.rg_frame_mode >= 3 { 10 } else { 8 };
                         if stones >= min_s {
                             let def_b = if self.rg_frame_mode >= 3 { 16 } else { 24 };
-                            if self.fast_rg_frame_h4(def_m, att_m, next, true, true, 4, def_b, 2) {
+                            if self.fast_rg_frame_h4(def_m, att_m, next, true, true, self.rg_max_f1, def_b, 2) {
                                 self.oracle_hits += 1;
                                 self.tt.insert(key, 0, INF);
                                 return;
@@ -4620,7 +5085,7 @@ impl DfpnBigSolver {
                     let min_s = if self.rg_frame_mode >= 3 { 10 } else { 8 };
                     if stones >= min_s {
                         let def_b = if self.rg_frame_mode >= 3 { 16 } else { 24 };
-                        if self.fast_rg_frame_h4(def_m, att_m, next, true, false, 4, def_b, 2) {
+                        if self.fast_rg_frame_h4(def_m, att_m, next, true, false, self.rg_max_f1, def_b, 2) {
                             self.oracle_hits += 1;
                             self.tt.insert(key, 0, INF);
                             return;
@@ -4680,7 +5145,7 @@ impl DfpnBigSolver {
                             if f_mu || (!self.win_goal && f_nu) {
                                 true
                             } else if self.rg_frame_mode >= 1 && self.w >= 5 && (def_m | att_m).count_ones() >= rg_min_s {
-                                self.fast_rg_frame_h4(def_m, att_m, next, false, self.win_goal, 4, rg_def_b, 2)
+                                self.fast_rg_frame_h4(def_m, att_m, next, false, self.win_goal, self.rg_max_f1, rg_def_b, 2)
                             } else {
                                 false
                             }
@@ -4688,7 +5153,7 @@ impl DfpnBigSolver {
                             false
                         }
                     } else if self.rg_frame_mode >= 1 && self.w >= 5 && rem >= 8 && (def_m | att_m).count_ones() >= rg_min_s {
-                        self.fast_rg_frame_h4(def_m, att_m, next, false, self.win_goal, 4, rg_def_b, 2)
+                        self.fast_rg_frame_h4(def_m, att_m, next, false, self.win_goal, self.rg_max_f1, rg_def_b, 2)
                     } else {
                         false
                     }
@@ -6312,5 +6777,123 @@ mod tests {
             and_mu_hits, and_nu_hits, or_mu_hits, or_nu_hits, new_over_frame
         );
         assert!(and_mu_hits > 10 && and_nu_hits > 20 && or_mu_hits > 20 && or_nu_hits > 20 && new_over_frame > 10);
+    }
+
+    #[test]
+    fn split_frame_sound_against_exact() {
+        let mut seed = 0x5A17_F8A3_91C4_2E7Bu64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut and_mu_hits = 0usize;
+        let mut and_nu_hits = 0usize;
+        let mut or_mu_hits = 0usize;
+        let mut or_nu_hits = 0usize;
+        let mut new_over_frame = 0usize;
+
+        for &(w, h, n_pos) in &[(6u32, 5u32, 3000usize), (7, 4, 4000), (8, 4, 4000), (9, 4, 4000), (10, 4, 3000), (7, 5, 3000), (8, 5, 3000), (9, 5, 2000)] {
+            let mut solver = DfpnBigSolver::new_with_opts(w, h, true, false, 12, 10_000);
+            solver.use_split_frame = false; // keep baseline `fast_rg_frame_h4` pure for `new_over_frame` check
+            solver.use_rg_chain = false;
+            let mut exact = ExactSolver::new(w, h, 8_000_000);
+            let full = rows(h, h, w);
+            let col_masks: Vec<Mask> = (0..w).map(|c| column(h, h, c)).collect();
+
+            for _ in 0..n_pos {
+                let mut cur = 0u128;
+                let mut opp = 0u128;
+                let mut nx = bottom(h, w);
+                let min_p = (w * h).saturating_sub(22).max(6);
+                let max_p = (w * h).saturating_sub(6).max(min_p + 1);
+                let plies = min_p + (next_u64() % (max_p - min_p) as u64) as u32;
+                let mut ok = true;
+                for _ in 0..plies {
+                    let mut legal = [0u128; 16];
+                    let mut nl = 0usize;
+                    for c in 0..w {
+                        let b = nx & col_masks[c as usize];
+                        if b != 0 && !four(h, cur | b) {
+                            legal[nl] = b;
+                            nl += 1;
+                        }
+                    }
+                    if nl == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let mv = legal[(next_u64() as usize) % nl];
+                    nx = after(nx, mv);
+                    let nc = cur | mv;
+                    cur = opp;
+                    opp = nc;
+                }
+                if !ok || (nx & full) == 0 {
+                    continue;
+                }
+                let h_and_mu = solver.fast_split_frame_h4(opp, cur, nx, false, true, 16);
+                let h_and_nu = solver.fast_split_frame_h4(opp, cur, nx, false, false, 16);
+                let h_or_mu = solver.fast_split_frame_h4(cur, opp, nx, true, true, 16);
+                let h_or_nu = solver.fast_split_frame_h4(cur, opp, nx, true, false, 16);
+                if !(h_and_mu || h_and_nu || h_or_mu || h_or_nu) {
+                    continue;
+                }
+                let Some(truth) = exact.solve(cur, opp, nx) else {
+                    continue;
+                };
+                if h_and_mu {
+                    and_mu_hits += 1;
+                    if !solver.fast_rg_frame_h4(opp, cur, nx, false, true, 4, 24, 2) {
+                        new_over_frame += 1;
+                    }
+                    assert_eq!(
+                        truth, -1,
+                        "UNSOUND SplitFrame AND Mu on {}x{} def={:#x} att={:#x} nx={:#x} truth={}",
+                        w, h, opp, cur, nx, truth
+                    );
+                }
+                if h_and_nu {
+                    and_nu_hits += 1;
+                    if !solver.fast_rg_frame_h4(opp, cur, nx, false, false, 4, 24, 2) {
+                        new_over_frame += 1;
+                    }
+                    assert!(
+                        truth <= 0,
+                        "UNSOUND SplitFrame AND Nu on {}x{} def={:#x} att={:#x} nx={:#x} truth={}",
+                        w, h, opp, cur, nx, truth
+                    );
+                }
+                if h_or_mu {
+                    or_mu_hits += 1;
+                    if !solver.fast_rg_frame_h4(cur, opp, nx, true, true, 4, 24, 2) {
+                        new_over_frame += 1;
+                    }
+                    assert_eq!(
+                        truth, 1,
+                        "UNSOUND SplitFrame OR Mu on {}x{} def={:#x} att={:#x} nx={:#x} truth={}",
+                        w, h, cur, opp, nx, truth
+                    );
+                }
+                if h_or_nu {
+                    or_nu_hits += 1;
+                    if !solver.fast_rg_frame_h4(cur, opp, nx, true, false, 4, 24, 2) {
+                        new_over_frame += 1;
+                    }
+                    assert!(
+                        truth >= 0,
+                        "UNSOUND SplitFrame OR Nu on {}x{} def={:#x} att={:#x} nx={:#x} truth={}",
+                        w, h, cur, opp, nx, truth
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "SplitFrame exact soundness OK: and_mu={} and_nu={} or_mu={} or_nu={} (new_over_frame={})",
+            and_mu_hits, and_nu_hits, or_mu_hits, or_nu_hits, new_over_frame
+        );
+        assert!(and_mu_hits > 10 && and_nu_hits > 20 && or_mu_hits > 20 && or_nu_hits > 20 && new_over_frame > 20);
     }
 }
