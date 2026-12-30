@@ -5,6 +5,8 @@ A Programming-Languages-backed Connect Four strategy discovery engine (Rust) pai
 Every exported theorem passes **both** official Lean 4.36.0 (`leanprover/lean4:v4.36.0`) `leanchecker` **and** independent `slean` (`vjeux/slean:v4.36.0-slean.1.22.0`) with `#print axioms` strictly in `{propext, Classical.choice, Quot.sound}` — zero `sorry`, zero `native_decide`, zero custom axioms.
 
 > **Deep Dive:** See [`THEORY_AND_EXPERIMENTS.md`](THEORY_AND_EXPERIMENTS.md) for why `c4pl` mirrors DSL abstractions across Rust search and Lean 4, an ELI5 walkthrough of the symbolic infinite-height abstract interpreter & Line-Below Theorem, finite vs. infinite proof trade-offs, and the full experimental log (including negative results like `BandCross2x2` on `K=3`).
+>
+> **Final Wrap-Up:** See [`CONCLUSION.md`](CONCLUSION.md) for the complete wrap-up of certified theorems, working vs. falsified techniques, SOTA calibration against `vjeux/slean-connect4`, and lessons for future work.
 
 ## Dual-Engine PL-Backed Architecture
 
