@@ -2428,8 +2428,22 @@ impl DfpnBigSolver {
                         continue;
                     }
                     let (_cp, cd) = self.lookup(def2, att1, nx2, false);
-                    if cd == 0 || self.try_leaf_plan(def2, att1, nx2, kappa, cfg).is_some() {
+                    if cd == 0 {
                         proven_ds.push((d, def2, nx2));
+                    }
+                }
+                if proven_ds.is_empty() {
+                    for d in 0..self.w {
+                        let md = landing(self.h, nx1, d);
+                        if md == 0 {
+                            continue;
+                        }
+                        let def2 = def_m | md;
+                        let nx2 = after(nx1, md);
+                        if self.try_leaf_plan(def2, att1, nx2, kappa, cfg).is_some() {
+                            proven_ds.push((d, def2, nx2));
+                            break;
+                        }
                     }
                 }
                 if proven_ds.is_empty() {
