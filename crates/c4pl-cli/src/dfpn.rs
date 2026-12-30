@@ -2885,6 +2885,7 @@ impl DfpnBigSolver {
                     let mut odds_shiftable = [0u8; 8];
                     let mut n_odd = 0usize;
                     let mut evens = [0u128; 8];
+                    let mut even_cols = [0usize; 8];
                     let mut n_even = 0usize;
                     let mut evens4 = [0u128; 8];
                     let mut n_even4 = 0usize;
@@ -2928,6 +2929,7 @@ impl DfpnBigSolver {
                         if (rc & 1) == 0 {
                             if n_even < 8 {
                                 evens[n_even] = b0;
+                                even_cols[n_even] = c as usize;
                                 n_even += 1;
                             }
                             if rc >= 4 && n_even4 < 8 {
@@ -2987,6 +2989,87 @@ impl DfpnBigSolver {
                     }
 
                     if (n_odd & 1) != 0 {
+                        // Allis `OddThreatPair` (`BaseInverse(o0, e0) + ClaimOdd stop` on an even col `e`):
+                        // When `n_odd ∈ {1, 3}` and an unstopped even col `e ∈ F₁` has a `dw_now` square
+                        // strictly above `e0` at an odd-flipped row (`e0 << 2, e0 << 4, ...`), pairing `e0`
+                        // with any odd col `o0` flips `e` to odd (guaranteed Defender win at `p_stop`!)
+                        // and `o` to even, restoring even parity and automatically satisfying `win_goal`!
+                        if (n_odd == 1 || n_odd == 3) && dw_now != 0 && n_even > 0 {
+                            for ie in 0..n_even {
+                                let e0 = evens[ie];
+                                let cm = self.solver.col_masks[even_cols[ie]];
+                                let ec = empty_f1 & cm;
+                                if (dw_now & (ec ^ e0)) == 0 {
+                                    continue;
+                                }
+                                let mut q_sq = e0 << 1;
+                                let mut p_sq = e0 << 2;
+                                let mut qa = e0;
+                                let mut pa = 0u128;
+                                let mut found_stop = false;
+                                while (p_sq & cm) != 0 {
+                                    qa |= q_sq;
+                                    pa |= p_sq;
+                                    if (p_sq & dw_now) != 0 {
+                                        found_stop = true;
+                                        break;
+                                    }
+                                    q_sq <<= 2;
+                                    p_sq <<= 2;
+                                }
+                                if !found_stop {
+                                    continue;
+                                }
+                                let ca_ot = (ca & !ec) | qa;
+                                if lines_in(1, ca_ot & !self.vert_skip_f2) != 0 {
+                                    continue;
+                                }
+                                let cd_ot = (cd & !ec) | pa;
+                                let mut rem_base = [
+                                    lines_in(h + 1, ca_ot) & !self.killed_f2[0],
+                                    lines_in(h + 2, ca_ot) & !self.killed_f2[1],
+                                    lines_in(h, ca_ot) & !self.killed_f2[2],
+                                ];
+                                if (rem_base[0] | rem_base[1] | rem_base[2]) != 0 && four_fast(h, cd_ot) {
+                                    let ae = aftereven_killed_lines_masked(
+                                        h,
+                                        &self.solver.col_masks,
+                                        def_cur,
+                                        cd_ot,
+                                        rem_base,
+                                    );
+                                    rem_base[0] &= !ae[0];
+                                    rem_base[1] &= !ae[1];
+                                    rem_base[2] &= !ae[2];
+                                }
+                                if n_odd == 1 {
+                                    let o0 = odds[0];
+                                    let k0 = lines_at(h + 1, o0) & lines_at(h + 1, e0);
+                                    let k1 = lines_at(h + 2, o0) & lines_at(h + 2, e0);
+                                    let k2 = lines_at(h, o0) & lines_at(h, e0);
+                                    if ((rem_base[0] & !k0) | (rem_base[1] & !k1) | (rem_base[2] & !k2)) == 0 {
+                                        return true;
+                                    }
+                                } else {
+                                    // `n_odd == 3`: try pairing `e0` with each of the 3 odd cols,
+                                    // and pair the remaining 2 odd cols with each other!
+                                    for io in 0..3 {
+                                        let o0 = odds[io];
+                                        let oa = odds[(io + 1) % 3];
+                                        let ob = odds[(io + 2) % 3];
+                                        let k0 = (lines_at(h + 1, o0) & lines_at(h + 1, e0))
+                                            | (lines_at(h + 1, oa) & lines_at(h + 1, ob));
+                                        let k1 = (lines_at(h + 2, o0) & lines_at(h + 2, e0))
+                                            | (lines_at(h + 2, oa) & lines_at(h + 2, ob));
+                                        let k2 = (lines_at(h, o0) & lines_at(h, e0))
+                                            | (lines_at(h, oa) & lines_at(h, ob));
+                                        if ((rem_base[0] & !k0) | (rem_base[1] & !k1) | (rem_base[2] & !k2)) == 0 {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         *parity_odd = true;
                         return false;
                     }
