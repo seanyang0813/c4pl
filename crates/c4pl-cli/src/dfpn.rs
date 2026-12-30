@@ -5613,80 +5613,64 @@ pub fn run_finite_frontier_clean(
     } else {
         threads
     };
-    let parse_pair = |rest: &str| -> (u32, Option<u32>) {
-        if let Some((a, b)) = rest.split_once(':') {
-            let c: u32 = a.parse().unwrap_or_else(|_| {
-                eprintln!("Invalid opening column in '{}'", mode);
-                std::process::exit(1);
-            });
-            let r: u32 = b.parse().unwrap_or_else(|_| {
-                eprintln!("Invalid reply column in '{}'", mode);
-                std::process::exit(1);
-            });
-            (c, Some(r))
-        } else {
-            let c: u32 = rest.parse().unwrap_or_else(|_| {
-                eprintln!("Invalid opening column in '{}'", mode);
-                std::process::exit(1);
-            });
-            (c, None)
-        }
+    let parse_seq = |rest: &str| -> Vec<u32> {
+        rest.split(':')
+            .map(|tok| {
+                tok.parse::<u32>().unwrap_or_else(|_| {
+                    eprintln!("Invalid column '{}' in '{}'", tok, mode);
+                    std::process::exit(1);
+                })
+            })
+            .collect()
     };
-    let (win_goal, def_turn, fixed_open, fixed_reply, second_open, goal_label): (
+    let (win_goal, def_turn, seq_moves, is_second_open, goal_label): (
         bool,
         bool,
-        Option<u32>,
-        Option<u32>,
-        Option<u32>,
+        Vec<u32>,
+        bool,
         String,
     ) = if let Some(rest) = mode.strip_prefix("first@") {
-        let (c, r_opt) = parse_pair(rest);
-        if let Some(r) = r_opt {
-            (true, true, Some(c), Some(r), None, format!("FirstWins (open col {}, opp reply {})", c, r))
-        } else {
-            (true, false, Some(c), None, None, format!("FirstWins (open col {})", c))
-        }
+        let seq = parse_seq(rest);
+        let dt = (seq.len() & 1) == 0;
+        (true, dt, seq, false, format!("FirstWins (seq {})", rest))
     } else if let Some(rest) = mode.strip_prefix("draw1@") {
-        let (c, r_opt) = parse_pair(rest);
-        if let Some(r) = r_opt {
-            (false, true, Some(c), Some(r), None, format!("FirstDraws (open col {}, opp reply {})", c, r))
-        } else {
-            (false, false, Some(c), None, None, format!("FirstDraws (not SecondWins, open col {})", c))
-        }
+        let seq = parse_seq(rest);
+        let dt = (seq.len() & 1) == 0;
+        (false, dt, seq, false, format!("FirstDraws (seq {})", rest))
     } else if let Some(rest) = mode.strip_prefix("second@") {
-        let (c, _) = parse_pair(rest);
-        (true, true, None, None, Some(c), format!("SecondWins (opp open col {})", c))
+        let seq = parse_seq(rest);
+        let dt = (seq.len() & 1) == 1;
+        (true, dt, seq, true, format!("SecondWins (seq {})", rest))
     } else if let Some(rest) = mode.strip_prefix("draw2@") {
-        let (c, _) = parse_pair(rest);
-        (false, true, None, None, Some(c), format!("SecondDraws (opp open col {})", c))
+        let seq = parse_seq(rest);
+        let dt = (seq.len() & 1) == 1;
+        (false, dt, seq, true, format!("SecondDraws (seq {})", rest))
     } else {
         match mode {
-            "first" => (true, true, None, None, None, "FirstWins".to_string()),
-            "second" => (true, false, None, None, None, "SecondWins".to_string()),
-            "draw1" => (false, true, None, None, None, "FirstDraws (not SecondWins)".to_string()),
-            "draw2" => (false, false, None, None, None, "SecondDraws (not FirstWins)".to_string()),
+            "first" => (true, true, Vec::new(), false, "FirstWins".to_string()),
+            "second" => (true, false, Vec::new(), true, "SecondWins".to_string()),
+            "draw1" => (false, true, Vec::new(), false, "FirstDraws (not SecondWins)".to_string()),
+            "draw2" => (false, false, Vec::new(), true, "SecondDraws (not FirstWins)".to_string()),
             other => {
-                eprintln!("Unknown finite-frontier mode '{}'; use first|first@<c>[:<r>]|second|second@<c>|draw1|draw1@<c>[:<r>]|draw2|draw2@<c>", other);
+                eprintln!("Unknown finite-frontier mode '{}'; use first|first@<c0>[:<c1>...]|second|second@<c0>[:<c1>...]|draw1|draw2", other);
                 std::process::exit(1);
             }
         }
     };
-    let next0 = bottom(h, w);
-    let (root_def, root_att, root_nx) = if let Some(c0) = fixed_open {
-        let b0 = landing(h, next0, c0);
-        let nx1 = after(next0, b0);
-        if let Some(r0) = fixed_reply {
-            let b1 = landing(h, nx1, r0);
-            (b0, b1, after(nx1, b1))
+    let mut root_def = 0u128;
+    let mut root_att = 0u128;
+    let mut root_nx = bottom(h, w);
+    for (i, &col) in seq_moves.iter().enumerate() {
+        let b = landing(h, root_nx, col);
+        assert!(b != 0, "Illegal move col {} at ply {} in '{}'", col, i, mode);
+        let is_def_move = if is_second_open { (i & 1) == 1 } else { (i & 1) == 0 };
+        if is_def_move {
+            root_def |= b;
         } else {
-            (b0, 0u128, nx1)
+            root_att |= b;
         }
-    } else if let Some(c0) = second_open {
-        let b0 = landing(h, next0, c0);
-        (0u128, b0, after(next0, b0))
-    } else {
-        (0u128, 0u128, next0)
-    };
+        root_nx = after(root_nx, b);
+    }
     let tt_mb = ((1usize << tt_bits) * 8) as f64 / (1024.0 * 1024.0);
     println!(
         "=== FINITE FRONTIER: {}x{} {} | {} cells ({}b/127b) | TT={:.0} MB (2^{}) | threads={} | budget/t={} ===",
@@ -5800,10 +5784,28 @@ pub fn run_finite_frontier_clean(
         dt
     );
 
+    // Print per-column root child (pn, dn) summary for diagnostics & branch-splitting.
+    {
+        let mut parts = Vec::new();
+        for c in 0..w {
+            let b = landing(h, root_nx, c);
+            if b == 0 {
+                continue;
+            }
+            let (nd, na) = if def_turn { (root_def | b, root_att) } else { (root_def, root_att | b) };
+            let (cphi, cdel) = chk.lookup(nd, na, after(root_nx, b), !def_turn);
+            let (cpn, cdn) = if !def_turn { (cphi, cdel) } else { (cdel, cphi) };
+            parts.push(format!("c{}:({}/{})", c, cpn, cdn));
+        }
+        println!("  CHILDREN: {}", parts.join(" "));
+    }
+
     if pn == 0 {
+        let fixed_open = (seq_moves.len() == 1 && !is_second_open).then(|| seq_moves[0]);
+        let next0 = bottom(h, w);
         let open_opt = if fixed_open.is_some() {
             fixed_open
-        } else if def_turn {
+        } else if seq_moves.is_empty() && def_turn {
             let mut found = None;
             for c in 0..w {
                 let b = landing(h, next0, c);
@@ -5818,7 +5820,7 @@ pub fn run_finite_frontier_clean(
             None
         };
         if let Some(path) = out_lean {
-            if !def_turn || open_opt.is_some() {
+            if seq_moves.len() <= 1 && (!def_turn || open_opt.is_some()) {
                 println!("Extracting & typechecking C4Lang DagTree (open={:?})...", open_opt);
                 let (tree, n_dag) = chk.extract_dag(open_opt);
                 println!("TYPECHECKED C4Lang DagTree: {} entries!", n_dag);
