@@ -4979,6 +4979,7 @@ pub enum BandDuelLeaf {
     AllFullF1,
     StaticF1 {
         mate_f1: [u8; MAX_BAND_W],
+        shift_f1: u16,
     },
     ClaimOddWinF1 {
         cs: u8,
@@ -5013,6 +5014,7 @@ pub struct BandDuelNode {
 pub struct BandFramePlan {
     pub f1_mask: u16,
     pub f2_mate: [u8; MAX_BAND_W],
+    pub f2_shift: u16,
     pub f2_stopped: u16,
     pub nodes: Vec<BandDuelNode>,
     pub root: usize,
@@ -5042,6 +5044,22 @@ fn compute_lo_lines_stopped(
     loose: u16,
     stopped_cols: u16,
 ) -> Option<[u128; 3]> {
+    compute_lo_lines_stopped_v(w, h_lo, k, mine_lo, opp_lo, shifted, loose, stopped_cols, 0)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_lo_lines_stopped_v(
+    w: u32,
+    h_lo: u32,
+    k: u32,
+    mine_lo: u128,
+    opp_lo: u128,
+    shifted: u16,
+    loose: u16,
+    stopped_cols: u16,
+    vert_skip: u128,
+) -> Option<[u128; 3]> {
     let stopped_k1 = col_row_k1_lo(w, h_lo, k, stopped_cols);
     let rm = row_mask_lo(w, h_lo, k) & !stopped_k1;
     let mp = mine_lo & rm;
@@ -5051,7 +5069,7 @@ fn compute_lo_lines_stopped(
     let mq_non_loose = mq & !ml;
     let mq_sh = mq_non_loose & col_row_k1_lo(w, h_lo, k, shifted);
     let loose_k = ml << 1;
-    if hit(1, opp_lo | loose_k) {
+    if hit(1, (opp_lo | loose_k) & !vert_skip) {
         return None;
     }
     let mut highs = (mp << 1)
@@ -5319,6 +5337,93 @@ fn pair_odds_cover_killed(
     Some((mate, kl, kt))
 }
 
+#[derive(Clone, Copy)]
+struct ShiftOddCol {
+    col: u8,
+    lo_bit: u8,
+    mid_bit: u8,
+    top_bit: u8,
+    shifted: bool,
+}
+
+fn pair_odds_high_cover_killed(
+    h_lo: u32,
+    h_top: u32,
+    odds: &[ShiftOddCol],
+    dirty_lo: [u128; 3],
+    dirty_top: [u128; 3],
+) -> Option<([u8; MAX_BAND_W], [u128; 3], [u128; 3])> {
+    let n = odds.len();
+    if (n & 1) != 0 || n == 0 || n > 4 {
+        return None;
+    }
+    let add_pair_kills = |a: ShiftOddCol, b: ShiftOddCol, kl: &mut [u128; 3], kt: &mut [u128; 3]| {
+        if a.lo_bit < 128 && b.lo_bit < 128 {
+            let ma = 1u128 << (a.lo_bit as u32);
+            let mb = 1u128 << (b.lo_bit as u32);
+            kl[0] |= lines_at(h_lo + 1, ma) & lines_at(h_lo + 1, mb);
+            kl[1] |= lines_at(h_lo + 2, ma) & lines_at(h_lo + 2, mb);
+            kl[2] |= lines_at(h_lo, ma) & lines_at(h_lo, mb);
+        }
+        if a.shifted && b.shifted && a.mid_bit < 128 && b.mid_bit < 128 {
+            let ma = 1u128 << (a.mid_bit as u32);
+            let mb = 1u128 << (b.mid_bit as u32);
+            kl[0] |= lines_at(h_lo + 1, ma) & lines_at(h_lo + 1, mb);
+            kl[1] |= lines_at(h_lo + 2, ma) & lines_at(h_lo + 2, mb);
+            kl[2] |= lines_at(h_lo, ma) & lines_at(h_lo, mb);
+        }
+        if a.top_bit < 128 && b.top_bit < 128 {
+            let ma = 1u128 << (a.top_bit as u32);
+            let mb = 1u128 << (b.top_bit as u32);
+            kt[0] |= lines_at(h_top + 1, ma) & lines_at(h_top + 1, mb);
+            kt[1] |= lines_at(h_top + 2, ma) & lines_at(h_top + 2, mb);
+            kt[2] |= lines_at(h_top, ma) & lines_at(h_top, mb);
+        }
+    };
+    if n == 2 {
+        let mut kl = [0u128; 3];
+        let mut kt = [0u128; 3];
+        add_pair_kills(odds[0], odds[1], &mut kl, &mut kt);
+        if ((dirty_lo[0] & !kl[0])
+            | (dirty_lo[1] & !kl[1])
+            | (dirty_lo[2] & !kl[2])
+            | (dirty_top[0] & !kt[0])
+            | (dirty_top[1] & !kt[1])
+            | (dirty_top[2] & !kt[2]))
+            == 0
+        {
+            let mut mate = [255u8; MAX_BAND_W];
+            mate[odds[0].col as usize] = odds[1].col;
+            mate[odds[1].col as usize] = odds[0].col;
+            return Some((mate, kl, kt));
+        }
+        return None;
+    }
+    // n == 4: check all 3 perfect matchings!
+    for &(p0, p1, q0, q1) in &[(0usize, 1usize, 2usize, 3usize), (0, 2, 1, 3), (0, 3, 1, 2)] {
+        let mut kl = [0u128; 3];
+        let mut kt = [0u128; 3];
+        add_pair_kills(odds[p0], odds[p1], &mut kl, &mut kt);
+        add_pair_kills(odds[q0], odds[q1], &mut kl, &mut kt);
+        if ((dirty_lo[0] & !kl[0])
+            | (dirty_lo[1] & !kl[1])
+            | (dirty_lo[2] & !kl[2])
+            | (dirty_top[0] & !kt[0])
+            | (dirty_top[1] & !kt[1])
+            | (dirty_top[2] & !kt[2]))
+            == 0
+        {
+            let mut mate = [255u8; MAX_BAND_W];
+            mate[odds[p0].col as usize] = odds[p1].col;
+            mate[odds[p1].col as usize] = odds[p0].col;
+            mate[odds[q0].col as usize] = odds[q1].col;
+            mate[odds[q1].col as usize] = odds[q0].col;
+            return Some((mate, kl, kt));
+        }
+    }
+    None
+}
+
 struct F2Static {
     f1_mask: u16,
     f1_lo_mask: u128,
@@ -5329,6 +5434,8 @@ struct F2Static {
     shifted_f2: u16,
     loose_f2: u16,
     stopped_f2: u16,
+    shift_f2: u16,
+    vert_skip_f2: u128,
     mate_f2: [u8; MAX_BAND_W],
     killed_lo_f2: [u128; 3],
     killed_top_f2: [u128; 3],
@@ -5585,50 +5692,150 @@ fn build_f2_static(
     }
 
     // Verify `F₂` alone is quiet (no unkilled `q` 4-in-a-row purely inside `F₂`) and get `killed_*_f2`!
-    let lo_lines_f2 = compute_lo_lines_stopped(
-        w,
-        h_lo,
-        k,
-        mine_lo_f2,
-        opp_lo_f2,
-        shifted_f2,
-        loose_f2,
-        stopped_f2,
-    )?;
-    let top_lines_f2 = compute_top_lines_stopped(
-        w,
-        h_lo,
-        k,
-        t,
-        mine_lo_f2,
-        opp_lo_f2,
-        opp_top_f2,
-        shifted_f2,
-        loose_f2,
-        stopped_f2,
-    )?;
-    let (mate_f2, killed_lo_f2, killed_top_f2) =
-        pair_odds_cover_killed(h_lo, h_top, &odds[..n_odd], lo_lines_f2, top_lines_f2)?;
+    if let (Some(lo_lines_f2), Some(top_lines_f2)) = (
+        compute_lo_lines_stopped(w, h_lo, k, mine_lo_f2, opp_lo_f2, shifted_f2, loose_f2, stopped_f2),
+        compute_top_lines_stopped(
+            w, h_lo, k, t, mine_lo_f2, opp_lo_f2, opp_top_f2, shifted_f2, loose_f2, stopped_f2,
+        ),
+    ) {
+        if let Some((mate_f2, killed_lo_f2, killed_top_f2)) =
+            pair_odds_cover_killed(h_lo, h_top, &odds[..n_odd], lo_lines_f2, top_lines_f2)
+        {
+            return Some(F2Static {
+                f1_mask,
+                f1_lo_mask,
+                f1_top_mask,
+                mine_lo_f2,
+                opp_lo_f2,
+                opp_top_f2,
+                shifted_f2,
+                loose_f2,
+                stopped_f2,
+                shift_f2: 0,
+                vert_skip_f2: 0,
+                mate_f2,
+                killed_lo_f2,
+                killed_top_f2,
+                p_end_lo_f2,
+                p_end_top_f2,
+                p_end_even_f2,
+                p_end_odd_f2,
+                has_stop_f2,
+            });
+        }
+    }
 
-    Some(F2Static {
-        f1_mask,
-        f1_lo_mask,
-        f1_top_mask,
-        mine_lo_f2,
-        opp_lo_f2,
-        opp_top_f2,
-        shifted_f2,
-        loose_f2,
-        stopped_f2,
-        mate_f2,
-        killed_lo_f2,
-        killed_top_f2,
-        p_end_lo_f2,
-        p_end_top_f2,
-        p_end_even_f2,
-        p_end_odd_f2,
-        has_stop_f2,
-    })
+    // Failure-path-only `ShiftBaseInverse` / `HighInverse` fallback inside `F₂` (`n_odd ∈ {2, 4}`)!
+    if n_odd == 2 || n_odd == 4 {
+        let mut sh_idx = [0usize; 4];
+        let mut n_sh = 0usize;
+        for i in 0..n_odd {
+            let c = odds[i].col as u32;
+            if ((stopped_f2 >> c) & 1) == 0 {
+                if let ColBand2::Low(r) = key.cols[c as usize] {
+                    if (r as u32) + 3 <= k && n_sh < 4 {
+                        sh_idx[n_sh] = i;
+                        n_sh += 1;
+                    }
+                }
+            }
+        }
+        if n_sh > 0 {
+            let mut masks = [0u8; 10];
+            let mut nm = 0usize;
+            // Prioritize HighInverse pairs (2 shifted cols) first, then single shifts!
+            for a in 0..n_sh {
+                for b in (a + 1)..n_sh {
+                    if nm < masks.len() {
+                        masks[nm] = (1u8 << a) | (1u8 << b);
+                        nm += 1;
+                    }
+                }
+            }
+            for a in 0..n_sh {
+                if nm < masks.len() {
+                    masks[nm] = 1u8 << a;
+                    nm += 1;
+                }
+            }
+            for mi in 0..nm {
+                let sm = masks[mi];
+                let mut m_lo = mine_lo_f2;
+                let mut o_lo = opp_lo_f2;
+                let mut lo_fl = loose_f2;
+                let mut pe_lo = p_end_lo_f2;
+                let mut v_skip = 0u128;
+                let mut shift_cols = 0u16;
+                let mut sh_odds = [ShiftOddCol { col: 0, lo_bit: 255, mid_bit: 255, top_bit: 255, shifted: false }; 4];
+                for i in 0..n_odd {
+                    sh_odds[i] = ShiftOddCol {
+                        col: odds[i].col,
+                        lo_bit: odds[i].lo_bit,
+                        mid_bit: 255,
+                        top_bit: odds[i].top_bit,
+                        shifted: false,
+                    };
+                }
+                for a in 0..n_sh {
+                    if ((sm >> a) & 1) == 0 {
+                        continue;
+                    }
+                    let oi = sh_idx[a];
+                    let c = odds[oi].col as u32;
+                    let ru = match key.cols[c as usize] {
+                        ColBand2::Low(r) => r as u32,
+                        _ => unreachable!(),
+                    };
+                    let b1 = bit(h_lo, c, ru + 1);
+                    let b2 = bit(h_lo, c, ru + 2);
+                    o_lo |= 1u128 << b2;
+                    m_lo &= !(1u128 << b2);
+                    pe_lo &= !(1u128 << b2);
+                    v_skip |= (1u128 << b1) | (1u128 << b2);
+                    if ru + 3 == k {
+                        lo_fl |= 1u16 << c;
+                        v_skip |= 1u128 << bit(h_lo, c, k);
+                    }
+                    shift_cols |= 1u16 << c;
+                    sh_odds[oi].lo_bit = b2 as u8;
+                    sh_odds[oi].mid_bit = b1 as u8;
+                    sh_odds[oi].shifted = true;
+                }
+                let Some(ll) = compute_lo_lines_stopped_v(w, h_lo, k, m_lo, o_lo, shifted_f2, lo_fl, stopped_f2, v_skip) else {
+                    continue;
+                };
+                let Some(tl) = compute_top_lines_stopped(w, h_lo, k, t, m_lo, o_lo, opp_top_f2, shifted_f2, lo_fl, stopped_f2) else {
+                    continue;
+                };
+                if let Some((mate_f2, killed_lo_f2, killed_top_f2)) =
+                    pair_odds_high_cover_killed(h_lo, h_top, &sh_odds[..n_odd], ll, tl)
+                {
+                    return Some(F2Static {
+                        f1_mask,
+                        f1_lo_mask,
+                        f1_top_mask,
+                        mine_lo_f2: m_lo,
+                        opp_lo_f2: o_lo,
+                        opp_top_f2,
+                        shifted_f2,
+                        loose_f2: lo_fl,
+                        stopped_f2,
+                        shift_f2: shift_cols,
+                        vert_skip_f2: v_skip,
+                        mate_f2,
+                        killed_lo_f2,
+                        killed_top_f2,
+                        p_end_lo_f2: pe_lo,
+                        p_end_top_f2,
+                        p_end_even_f2,
+                        p_end_odd_f2,
+                        has_stop_f2,
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 struct BandDuelSolver<'a> {
@@ -5656,7 +5863,17 @@ impl<'a> BandDuelSolver<'a> {
         let cot = (opp_top & self.f2.f1_top_mask) | self.f2.opp_top_f2;
         let csh = (shifted & self.f2.f1_mask) | self.f2.shifted_f2;
         let clo = (loose & self.f2.f1_mask) | self.f2.loose_f2;
-        let Some(ll) = compute_lo_lines_stopped(self.w, self.h_lo, self.k, cm, co, csh, clo, self.f2.stopped_f2) else {
+        let Some(ll) = compute_lo_lines_stopped_v(
+            self.w,
+            self.h_lo,
+            self.k,
+            cm,
+            co,
+            csh,
+            clo,
+            self.f2.stopped_f2,
+            self.f2.vert_skip_f2,
+        ) else {
             return false;
         };
         if ((ll[0] & !self.f2.killed_lo_f2[0])
@@ -5941,6 +6158,7 @@ impl<'a> BandDuelSolver<'a> {
         }
 
         if !bad_static && (n_odd & 1) == 0 {
+            let stopped_all = self.f2.stopped_f2 | stopped_f1;
             let win_ok = if !self.win {
                 true
             } else {
@@ -5968,9 +6186,8 @@ impl<'a> BandDuelSolver<'a> {
                 }
             };
             if win_ok {
-                let stopped_all = self.f2.stopped_f2 | stopped_f1;
                 if let (Some(ll), Some(tl)) = (
-                    compute_lo_lines_stopped(
+                    compute_lo_lines_stopped_v(
                         self.w,
                         self.h_lo,
                         self.k,
@@ -5979,6 +6196,7 @@ impl<'a> BandDuelSolver<'a> {
                         shifted_all,
                         loose_all,
                         stopped_all,
+                        self.f2.vert_skip_f2,
                     ),
                     compute_top_lines_stopped(
                         self.w,
@@ -6006,7 +6224,147 @@ impl<'a> BandDuelSolver<'a> {
                     if let Some((mate_f1, _, _)) =
                         pair_odds_cover_killed(self.h_lo, h_top, &odds[..n_odd], rem_lo, rem_top)
                     {
-                        return Some(BandDuelLeaf::StaticF1 { mate_f1 });
+                        return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1: 0 });
+                    }
+                }
+            }
+
+            // Failure-path-only `ShiftBaseInverse` / `HighInverse` fallback inside `StaticF1` (`n_odd ∈ {2, 4}`)!
+            if n_odd == 2 || n_odd == 4 {
+                let mut sh_idx = [0usize; 4];
+                let mut n_sh = 0usize;
+                for i in 0..n_odd {
+                    let c = odds[i].col as u32;
+                    if ((stopped_f1 >> c) & 1) == 0 {
+                        if let ColBand2::Low(r) = key.cols[c as usize] {
+                            if (r as u32) + 3 <= self.k && n_sh < 4 {
+                                sh_idx[n_sh] = i;
+                                n_sh += 1;
+                            }
+                        }
+                    }
+                }
+                if n_sh > 0 {
+                    let mut masks = [0u8; 10];
+                    let mut nm = 0usize;
+                    for a in 0..n_sh {
+                        for b in (a + 1)..n_sh {
+                            if nm < masks.len() {
+                                masks[nm] = (1u8 << a) | (1u8 << b);
+                                nm += 1;
+                            }
+                        }
+                    }
+                    for a in 0..n_sh {
+                        if nm < masks.len() {
+                            masks[nm] = 1u8 << a;
+                            nm += 1;
+                        }
+                    }
+                    for mi in 0..nm {
+                        let sm = masks[mi];
+                        let mut m_lo = mine_lo_all;
+                        let mut o_lo = opp_lo_all;
+                        let mut lo_fl = loose_all;
+                        let mut pe_lo = plo_end;
+                        let mut v_skip = self.f2.vert_skip_f2;
+                        let mut shift_f1 = 0u16;
+                        let mut sh_odds = [ShiftOddCol { col: 0, lo_bit: 255, mid_bit: 255, top_bit: 255, shifted: false }; 4];
+                        for i in 0..n_odd {
+                            sh_odds[i] = ShiftOddCol {
+                                col: odds[i].col,
+                                lo_bit: odds[i].lo_bit,
+                                mid_bit: 255,
+                                top_bit: odds[i].top_bit,
+                                shifted: false,
+                            };
+                        }
+                        for a in 0..n_sh {
+                            if ((sm >> a) & 1) == 0 {
+                                continue;
+                            }
+                            let oi = sh_idx[a];
+                            let c = odds[oi].col as u32;
+                            let ru = match key.cols[c as usize] {
+                                ColBand2::Low(r) => r as u32,
+                                _ => unreachable!(),
+                            };
+                            let b1 = bit(self.h_lo, c, ru + 1);
+                            let b2 = bit(self.h_lo, c, ru + 2);
+                            o_lo |= 1u128 << b2;
+                            m_lo &= !(1u128 << b2);
+                            pe_lo &= !(1u128 << b2);
+                            v_skip |= (1u128 << b1) | (1u128 << b2);
+                            if ru + 3 == self.k {
+                                lo_fl |= 1u16 << c;
+                                v_skip |= 1u128 << bit(self.h_lo, c, self.k);
+                            }
+                            shift_f1 |= 1u16 << c;
+                            sh_odds[oi].lo_bit = b2 as u8;
+                            sh_odds[oi].mid_bit = b1 as u8;
+                            sh_odds[oi].shifted = true;
+                        }
+                        let sh_win_ok = if !self.win {
+                            true
+                        } else {
+                            let bw = self.f2.has_stop_f2
+                                || has_stop_f1
+                                || four(self.h_lo, pe_lo)
+                                || four(h_top, ptop_end)
+                                || hit(1, peven_end as u128)
+                                || hit(1, podd_end as u128);
+                            if bw {
+                                true
+                            } else if n_odd == 2 {
+                                let (a, b) = (sh_odds[0], sh_odds[1]);
+                                let mut ba_lo = pe_lo;
+                                let mut ba_top = ptop_end;
+                                if a.shifted { ba_lo |= 1u128 << (a.mid_bit as u32); }
+                                if b.lo_bit < 128 { ba_lo |= 1u128 << (b.lo_bit as u32); }
+                                else if b.top_bit < 128 && matches!(key.cols[b.col as usize], ColBand2::Top(_)) {
+                                    ba_top |= 1u128 << (b.top_bit as u32);
+                                }
+                                let mut bb_lo = pe_lo;
+                                let mut bb_top = ptop_end;
+                                if b.shifted { bb_lo |= 1u128 << (b.mid_bit as u32); }
+                                if a.lo_bit < 128 { bb_lo |= 1u128 << (a.lo_bit as u32); }
+                                else if a.top_bit < 128 && matches!(key.cols[a.col as usize], ColBand2::Top(_)) {
+                                    bb_top |= 1u128 << (a.top_bit as u32);
+                                }
+                                (four(self.h_lo, ba_lo) || four(h_top, ba_top))
+                                    && (four(self.h_lo, bb_lo) || four(h_top, bb_top))
+                            } else {
+                                false
+                            }
+                        };
+                        if !sh_win_ok {
+                            continue;
+                        }
+                        let Some(ll) = compute_lo_lines_stopped_v(
+                            self.w, self.h_lo, self.k, m_lo, o_lo, shifted_all, lo_fl, stopped_all, v_skip,
+                        ) else {
+                            continue;
+                        };
+                        let Some(tl) = compute_top_lines_stopped(
+                            self.w, self.h_lo, self.k, self.t, m_lo, o_lo, opp_top_all, shifted_all, lo_fl, stopped_all,
+                        ) else {
+                            continue;
+                        };
+                        let rem_lo = [
+                            ll[0] & !self.f2.killed_lo_f2[0],
+                            ll[1] & !self.f2.killed_lo_f2[1],
+                            ll[2] & !self.f2.killed_lo_f2[2],
+                        ];
+                        let rem_top = [
+                            tl[0] & !self.f2.killed_top_f2[0],
+                            tl[1] & !self.f2.killed_top_f2[1],
+                            tl[2] & !self.f2.killed_top_f2[2],
+                        ];
+                        if let Some((mate_f1, _, _)) =
+                            pair_odds_high_cover_killed(self.h_lo, h_top, &sh_odds[..n_odd], rem_lo, rem_top)
+                        {
+                            return Some(BandDuelLeaf::StaticF1 { mate_f1, shift_f1 });
+                        }
                     }
                 }
             }
@@ -6053,7 +6411,7 @@ impl<'a> BandDuelSolver<'a> {
                 let lo_flags = loose_all & !(1u16 << cs);
                 let stopped_all = self.f2.stopped_f2 | stopped_f1 | (1u16 << cs);
                 if let (Some(ll), Some(tl)) = (
-                    compute_lo_lines_stopped(self.w, self.h_lo, self.k, m_lo, o_lo, shifted_all, lo_flags, stopped_all),
+                    compute_lo_lines_stopped_v(self.w, self.h_lo, self.k, m_lo, o_lo, shifted_all, lo_flags, stopped_all, self.f2.vert_skip_f2),
                     compute_top_lines_stopped(
                         self.w,
                         self.h_lo,
@@ -7181,6 +7539,7 @@ fn band_frame_duel_impl(
                 return Some(BandFramePlan {
                     f1_mask,
                     f2_mate: f2.mate_f2,
+                    f2_shift: f2.shift_f2,
                     f2_stopped: f2.stopped_f2,
                     nodes: solver.out_nodes,
                     root: 0,
@@ -7191,6 +7550,7 @@ fn band_frame_duel_impl(
             return Some(BandFramePlan {
                 f1_mask,
                 f2_mate: f2.mate_f2,
+                f2_shift: f2.shift_f2,
                 f2_stopped: f2.stopped_f2,
                 nodes: solver.out_nodes,
                 root,
@@ -23298,7 +23658,35 @@ mod tests {
                             }
                             (None, Some(ni), [255u8; MAX_BAND_W], 0u16)
                         }
-                        BandDuelLeaf::StaticF1 { mate_f1, .. } | BandDuelLeaf::ClaimOddWinF1 { mate_f1, .. } => {
+                        BandDuelLeaf::StaticF1 { mate_f1, shift_f1 } => {
+                            let mut trig = [255u8; MAX_BAND_W];
+                            let mut pact = 0u16;
+                            for c in 0..w {
+                                if ((plan.f1_mask >> c) & 1) == 0 {
+                                    continue;
+                                }
+                                let ci = c as usize;
+                                if mate_f1[ci] != 255 {
+                                    trig[ci] = match cols_f1[ci] {
+                                        ColBand2::Low(_) => {
+                                            if ((shift_f1 >> c) & 1) != 0 {
+                                                heights[ci] + 2
+                                            } else {
+                                                heights[ci]
+                                            }
+                                        }
+                                        ColBand2::Top(_) => heights[ci],
+                                        ColBand2::MidOdd | ColBand2::MidEvenShifted => (base - 1) as u8,
+                                        other => {
+                                            return Err(format!("SOUNDNESS BUG in BandFrame: paired col {} in non-odd mode {:?}", c, other));
+                                        }
+                                    };
+                                    pact |= 1u16 << c;
+                                }
+                            }
+                            (None, Some(ni), trig, pact)
+                        }
+                        BandDuelLeaf::ClaimOddWinF1 { mate_f1, .. } => {
                             let mut trig = [255u8; MAX_BAND_W];
                             let mut pact = 0u16;
                             for c in 0..w {
@@ -23588,6 +23976,8 @@ mod tests {
         let mut tested_t = [0usize; 2];
         let mut tested_odd_total = 0usize;
         let mut tested_f2_stop = 0usize;
+        let mut tested_f2_shift = 0usize;
+        let mut tested_f1_shift = 0usize;
         let mut tested_m3 = 0usize;
 
         for iter in 0..800_000usize {
@@ -23597,10 +23987,15 @@ mod tests {
                 && tested_win[1] >= 40
                 && tested_t[0] >= 40
                 && tested_t[1] >= 40
+                && tested_f1_shift >= 3
             {
                 break;
             }
-            let w: u32 = if (iter % 3) == 0 { 5 } else { 4 };
+            let w: u32 = match iter % 4 {
+                0 => 6,
+                1 => 5,
+                _ => 4,
+            };
             let k: u32 = if (next_u64() & 1) == 0 { 4 } else { 5 };
             let t: u32 = if (next_u64() & 1) == 0 { 0 } else { 2 };
             let win = (iter & 1) != 0;
@@ -23706,7 +24101,8 @@ mod tests {
                 continue;
             }
 
-            let Some(plan) = band_frame_duel_plan(w, h_lo, k, t, win, &key, Some(ps), 3, 128) else {
+            let f1_cap = if w == 6 { 2 } else { 3 };
+            let Some(plan) = band_frame_duel_plan(w, h_lo, k, t, win, &key, Some(ps), f1_cap, 128) else {
                 continue;
             };
             let is_nontrivial = plan.nodes[plan.root].leaf.is_none();
@@ -23741,7 +24137,7 @@ mod tests {
                         ColBand2::Low(r) => {
                             heights[ci] = r;
                             if ((plan.f1_mask >> c) & 1) == 0 && plan.f2_mate[ci] != 255 {
-                                f2_trig[ci] = r;
+                                f2_trig[ci] = if ((plan.f2_shift >> c) & 1) != 0 { r + 2 } else { r };
                                 f2_pair_act |= 1u16 << c;
                             }
                         }
@@ -23816,19 +24212,25 @@ mod tests {
                 if plan.f2_stopped != 0 {
                     tested_f2_stop += 1;
                 }
+                if plan.f2_shift != 0 {
+                    tested_f2_shift += 1;
+                }
+                if plan.nodes.iter().any(|n| matches!(n.leaf, Some(BandDuelLeaf::StaticF1 { shift_f1, .. }) if shift_f1 != 0)) {
+                    tested_f1_shift += 1;
+                }
                 if max_m == 3 {
                     tested_m3 += 1;
                 }
             }
         }
         assert!(
-            tested >= 100 && tested_nontrivial >= 30,
-            "BandFrame fuzzer tested too few plans: {} (nontrivial={}, win={:?}, t={:?}, odd_total={}, f2_stop={})",
-            tested, tested_nontrivial, tested_win, tested_t, tested_odd_total, tested_f2_stop
+            tested >= 100 && tested_nontrivial >= 30 && tested_f1_shift >= 1,
+            "BandFrame fuzzer tested too few plans: {} (nontrivial={}, win={:?}, t={:?}, odd_total={}, f2_stop={}, f2_shift={}, f1_shift={})",
+            tested, tested_nontrivial, tested_win, tested_t, tested_odd_total, tested_f2_stop, tested_f2_shift, tested_f1_shift
         );
         eprintln!(
-            "BandFrame fuzzer OK: plans={} nontrivial={} win={:?} t={:?} odd_total={} f2_stop={} m3={}",
-            tested, tested_nontrivial, tested_win, tested_t, tested_odd_total, tested_f2_stop, tested_m3
+            "BandFrame fuzzer OK: plans={} nontrivial={} win={:?} t={:?} odd_total={} f2_stop={} f2_shift={} f1_shift={} m3={}",
+            tested, tested_nontrivial, tested_win, tested_t, tested_odd_total, tested_f2_stop, tested_f2_shift, tested_f1_shift, tested_m3
         );
     }
 
@@ -23963,7 +24365,7 @@ mod tests {
                         ColBand2::Low(r) => {
                             heights[ci] = r;
                             if ((plan.f1_mask >> c) & 1) == 0 && plan.f2_mate[ci] != 255 {
-                                f2_trig[ci] = r;
+                                f2_trig[ci] = if ((plan.f2_shift >> c) & 1) != 0 { r + 2 } else { r };
                                 f2_pair_act |= 1u16 << c;
                             }
                         }
@@ -24086,6 +24488,198 @@ mod tests {
         eprintln!(
             "BandFrame OR fuzzer OK: plans={} win={:?} mid_loose={}",
             tested, tested_win, tested_mid_loose
+        );
+    }
+
+    #[test]
+    fn band_frame_high_inverse_concrete_replay() {
+        let mut seed: u64 = 0x4168_1A7E_55AA_33CCu64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut f2_shift_tested = 0usize;
+        let mut f1_shift_tested = 0usize;
+        let w = 6u32;
+        let k = 4u32;
+        let h_lo = k + 4;
+        let t = 0u32;
+        let h_top = t + 3;
+
+        for iter in 0..200_000usize {
+            if f2_shift_tested >= 15 && f1_shift_tested >= 15 {
+                break;
+            }
+            let win = (iter & 1) != 0;
+            let mut cols = [ColBand2::Top(0); MAX_BAND_W];
+            let mut mine_lo = 0u128;
+            let mut opp_lo = 0u128;
+            let mut col_lo_h = [0u32; MAX_BAND_W];
+            let s1 = (next_u64() % 4) as usize;
+            let mut s2 = (next_u64() % 3) as usize;
+            if s2 >= s1 {
+                s2 += 1;
+            }
+            for c in 0..w {
+                let ci = c as usize;
+                let (cb, lo_h) = if ci == s1 || ci == s2 {
+                    (ColBand2::Low(1), 1u32)
+                } else if ci < 4 {
+                    match next_u64() % 3 {
+                        0 => (ColBand2::Low(2), 2),
+                        1 => (ColBand2::Low(3), 3),
+                        _ => (ColBand2::Top(0), k),
+                    }
+                } else {
+                    match next_u64() % 3 {
+                        0 => (ColBand2::Low(3), 3),
+                        1 => (ColBand2::MidEven, k),
+                        _ => (ColBand2::Top(0), k),
+                    }
+                };
+                cols[ci] = cb;
+                col_lo_h[ci] = lo_h;
+                for r in 0..lo_h {
+                    let is_p = if r == k - 1 && cb == ColBand2::MidEven {
+                        true
+                    } else if ci < 4 && r == 2 {
+                        (next_u64() % 5) == 0
+                    } else {
+                        (next_u64() & 1) == 0
+                    };
+                    if is_p {
+                        mine_lo |= 1u128 << bit(h_lo, c, r);
+                    } else {
+                        opp_lo |= 1u128 << bit(h_lo, c, r);
+                    }
+                }
+            }
+            if !quiet_lo2_exact(w, h_lo, k, mine_lo, opp_lo, 0, 0) {
+                continue;
+            }
+            let key = BandKey2 { mine_lo, opp_lo, mine_top: 0, opp_top: 0, shifted: 0, loose: 0, cols };
+            let ps = p_sure_basic_raw(w, h_lo, k, t, &key);
+            if four(h_lo, ps.0) || four(h_top, ps.1) {
+                continue;
+            }
+            // Path A: Explicitly place cols 0..4 into `F₂` (`f1_mask = 0b110000`) to directly stress `build_f2_static` `f2_shift != 0`!
+            let mut plans_to_check: Vec<BandFramePlan> = Vec::new();
+            if f2_shift_tested < 15 {
+                let win_sq = winning_squares(h_lo, ps.0);
+                if let Some(f2) = build_f2_static(w, h_lo, k, t, win, &key, 0b110000u16, ps, win_sq) {
+                    if f2.shift_f2 != 0 {
+                        let mut f1_cols = [0u32; MAX_BAND_W];
+                        f1_cols[0] = 4;
+                        f1_cols[1] = 5;
+                        let mut memo = FxHashMap::with_capacity_and_hasher(64, Default::default());
+                        let mut solver = BandDuelSolver {
+                            w, h_lo, k, t, win, f2: &f2, f1_cols, n_f1: 2,
+                            max_nodes: 48, nodes_used: 0, aborted: false, record_plan: true,
+                            memo: &mut memo, out_nodes: Vec::with_capacity(32),
+                        };
+                        if let Some(root) = solver.solve_and(&key) {
+                            plans_to_check.push(BandFramePlan {
+                                f1_mask: 0b110000u16,
+                                f2_mate: f2.mate_f2,
+                                f2_shift: f2.shift_f2,
+                                f2_stopped: f2.stopped_f2,
+                                nodes: solver.out_nodes,
+                                root,
+                                or_reply: None,
+                            });
+                        }
+                    }
+                }
+            }
+            // Path B: Run full `band_frame_duel_plan` with `f1_cap = 4` to stress `StaticF1` `shift_f1 != 0`!
+            if f1_shift_tested < 15 {
+                if let Some(plan) = band_frame_duel_plan(w, h_lo, k, t, win, &key, Some(ps), 4, 48) {
+                    if plan.nodes.iter().any(|n| matches!(n.leaf, Some(BandDuelLeaf::StaticF1 { shift_f1, .. }) if shift_f1 != 0)) {
+                        plans_to_check.push(plan);
+                    }
+                }
+            }
+            for plan in plans_to_check {
+                let has_f2_sh = plan.f2_shift != 0;
+                let has_f1_sh = plan.nodes.iter().any(|n| matches!(n.leaf, Some(BandDuelLeaf::StaticF1 { shift_f1, .. }) if shift_f1 != 0));
+                let m = 1u32;
+                let h = k + 2 * m + t;
+                let base = k + 2 * m;
+                let mut cm = 0u128;
+                let mut co = 0u128;
+                let mut heights = [0u8; MAX_BAND_W];
+                let mut f2_trig = [255u8; MAX_BAND_W];
+                let mut f2_pair_act = 0u16;
+                for c in 0..w {
+                    let ci = c as usize;
+                    let lo_h = col_lo_h[ci];
+                    for r in 0..lo_h {
+                        let b_lo = bit(h_lo, c, r);
+                        if ((mine_lo >> b_lo) & 1) != 0 {
+                            cm |= 1u128 << bit(h, c, r);
+                        } else if ((opp_lo >> b_lo) & 1) != 0 {
+                            co |= 1u128 << bit(h, c, r);
+                        }
+                    }
+                    let has_q_k1 = ((opp_lo >> bit(h_lo, c, k - 1)) & 1) != 0;
+                    match cols[ci] {
+                        ColBand2::Low(r) => {
+                            heights[ci] = r;
+                            if ((plan.f1_mask >> c) & 1) == 0 && plan.f2_mate[ci] != 255 {
+                                f2_trig[ci] = if ((plan.f2_shift >> c) & 1) != 0 { r + 2 } else { r };
+                                f2_pair_act |= 1u16 << c;
+                            }
+                        }
+                        ColBand2::MidEven => {
+                            heights[ci] = k as u8;
+                        }
+                        ColBand2::Top(_) => {
+                            fill_alt_top(h, base, c, k, has_q_k1, &mut cm, &mut co);
+                            heights[ci] = base as u8;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                if four(h, cm) || four(h, co) {
+                    continue;
+                }
+                let total_empty: u32 = (0..w as usize).map(|ci| h - heights[ci] as u32).sum();
+                if total_empty > 17 {
+                    continue;
+                }
+                let mut seen = Default::default();
+                let mut stats = ReplayStats::default();
+                verify_band_frame_concrete(
+                    w, h, k, base, win, &plan, &f2_trig, cm, co, heights, cols,
+                    Some(plan.root), None, [255u8; MAX_BAND_W], 0, f2_pair_act, &mut seen, &mut stats,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "BandFrame HighInverse fuzzer FAILED (iter={}, win={}, f1={:#x}, f2_sh={:#x}, f2_mate={:?}, key={:?}): {}",
+                        iter, win, plan.f1_mask, plan.f2_shift, plan.f2_mate, key, e
+                    )
+                });
+                if win {
+                    assert!(stats.def_wins > 0, "BandFrame HighInverse win=true had 0 def_wins!");
+                }
+                if has_f2_sh {
+                    f2_shift_tested += 1;
+                }
+                if has_f1_sh {
+                    f1_shift_tested += 1;
+                }
+            }
+        }
+        assert!(
+            f2_shift_tested >= 10 && f1_shift_tested >= 5,
+            "BandFrame HighInverse fuzzer tested too few plans: f2_shift={} f1_shift={}",
+            f2_shift_tested, f1_shift_tested
+        );
+        eprintln!(
+            "BandFrame HighInverse fuzzer OK: f2_shift={} f1_shift={}",
+            f2_shift_tested, f1_shift_tested
         );
     }
 }
