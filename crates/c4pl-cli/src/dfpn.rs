@@ -2455,6 +2455,39 @@ impl DfpnBigSolver {
                 }
 
                 fn try_static_f1(&self, def_cur: Mask, att_cur: Mask, nx: Mask) -> bool {
+                    let mut stopped_odd = [0u32; 8];
+                    let mut n_stopped_odd = 0usize;
+                    let mut parity_odd = false;
+                    if self.try_static_f1_pass(
+                        def_cur, att_cur, nx, u32::MAX, &mut stopped_odd, &mut n_stopped_odd, &mut parity_odd,
+                    ) {
+                        return true;
+                    }
+                    if parity_odd && n_stopped_odd > 0 {
+                        let mut dummy = [0u32; 8];
+                        let mut dn = 0usize;
+                        let mut dp = false;
+                        for i in 0..n_stopped_odd {
+                            if self.try_static_f1_pass(
+                                def_cur, att_cur, nx, stopped_odd[i], &mut dummy, &mut dn, &mut dp,
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+
+                fn try_static_f1_pass(
+                    &self,
+                    def_cur: Mask,
+                    att_cur: Mask,
+                    nx: Mask,
+                    skip_odd_stop: u32,
+                    stopped_odd: &mut [u32; 8],
+                    n_stopped_odd: &mut usize,
+                    parity_odd: &mut bool,
+                ) -> bool {
                     let h = self.solver.h;
                     let empty_f1 = self.f1_cells ^ ((def_cur | att_cur) & self.f1_cells);
                     let dw_now = winning_fast(h, def_cur) & self.solver.full;
@@ -2474,9 +2507,10 @@ impl DfpnBigSolver {
                         if ec == 0 {
                             continue;
                         }
+                        let rc = ec.count_ones();
                         let b0 = nx & cm;
                         let mut stopped = false;
-                        if (dw_now & ec) != 0 {
+                        if (dw_now & ec) != 0 && ((rc & 1) == 0 || c != skip_odd_stop) {
                             let mut q_sq = b0;
                             let mut p_sq = b0 << 1;
                             let mut qa = 0u128;
@@ -2485,6 +2519,10 @@ impl DfpnBigSolver {
                                 qa |= q_sq;
                                 pa |= p_sq;
                                 if (p_sq & dw_now) != 0 {
+                                    if skip_odd_stop == u32::MAX && (rc & 1) != 0 && *n_stopped_odd < 8 {
+                                        stopped_odd[*n_stopped_odd] = c;
+                                        *n_stopped_odd += 1;
+                                    }
                                     ca |= qa;
                                     cd |= pa;
                                     has_stop_f1 = true;
@@ -2498,7 +2536,6 @@ impl DfpnBigSolver {
                         if stopped {
                             continue;
                         }
-                        let rc = ec.count_ones();
                         if (rc & 1) == 0 {
                             if n_even < 8 {
                                 evens[n_even] = b0;
@@ -2551,6 +2588,7 @@ impl DfpnBigSolver {
                     }
 
                     if (n_odd & 1) != 0 {
+                        *parity_odd = true;
                         return false;
                     }
                     if lines_in(1, ca & !self.vert_skip_f2) == 0 {
